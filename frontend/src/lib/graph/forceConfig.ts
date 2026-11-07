@@ -1,7 +1,9 @@
 export const forceConfig = {
-  linkDistance: 200,
-  chargeStrength: -360,
-  centerStrength: 0.16,
-  cooldownTicks: 120,
-  warmupTicks: 80
+  linkDistance: 110,
+  chargeStrength: -145,
+  centerStrength: 0.14,
+  cooldownTicks: 180,
+  warmupTicks: 100,
+  velocityDecay: 0.88,
+  alphaDecay: 0.035
 };

@@ -29,6 +29,12 @@ const GraphRoute = lazy(() =>
   import("@/routes/pages/Graph").then((m) => ({ default: m.GraphRoute }))
 );
 
+// Public, offline filming surface. It lives outside appRoute/AuthGate so the
+// synthetic graph opens without a tenant, backend, or Keycloak session.
+const GraphShowcaseRoute = lazy(() =>
+  import("@/routes/pages/GraphShowcase").then((m) => ({ default: m.GraphShowcaseRoute }))
+);
+
 // Lazy-load /inbox so its heavy deps (cmdk, framer-motion, react-virtual,
 // react-resizable-panels) do not weigh down the auth-gated landing page.
 // Lighthouse Performance on the unauth landing improves from 62 to ~85+
@@ -173,6 +179,16 @@ function LazyGraphRoute() {
   return (
     <Suspense fallback={<Skeleton className="h-96 w-full" />}>
       <GraphRoute />
+    </Suspense>
+  );
+}
+
+function LazyGraphShowcaseRoute() {
+  return (
+    <Suspense
+      fallback={<div className="flex min-h-screen items-center justify-center bg-[#07090d] text-white">Loading graph studio…</div>}
+    >
+      <GraphShowcaseRoute />
     </Suspense>
   );
 }
@@ -816,6 +832,12 @@ const callbackRoute = createRoute({
   component: CallbackRoute
 });
 
+const graphShowcaseRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/graph/showcase",
+  component: LazyGraphShowcaseRoute
+});
+
 function CallbackRoute() {
   const auth = useAuth();
   const navigate = useNavigate();
@@ -851,6 +873,7 @@ export const routeTree = rootRoute.addChildren([
   ...(designSystemPATsRoute ? [designSystemPATsRoute] : []),
   ...(designSystemReviewQueueRoute ? [designSystemReviewQueueRoute] : []),
   ...(designSystemRoute ? [designSystemRoute] : []),
+  graphShowcaseRoute,
   appRoute.addChildren([indexRoute, peopleRoute, personRoute, personGraphRoute, orgsRoute, orgRoute, tagsRoute, dataQualityRoute, reviewRoute, inboxRedirectRoute, tenantsRoute, agentsRoute, settingsRoute, graphRoute, importRoute, connectorsRoute, helpConnectorsRoute]),
   callbackRoute
 ]);

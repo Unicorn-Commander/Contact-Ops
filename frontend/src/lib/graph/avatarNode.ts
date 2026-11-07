@@ -26,6 +26,7 @@ type GraphNodeLike = {
   name: string;
   kind: string;
   val?: number;
+  color?: string;
   x?: number;
   y?: number;
 };
@@ -35,9 +36,14 @@ function isOrgKind(kind: string): boolean {
   return k === "organization" || k === "org" || k === "company";
 }
 
+function isTopicKind(kind: string): boolean {
+  const k = kind.toLowerCase();
+  return k === "topic" || k === "tag";
+}
+
 /** Node radius in graph units, derived from the node's `val` (importance). */
 function nodeRadius(node: GraphNodeLike): number {
-  return Math.max(3, Math.sqrt(node.val ?? 4) * 3.2);
+  return Math.max(3.2, Math.min(12, 2.6 + Math.sqrt(node.val ?? 4) * 1.15));
 }
 
 function roundRectPath(
@@ -57,6 +63,8 @@ function roundRectPath(
 
 export type AvatarDrawOptions = {
   highlighted: boolean;
+  dimmed?: boolean;
+  showLabel?: boolean;
   /** Resolved ring colour (canvas-ready) for resting nodes. */
   ringColor: string;
   /** Resolved ring colour for the selected/hovered/incident set. */
@@ -76,28 +84,59 @@ export function drawAvatarNode2d(
   const x = node.x ?? 0;
   const y = node.y ?? 0;
   const org = isOrgKind(node.kind);
+  const topic = isTopicKind(node.kind);
   const r = nodeRadius(node) * (opts.highlighted ? 1.25 : 1);
+  const fill = node.color?.startsWith("#") || node.color?.startsWith("rgb") ? node.color : avatarColor(node.name || node.id);
 
   ctx.save();
+  ctx.globalAlpha = opts.dimmed ? 0.13 : 1;
+  // A restrained shadow gives the otherwise flat canvas nodes a soft bloom.
+  ctx.shadowColor = fill;
+  ctx.shadowBlur = (opts.highlighted ? 15 : 8) / globalScale;
   // Puck body.
   ctx.beginPath();
-  if (org) roundRectPath(ctx, x - r, y - r, r * 2, r * 2, r * 0.34);
-  else ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.fillStyle = avatarColor(node.name || node.id);
+  if (topic) {
+    ctx.moveTo(x, y - r);
+    ctx.lineTo(x + r, y);
+    ctx.lineTo(x, y + r);
+    ctx.lineTo(x - r, y);
+    ctx.closePath();
+  } else if (org) {
+    roundRectPath(ctx, x - r, y - r, r * 2, r * 2, r * 0.34);
+  } else {
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+  }
+  ctx.fillStyle = fill;
   ctx.fill();
+  ctx.shadowBlur = 0;
   // Ring — brand-tinted when the node is in focus, soft otherwise.
   ctx.lineWidth = (opts.highlighted ? 2 : 1.1) / globalScale;
   ctx.strokeStyle = opts.highlighted ? opts.ringColorActive : opts.ringColor;
   ctx.stroke();
   // Initials — level-of-detail: only when the puck is large enough on screen to
   // be legible, so a zoomed-out overview reads as calm coloured dots.
-  if (r * globalScale > 7) {
+  if (!topic && r * globalScale > 7) {
     const text = initials(node.name) || "?";
     ctx.fillStyle = "white";
     ctx.font = `600 ${r * 0.84}px Inter, ui-sans-serif, system-ui, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(text, x, y + r * 0.04);
+  }
+  if (opts.showLabel && globalScale > 0.55) {
+    const fontSize = Math.max(8, Math.min(12, 11 / globalScale));
+    const labelX = x + r + 7 / globalScale;
+    const labelY = y - fontSize * 0.7;
+    ctx.font = `600 ${fontSize}px Inter, ui-sans-serif, system-ui, sans-serif`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const labelWidth = Math.min(160 / globalScale, ctx.measureText(node.name).width + 14 / globalScale);
+    ctx.fillStyle = opts.dimmed ? "rgba(14, 20, 29, 0.3)" : "rgba(14, 20, 29, 0.92)";
+    ctx.beginPath();
+    roundRectPath(ctx, labelX - 5 / globalScale, labelY - fontSize, labelWidth, fontSize * 2, 4 / globalScale);
+    ctx.fill();
+    ctx.fillStyle = opts.dimmed ? "rgba(238, 243, 250, 0.35)" : "rgba(238, 243, 250, 0.94)";
+    ctx.fillText(node.name, labelX + 2 / globalScale, labelY);
   }
   ctx.restore();
 }
@@ -115,7 +154,13 @@ export function paintAvatarPointerArea2d(
   const y = node.y ?? 0;
   const r = nodeRadius(node);
   ctx.beginPath();
-  if (isOrgKind(node.kind)) roundRectPath(ctx, x - r, y - r, r * 2, r * 2, r * 0.34);
+  if (isTopicKind(node.kind)) {
+    ctx.moveTo(x, y - r);
+    ctx.lineTo(x + r, y);
+    ctx.lineTo(x, y + r);
+    ctx.lineTo(x - r, y);
+    ctx.closePath();
+  } else if (isOrgKind(node.kind)) roundRectPath(ctx, x - r, y - r, r * 2, r * 2, r * 0.34);
   else ctx.arc(x, y, r, 0, Math.PI * 2);
   ctx.fillStyle = color;
   ctx.fill();

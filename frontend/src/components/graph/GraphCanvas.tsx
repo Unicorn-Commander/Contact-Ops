@@ -9,6 +9,7 @@ import { forceConfig } from "@/lib/graph/forceConfig";
 import { colorForNode, edgeChannel, isProposeOnlyRelationship } from "@/lib/graph/colorScheme";
 import { avatarColor } from "@/lib/avatar";
 import { drawAvatarNode2d, paintAvatarPointerArea2d } from "@/lib/graph/avatarNode";
+import { cullLabels } from "@/lib/graph/labelCulling";
 import { cn } from "@/lib/utils";
 import type { EgoGraph, GraphLink, GraphNode } from "@/hooks/useEgoGraph";
 
@@ -130,14 +131,27 @@ function tokenColorToCanvasColor(tokenColor: string, fallback = "rgba(139,139,13
   }
 }
 
+function colorWithAlpha(color: string, alpha: number) {
+  const normalized = color.startsWith("#") ? tokenColorToCanvasColor(color) : color;
+  const rgba = normalized.match(/^rgba?\(([^)]+)\)$/i);
+  if (rgba) {
+    const channels = rgba[1].split(",").slice(0, 3).map((channel) => channel.trim());
+    return `rgba(${channels.join(", ")}, ${Math.max(0, Math.min(1, alpha))})`;
+  }
+  return normalized;
+}
+
 export function GraphCanvas({
   graph,
   selectedNodeId,
   renderMode,
   rootPersonId,
   hiddenEdgeTypes,
+  focusNodeId,
+  cinematic = false,
   loading = false,
   fitNonce = 0,
+  className,
   onNodeClick,
   onBackgroundClick
 }: {
@@ -147,9 +161,14 @@ export function GraphCanvas({
   rootPersonId?: string;
   /** Relationship types the user has toggled OFF in the controls. */
   hiddenEdgeTypes?: Set<string>;
+  /** Imperatively fly the camera to this node when search or a selection changes. */
+  focusNodeId?: string | null;
+  /** Enable the deliberately slow 3D auto-orbit used by the showcase. */
+  cinematic?: boolean;
   loading?: boolean;
   /** Bump this from the controls to imperatively re-fit ("Recenter") on demand. */
   fitNonce?: number;
+  className?: string;
   onNodeClick: (node: GraphNode) => void;
   /** Clicking empty canvas — used to dismiss the node detail drawer. */
   onBackgroundClick?: () => void;
@@ -160,6 +179,7 @@ export function GraphCanvas({
   const [size, setSize] = useState({ width: 900, height: 700 });
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [engineTick, setEngineTick] = useState(0);
+  const engineFrameRef = useRef<number | null>(null);
   const lowPowerHint = useMemo(() => detectLowPowerHint(), []);
   const effectiveMode: "2d" | "3d" = renderMode === "auto" ? (lowPowerHint ? "2d" : "3d") : renderMode;
   const [colorVersion, setColorVersion] = useState(0);
@@ -204,12 +224,18 @@ export function GraphCanvas({
       | { autoRotate?: boolean; autoRotateSpeed?: number; enableDamping?: boolean; enablePan?: boolean; enableZoom?: boolean }
       | undefined;
     if (!controls) return;
-    controls.autoRotate = effectiveMode === "3d" && !lowPowerHint;
-    controls.autoRotateSpeed = 0.18;
+    controls.autoRotate = effectiveMode === "3d" && cinematic && !lowPowerHint;
+    controls.autoRotateSpeed = 0.24;
     controls.enableDamping = true;
     controls.enablePan = true;
     controls.enableZoom = true;
-  }, [effectiveMode, lowPowerHint]);
+  }, [cinematic, effectiveMode, lowPowerHint]);
+
+  useEffect(() => {
+    return () => {
+      if (engineFrameRef.current !== null) window.cancelAnimationFrame(engineFrameRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -278,6 +304,30 @@ export function GraphCanvas({
       /* ref not ready yet — onEngineStop / the settle timer will catch it */
     }
   }, []);
+
+  const focusOnNode = useCallback(
+    (nodeId: string) => {
+      const node = data.nodes.find((candidate) => candidate.id === nodeId) as LayoutGraphNode | undefined;
+      if (!node || node.x == null || node.y == null) return;
+      if (effectiveMode === "2d") {
+        graph2dRef.current?.centerAt(node.x, node.y, 720);
+        graph2dRef.current?.zoom(2.15, 720);
+        return;
+      }
+      const z = node.z ?? 0;
+      const distance = Math.max(95, Math.sqrt(node.val ?? 8) * 18);
+      graphRef.current?.cameraPosition(
+        { x: node.x + distance * 0.52, y: node.y + distance * 0.36, z: z + distance },
+        { x: node.x, y: node.y, z },
+        900
+      );
+    },
+    [data.nodes, effectiveMode]
+  );
+
+  useEffect(() => {
+    if (focusNodeId) focusOnNode(focusNodeId);
+  }, [focusNodeId, focusOnNode]);
   const userTookCameraRef = useRef(false);
   const fitKey = `${effectiveMode}:${rootPersonId ?? "overview"}:${data.nodes.length}`;
   const lastFitKeyRef = useRef<string | null>(null);
@@ -380,7 +430,7 @@ export function GraphCanvas({
     const instance = graphRef.current;
     if (!instance) return [];
     void engineTick;
-    return labels
+    const projected = labels
       .map((node) => {
         const layoutNode = node as LayoutGraphNode;
         if (layoutNode.x == null || layoutNode.y == null || layoutNode.z == null) return null;
@@ -406,17 +456,45 @@ export function GraphCanvas({
         };
       })
       .filter(Boolean) as ScreenLabel[];
+    return cullLabels(projected, { maxLabels: LABEL_CEILING, minDistance: 86 }).map((label) => ({
+      ...label,
+      kind: label.kind ?? "Person",
+      highlight: label.id === selectedNodeId || label.id === hoveredNodeId,
+      primary: label.id === selectedNodeId
+    }));
   }, [engineTick, hoveredNodeId, labels, selectedNodeId, size.height, size.width]);
+
+  const highlightedNodeSet = useMemo(() => {
+    const set = new Set<string>();
+    if (selectedNodeId) set.add(selectedNodeId);
+    if (hoveredNodeId) set.add(hoveredNodeId);
+    if (rootPersonId) set.add(rootPersonId);
+    for (const id of incidentNodeIds) set.add(id);
+    return set;
+  }, [incidentNodeIds, hoveredNodeId, rootPersonId, selectedNodeId]);
+  const hasInteractionFocus = Boolean(selectedNodeId || hoveredNodeId);
+  const linkIsFocused = useCallback(
+    (link: GraphLink) => {
+      const source = resolveNodeId(link.source as string | GraphNode | undefined);
+      const target = resolveNodeId(link.target as string | GraphNode | undefined);
+      return source === selectedNodeId || target === selectedNodeId || source === hoveredNodeId || target === hoveredNodeId;
+    },
+    [hoveredNodeId, selectedNodeId]
+  );
 
   const edgeColor = useCallback(
     (link: GraphLink) => {
       // Colour each edge by its RELATIONSHIP TYPE (works-at = blue, knows =
       // green, reports-to = amber, …) so ties are legible at a glance and match
       // the association-filter chips. Stronger ties read a touch more solid.
-      const confidence = Math.max(0.45, Math.min(1, (link.strength ?? 0.6) + 0.35));
-      return canvasColors.edge(edgeChannel(link.type), confidence);
+      const confidence = Math.max(0.28, Math.min(0.9, (link.strength ?? 0.6) * 0.78));
+      const baseColor = link.color?.startsWith("#")
+        ? link.color
+        : canvasColors.edge(edgeChannel(link.type), confidence);
+      const focused = !hasInteractionFocus || linkIsFocused(link);
+      return colorWithAlpha(baseColor, focused ? confidence : 0.055);
     },
-    [canvasColors]
+    [canvasColors, hasInteractionFocus, linkIsFocused]
   );
 
   const edgeWidth = useCallback((link: GraphLink) => {
@@ -436,15 +514,6 @@ export function GraphCanvas({
 
   const edgeParticleColor = useCallback((link: GraphLink) => edgeColor(link), [edgeColor]);
 
-  const highlightedNodeSet = useMemo(() => {
-    const set = new Set<string>();
-    if (selectedNodeId) set.add(selectedNodeId);
-    if (hoveredNodeId) set.add(hoveredNodeId);
-    if (rootPersonId) set.add(rootPersonId);
-    for (const id of incidentNodeIds) set.add(id);
-    return set;
-  }, [incidentNodeIds, hoveredNodeId, rootPersonId, selectedNodeId]);
-
   // Canvas-ready ring colours for the avatar pucks, recomputed on theme change.
   // Resting nodes get a soft border; focused (selected/hovered/incident) nodes
   // get a brand-tinted ring.
@@ -456,6 +525,36 @@ export function GraphCanvas({
     };
   }, [colorVersion]);
 
+  const labelCullingRef = useRef({ key: "", ids: new Set<string>() });
+  const visible2dLabelIds = useCallback(
+    (globalScale: number) => {
+      const key = `${globalScale.toFixed(2)}:${selectedNodeId ?? ""}:${hoveredNodeId ?? ""}:${data.nodes.length}`;
+      if (labelCullingRef.current.key === key) return labelCullingRef.current.ids;
+      const candidates = data.nodes
+        .map((node) => {
+          const layoutNode = node as LayoutGraphNode;
+          return {
+            id: node.id,
+            name: node.name,
+            kind: node.kind,
+            x: layoutNode.x ?? 0,
+            y: layoutNode.y ?? 0,
+            priority: nodePriority(node, selectedNodeId, hoveredNodeId, rootPersonId)
+          };
+        })
+        .filter((candidate) => candidate.x !== 0 || candidate.y !== 0 || candidate.priority < 3);
+      const visible = cullLabels(candidates, {
+        scale: globalScale,
+        maxLabels: globalScale < 0.72 ? 7 : globalScale < 1.15 ? 15 : 28,
+        minDistance: 76
+      });
+      const ids = new Set(visible.map((candidate) => candidate.id));
+      labelCullingRef.current = { key, ids };
+      return ids;
+    },
+    [data.nodes, hoveredNodeId, rootPersonId, selectedNodeId]
+  );
+
   // People = circular initials pucks, orgs = rounded-square tiles, coloured by
   // the same deterministic hue as the directory cards. 2D paints into the canvas
   // with zoom LOD; 3D bakes a billboard sprite. Pointer-area paint keeps hit-
@@ -464,10 +563,12 @@ export function GraphCanvas({
     (node: GraphNode, ctx: CanvasRenderingContext2D, globalScale: number) =>
       drawAvatarNode2d(node, ctx, globalScale, {
         highlighted: highlightedNodeSet.has(node.id),
+        dimmed: hasInteractionFocus && !highlightedNodeSet.has(node.id),
+        showLabel: visible2dLabelIds(globalScale).has(node.id),
         ringColor: avatarRing.rest,
         ringColorActive: avatarRing.active
       }),
-    [highlightedNodeSet, avatarRing]
+    [avatarRing, hasInteractionFocus, highlightedNodeSet, visible2dLabelIds]
   );
   const nodePointerAreaPaint = useCallback(
     (node: GraphNode, color: string, ctx: CanvasRenderingContext2D) => paintAvatarPointerArea2d(node, color, ctx),
@@ -481,7 +582,15 @@ export function GraphCanvas({
   // Stable accessor identities: react-force-graph re-applies any prop whose
   // reference changes, and onEngineTick re-renders every simulation tick, so
   // inline accessors would be re-applied to the graph every frame during layout.
-  const nodeColorAccessor = useCallback((node: GraphNode) => canvasColors.avatar(node.name || node.id), [canvasColors]);
+  const nodeColorAccessor = useCallback(
+    (node: GraphNode) =>
+      node.color && /^(#|rgb\(|hsl\()/i.test(node.color) ? node.color : canvasColors.avatar(node.name || node.id),
+    [canvasColors]
+  );
+  const nodeOpacityAccessor = useCallback(
+    (node: GraphNode) => (hasInteractionFocus && !highlightedNodeSet.has(node.id) ? 0.12 : 0.92),
+    [hasInteractionFocus, highlightedNodeSet]
+  );
   const nodeValAccessor = useCallback(
     (node: GraphNode) => {
       const highlighted = highlightedNodeSet.has(node.id);
@@ -495,17 +604,27 @@ export function GraphCanvas({
   const linkCurvatureAccessor = useCallback((link: GraphLink) => (isProposeOnlyRelationship(link.type) ? 0.12 : 0.04), []);
   const linkArrowLengthAccessor = useCallback((link: GraphLink) => (isProposeOnlyRelationship(link.type) ? 4 : 0), []);
   const linkArrowColorAccessor = useCallback((link: GraphLink) => edgeColor(link), [edgeColor]);
+  const linkOpacityAccessor = useCallback((link: GraphLink) => (!hasInteractionFocus || linkIsFocused(link) ? 0.72 : 0.045), [hasInteractionFocus, linkIsFocused]);
   const linkParticlesAccessor = useCallback((link: GraphLink) => edgeParticles(link), [edgeParticles]);
   const linkParticleWidthAccessor = useCallback((link: GraphLink) => (isProposeOnlyRelationship(link.type) ? 1.5 : 1), []);
   const linkParticleColorAccessor = useCallback((link: GraphLink) => edgeParticleColor(link), [edgeParticleColor]);
   const linkLabelAccessor = useCallback((link: GraphLink) => linkLabel(link), []);
-  const handleNodeClick = useCallback((node: GraphNode) => onNodeClick(node), [onNodeClick]);
+  const handleNodeClick = useCallback((node: GraphNode) => {
+    focusOnNode(node.id);
+    onNodeClick(node);
+  }, [focusOnNode, onNodeClick]);
   const handleNodeHover = useCallback((node: GraphNode | null) => setHoveredNodeId(node ? node.id : null), []);
   const handleBackgroundClick = useCallback(() => {
     setHoveredNodeId(null);
     onBackgroundClick?.();
   }, [onBackgroundClick]);
-  const handleEngineTick = useCallback(() => setEngineTick((value) => value + 1), []);
+  const handleEngineTick = useCallback(() => {
+    if (engineFrameRef.current !== null) return;
+    engineFrameRef.current = window.requestAnimationFrame(() => {
+      engineFrameRef.current = null;
+      setEngineTick((value) => value + 1);
+    });
+  }, []);
   // Frame the whole graph as the simulation settles (see autoFit above) — a
   // large root-less overview would otherwise lay out off-camera; ego graphs are
   // tiny + centered so they always showed. autoFit no-ops once the user has
@@ -653,10 +772,16 @@ export function GraphCanvas({
         nodePointerAreaPaint={nodePointerAreaPaint}
         linkColor={linkColorAccessor}
         linkWidth={linkWidthAccessor}
+        linkCurvature={linkCurvatureAccessor}
+        linkDirectionalArrowLength={linkArrowLengthAccessor}
+        linkDirectionalArrowColor={linkArrowColorAccessor}
+        linkDirectionalArrowRelPos={0.92}
         linkDirectionalParticles={linkParticlesAccessor}
         linkDirectionalParticleWidth={linkParticleWidthAccessor}
         linkDirectionalParticleColor={linkParticleColorAccessor}
         linkDirectionalParticleSpeed={0.004}
+        d3VelocityDecay={forceConfig.velocityDecay}
+        d3AlphaDecay={forceConfig.alphaDecay}
         cooldownTicks={forceConfig.cooldownTicks}
         warmupTicks={forceConfig.warmupTicks}
         onEngineStop={handleEngineStop2d}
@@ -686,11 +811,11 @@ export function GraphCanvas({
         nodeLabel={nodeLabelAccessor}
         nodeColor={nodeColorAccessor}
         nodeVal={nodeValAccessor}
-        nodeOpacity={0.92}
+        nodeOpacity={nodeOpacityAccessor}
         nodeRelSize={5}
         nodeResolution={16}
         linkColor={linkColorAccessor}
-        linkOpacity={0.78}
+        linkOpacity={linkOpacityAccessor}
         linkWidth={linkWidthAccessor}
         linkCurvature={linkCurvatureAccessor}
         linkDirectionalArrowLength={linkArrowLengthAccessor}
@@ -700,6 +825,8 @@ export function GraphCanvas({
         linkDirectionalParticleSpeed={0.004}
         linkDirectionalParticleWidth={linkParticleWidthAccessor}
         linkDirectionalParticleColor={linkParticleColorAccessor}
+        d3VelocityDecay={forceConfig.velocityDecay}
+        d3AlphaDecay={forceConfig.alphaDecay}
         linkLabel={linkLabelAccessor}
         showNavInfo={false}
         enableNavigationControls
@@ -747,5 +874,5 @@ export function GraphCanvas({
     </div>
   );
 
-  return <div className="relative h-full min-h-[520px] w-full">{graphBody}</div>;
+  return <div className={cn("relative h-full min-h-[520px] w-full", className)}>{graphBody}</div>;
 }

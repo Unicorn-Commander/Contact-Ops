@@ -1,4 +1,4 @@
-import { Box, Monitor, Shuffle, Sparkles, type LucideIcon } from "lucide-react";
+import { Box, Monitor, Orbit, Shuffle, Sparkles, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfidenceIndicator, MonoNumeric } from "@/design-system";
 import type { GraphRenderMode } from "@/components/graph/GraphCanvas";
@@ -11,22 +11,26 @@ export function GraphFilterPanel({
   hopLimit,
   confidenceFloor,
   renderMode,
+  cinematic = false,
   edgeTypes,
   hiddenEdgeTypes,
   onHopLimitChange,
   onConfidenceFloorChange,
   onRenderModeChange,
+  onCinematicChange,
   onToggleEdgeType,
   onShowAllEdgeTypes
 }: {
   hopLimit: number;
   confidenceFloor: number;
   renderMode: GraphRenderMode;
+  cinematic?: boolean;
   edgeTypes: GraphEdgeType[];
   hiddenEdgeTypes: Set<string>;
   onHopLimitChange: (value: number) => void;
   onConfidenceFloorChange: (value: number) => void;
   onRenderModeChange: (value: GraphRenderMode) => void;
+  onCinematicChange?: (value: boolean) => void;
   onToggleEdgeType: (type: string) => void;
   onShowAllEdgeTypes: () => void;
 }) {
@@ -41,7 +45,7 @@ export function GraphFilterPanel({
       <div className="flex items-center justify-between gap-3">
         <div>
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Render mode</p>
-          <p className="text-sm text-foreground">3D discovery with a low-power 2D fallback.</p>
+          <p className="text-sm text-foreground">2D editorial map with an orbitable 3D lens.</p>
         </div>
         <div className="inline-flex rounded-md border border-border bg-background p-1 shadow-[var(--shadow-1)]">
           {modeButtons.map((mode) => {
@@ -63,6 +67,26 @@ export function GraphFilterPanel({
           })}
         </div>
       </div>
+
+      {renderMode === "3d" && onCinematicChange ? (
+        <button
+          type="button"
+          onClick={() => onCinematicChange(!cinematic)}
+          aria-pressed={cinematic}
+          className={cn(
+            "flex w-full items-center justify-between rounded-md border px-3 py-2 text-left text-xs transition-colors",
+            cinematic
+              ? "border-primary/45 bg-primary/10 text-foreground"
+              : "border-border bg-background/70 text-muted-foreground hover:bg-muted"
+          )}
+        >
+          <span className="flex items-center gap-2">
+            <Orbit className="h-3.5 w-3.5" />
+            Cinematic auto-orbit
+          </span>
+          <span className="font-mono text-[10px] uppercase tracking-wide">{cinematic ? "On" : "Off"}</span>
+        </button>
+      ) : null}
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-3">
