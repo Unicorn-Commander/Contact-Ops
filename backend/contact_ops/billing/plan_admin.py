@@ -314,7 +314,7 @@ async def provision_lago_customer(
     tenant_id: uuid.UUID | str,
     plan_tier: str,
     settings: Settings,
-) -> None:
+) -> bool | None:
     """Best-effort: ensure a Lago customer exists for a freshly provisioned tenant.
 
     Called at tenant provisioning so a tenant's later metered usage events do not
@@ -327,7 +327,9 @@ async def provision_lago_customer(
 
     NEVER raises — provisioning a customer is a side channel that must not fail a
     signup. Any error is swallowed to a warning, matching the Garage-provision
-    posture at the onboard call site.
+    posture at the onboard call site. The result tells a resumable caller (the
+    org onboard, DESK-241 3) whether to stamp the step: True done, False failed
+    (retry later), None dormant (nothing to provision here).
     """
     # Imported lazily: ``provider`` imports ``contact_ops.mcp.entitlement``, which
     # triggers MCP tool registration (including tenancy.py, which imports THIS
@@ -336,10 +338,11 @@ async def provision_lago_customer(
 
     try:
         provider = get_billing_provider(settings)
-        await provider.ensure_customer(str(tenant_id), plan_tier or DEFAULT_TIER)
+        return await provider.ensure_customer(str(tenant_id), plan_tier or DEFAULT_TIER)
     except Exception as exc:  # noqa: BLE001 — customer provisioning is best-effort
         logger.warning(
             "lago_ensure_customer_failed",
             tenant_id=str(tenant_id),
             error=type(exc).__name__,
         )
+        return False
