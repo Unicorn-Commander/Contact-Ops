@@ -8,7 +8,8 @@ from typing import Any
 from uuid import UUID
 
 import structlog
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from contact_ops.agents import AgentClass, AgentContext, AgentDef, AgentResult, BaseAgent, TrustTier
@@ -324,24 +325,24 @@ async def promote_to_dlq(
     error: str,
     attempts: int,
 ) -> None:
-    await db.execute(
-        text(
-            """
-            INSERT INTO graph_sync_dlq (
-                outbox_id, tenant_id, graph_name, entity_kind, entity_id, op,
-                payload, attempts, last_error
-            )
-            VALUES (
-                :outbox_id, :tenant_id, :graph_name, :entity_kind, :entity_id, :op,
-                :payload, :attempts, :last_error
-            )
-            ON CONFLICT (outbox_id) DO UPDATE
-            SET attempts = EXCLUDED.attempts,
-                last_error = EXCLUDED.last_error,
-                promoted_at = now()
-            """
-        ),
-        {
+        await db.execute(
+            text(
+                """
+                INSERT INTO graph_sync_dlq (
+                    outbox_id, tenant_id, graph_name, entity_kind, entity_id, op,
+                    payload, attempts, last_error
+                )
+                VALUES (
+                    :outbox_id, :tenant_id, :graph_name, :entity_kind, :entity_id, :op,
+                    :payload, :attempts, :last_error
+                )
+                ON CONFLICT (outbox_id) DO UPDATE
+                SET attempts = EXCLUDED.attempts,
+                    last_error = EXCLUDED.last_error,
+                    promoted_at = now()
+                """
+            ).bindparams(bindparam("payload", type_=JSONB)),
+            {
             "outbox_id": row.id,
             "tenant_id": row.tenant_id,
             "graph_name": row.graph_name,
