@@ -19,6 +19,10 @@ import { accessTokenTenantId } from "@/lib/tokenClaims";
  *     503  → onboarding not configured on this deployment
  *     4xx/5xx → other failure
  *
+ * A user whose token already carries a workspace still calls onboard once per
+ * session, in the background, so an org whose storage or billing step never
+ * finished is retried by its existing members too (see the setup-check effect).
+ *
  * IDEMPOTENCY / NO-LOOP (the load-bearing invariant):
  *   - We only onboard when the ACCESS token's `tenant_id` is GENUINELY absent
  *     (the one claim the backend binds; the ID token is not what /mcp sees).
@@ -76,6 +80,42 @@ export async function setupPendingDelayMs(res: Response): Promise<number | null>
   return Math.min(ms, SETUP_PENDING_MAX_WAIT_MS);
 }
 
+/** POST /api/auth/onboard with the page's own Bearer access token. */
+function postOnboard(token: string): Promise<Response> {
+  // Bearer-only, matching lib/mcp.ts + useSwitchWorkspace: NO
+  // `credentials: "include"`. The endpoint sets no cookie and sending
+  // credentials would force a stricter CORS contract.
+  return fetch(`${env.mcpBaseUrl}/api/auth/onboard`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`
+    }
+  });
+}
+
+/**
+ * POST onboard and, while the answer is 503 SETUP_PENDING (an org workspace
+ * with a storage or billing step not finished yet; the server retries the
+ * missing step on every call), wait and ask again a bounded number of times.
+ * Returns the settled answer, "pending" when the retries ran out, or
+ * "cancelled".
+ */
+async function onboardUntilSettled(
+  token: string,
+  isCancelled: () => boolean
+): Promise<Response | "pending" | "cancelled"> {
+  let res = await postOnboard(token);
+  for (let attempt = 0; ; attempt++) {
+    const waitMs = await setupPendingDelayMs(res);
+    if (waitMs === null) return res;
+    if (attempt >= SETUP_PENDING_RETRIES) return "pending";
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    if (isCancelled()) return "cancelled";
+    res = await postOnboard(token);
+  }
+}
+
 export function useOnboarding(): OnboardingState {
   const auth = useAuth();
   const [phase, setPhase] = useState<OnboardingPhase>("idle");
@@ -84,6 +124,9 @@ export function useOnboarding(): OnboardingState {
   // starts (synchronously, before any await) so a Strict-Mode double-mount or a
   // re-render mid-flight cannot fire a second POST.
   const ranRef = useRef(false);
+  // Guards the once-per-session setup check for a user who already has a
+  // workspace (see the effect below).
+  const checkedRef = useRef(false);
   const [retryToken, setRetryToken] = useState(0);
 
   const isAuthenticated = auth.isAuthenticated;
@@ -116,34 +159,12 @@ export function useOnboarding(): OnboardingState {
     void (async () => {
       const token = auth.user?.access_token ?? "";
       try {
-        // Bearer-only, matching lib/mcp.ts + useSwitchWorkspace: NO
-        // `credentials: "include"`. The endpoint sets no cookie and sending
-        // credentials would force a stricter CORS contract.
-        const postOnboard = () =>
-          fetch(`${env.mcpBaseUrl}/api/auth/onboard`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`
-            }
-          });
-        let res = await postOnboard();
-
-        // An org workspace whose storage or billing step has not finished yet:
-        // the server retries the missing step on every call, so wait and ask
-        // again a few times, then hand the user a manual retry.
-        for (let attempt = 0; ; attempt++) {
-          const waitMs = await setupPendingDelayMs(res);
-          if (waitMs === null) break;
-          if (attempt >= SETUP_PENDING_RETRIES) {
-            if (cancelled) return;
-            setMessage("Your workspace is still being set up. Please try again in a moment.");
-            setPhase("error");
-            return;
-          }
-          await new Promise((resolve) => setTimeout(resolve, waitMs));
-          if (cancelled) return;
-          res = await postOnboard();
+        const res = await onboardUntilSettled(token, () => cancelled);
+        if (res === "cancelled" || cancelled) return;
+        if (res === "pending") {
+          setMessage("Your workspace is still being set up. Please try again in a moment.");
+          setPhase("error");
+          return;
         }
 
         if (res.status === 503) {
@@ -198,6 +219,38 @@ export function useOnboarding(): OnboardingState {
     // retryToken is included so a manual retry re-runs this effect after we've
     // reset ranRef in `retry()`.
   }, [isAuthenticated, hasTenant, auth, retryToken]);
+
+  // A user who already has a workspace still calls onboard ONCE per session.
+  // An org member's token can carry the org tenant while one of the org's
+  // setup steps (storage, billing) never finished, e.g. an org set up before
+  // those steps were recorded; only onboard retries a missing step, so without
+  // this call such a member would never reach the retry. The check runs in the
+  // background: the app is already usable, and a failed check never locks a
+  // member out (the next session checks again). For a personal workspace, or
+  // an org whose setup is complete, the server answers at once with
+  // provisioned: false and writes nothing. Skipped in a session that just
+  // onboarded: that run already went through the same server path.
+  useEffect(() => {
+    if (!isAuthenticated || !hasTenant || ranRef.current || checkedRef.current) return;
+    checkedRef.current = true;
+    const token = auth.user?.access_token ?? "";
+
+    void (async () => {
+      try {
+        const res = await onboardUntilSettled(token, () => false);
+        if (res === "cancelled" || res === "pending" || !res.ok) return;
+        const body = (await res.json().catch(() => null)) as { provisioned?: unknown } | null;
+        // The server moved this user into another workspace (an org member
+        // who still held a personal one) and updated Keycloak: re-mint the
+        // token so the page follows, exactly as after a first onboarding.
+        if (body?.provisioned === true) {
+          await auth.signinSilent({ forceIframeAuth: true });
+        }
+      } catch {
+        // Best-effort: the member keeps working; the next session retries.
+      }
+    })();
+  }, [isAuthenticated, hasTenant, auth]);
 
   return {
     phase,
