@@ -121,9 +121,14 @@ class Settings(BaseSettings):
     # Same trust model as the tenant_id attribute switch-workspace writes.
     OPS_CENTER_ORG_ID_CLAIM: str = ""
     OPS_CENTER_ORG_NAME_CLAIM: str = ""
-    # Service read GET /api/service/ops-center-orgs/{org_id}/tenant: callers
-    # present this as a bearer token. Empty = the route answers 503.
-    ORG_TENANT_LOOKUP_TOKEN: str = ""
+    # Service read GET /api/service/ops-center-orgs/{org_id}/tenant (GATE-201).
+    # The caller presents a Keycloak access token whose aud contains
+    # ORG_LOOKUP_AUDIENCE and whose azp is ORG_LOOKUP_CLIENT_ID; signature, iss
+    # and exp are verified in full. The general JWT middleware REFUSES this
+    # audience and this client on every other path. DORMANT (503) while the
+    # client id is empty, i.e. until that Keycloak client exists.
+    ORG_LOOKUP_AUDIENCE: str = "contact-ops-org-lookup"
+    ORG_LOOKUP_CLIENT_ID: str = ""
 
     # Tenant resolution
     TENANT_GUC_NAME: str = "app.tenant_id"

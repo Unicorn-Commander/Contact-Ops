@@ -193,12 +193,19 @@ only by the org id:
 
 ```
 GET /api/service/ops-center-orgs/{org_id}/tenant
-Authorization: Bearer <ORG_TENANT_LOOKUP_TOKEN>
+Authorization: Bearer <access token of the lookup client>
 
 200 {"ops_center_org_id": "...", "tenant_id": "...", "tenant_slug": "..."}
 404 the org owns no tenant (a personal tenant is never returned)
-401 missing or wrong service token; 422 org_id is not a UUID; 503 not configured
+401 any other token; 422 org_id is not a UUID; 503 not configured
 ```
+
+The bearer is a Keycloak access token (`typ` "Bearer") from the lookup
+client's client-credentials grant, verified in full (signature, issuer,
+expiry). Its `aud` must contain `ORG_LOOKUP_AUDIENCE`
+(`contact-ops-org-lookup` by default) and its `azp` must be
+`ORG_LOOKUP_CLIENT_ID`. That audience and client are refused on every other
+Contact-Ops route. The route stays dormant (503) until the client id is set.
 
 Never map an org to a tenant by name, email or first match.
 

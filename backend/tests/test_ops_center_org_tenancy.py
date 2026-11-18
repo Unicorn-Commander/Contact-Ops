@@ -564,11 +564,75 @@ async def test_keycloak_failure_for_a_joiner_leaves_no_membership(
 # (4) service read: tenant for org id X
 # ===========================================================================
 
-LOOKUP_TOKEN = "fixture-lookup-token-not-a-secret"
+# GATE-201: the route accepts ONLY a Keycloak access token with its OWN
+# audience (ORG_LOOKUP_AUDIENCE) AND azp == the configured lookup client
+# (ORG_LOOKUP_CLIENT_ID), with full signature / iss / exp checks. Dormant
+# (503) until the client id is configured. Fixture keys and ids are invented.
+LOOKUP_AUD = "contact-ops-org-lookup"
+LOOKUP_CLIENT = "fixture-org-lookup-client"
+LOOKUP_ISSUER = "https://auth.example.com/realms/uchub"
+LOOKUP_KID = "fixture-lookup-key"
+
+
+@pytest.fixture(scope="module")
+def lookup_keys() -> dict[str, Any]:
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    def b64(n: int) -> str:
+        return base64.urlsafe_b64encode(n.to_bytes((n.bit_length() + 7) // 8, "big")).rstrip(
+            b"="
+        ).decode()
+
+    def pem(key: Any) -> str:
+        return key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode()
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    numbers = key.public_key().public_numbers()
+    jwk = {"kty": "RSA", "kid": LOOKUP_KID, "use": "sig", "alg": "RS256",
+           "n": b64(numbers.n), "e": b64(numbers.e)}
+    return {"pem": pem(key), "other_pem": pem(other), "jwks": {"keys": [jwk]}}
+
+
+def _lookup_token(
+    pem: str,
+    *,
+    aud: Any = LOOKUP_AUD,
+    azp: str | None = LOOKUP_CLIENT,
+    iss: str = LOOKUP_ISSUER,
+    typ: str | None = "Bearer",
+    exp_in: int = 300,
+) -> str:
+    import time
+
+    from jose import jwt
+
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "sub": "5e5e5e5e-0000-4000-8000-0000000000e5",
+        "iss": iss,
+        "iat": now - 30,
+        "nbf": now - 30,
+        "exp": now + exp_in,
+    }
+    if aud is not None:
+        claims["aud"] = aud
+    if azp is not None:
+        claims["azp"] = azp
+    if typ is not None:
+        claims["typ"] = typ
+    return jwt.encode(claims, pem, algorithm="RS256", headers={"kid": LOOKUP_KID})
 
 
 @pytest.fixture
-def lookup_client(monkeypatch):
+def lookup_client(monkeypatch, lookup_keys):
     from contact_ops.api import org_tenancy
     from contact_ops.main import app
 
@@ -579,19 +643,31 @@ def lookup_client(monkeypatch):
         seen.append(str(org_id))
         return known.get(str(org_id))
 
-    monkeypatch.setattr(get_settings(), "ORG_TENANT_LOOKUP_TOKEN", LOOKUP_TOKEN, raising=False)
+    async def _jwks() -> dict[str, Any]:
+        return lookup_keys["jwks"]
+
+    s = get_settings()
+    monkeypatch.setattr(s, "KEYCLOAK_ISSUER", LOOKUP_ISSUER, raising=False)
+    monkeypatch.setattr(s, "ORG_LOOKUP_AUDIENCE", LOOKUP_AUD, raising=False)
+    monkeypatch.setattr(s, "ORG_LOOKUP_CLIENT_ID", LOOKUP_CLIENT, raising=False)
     monkeypatch.setattr(org_tenancy, "_tenant_for_org", _fake_lookup)
-    return types.SimpleNamespace(client=TestClient(app, raise_server_exceptions=False), seen=seen)
+    monkeypatch.setattr(org_tenancy, "_fetch_jwks", _jwks)
+    return types.SimpleNamespace(
+        client=TestClient(app, raise_server_exceptions=False),
+        seen=seen,
+        token=_lookup_token(lookup_keys["pem"]),
+        keys=lookup_keys,
+    )
 
 
-def _get(client: TestClient, org_id: str, token: str | None = LOOKUP_TOKEN):
+def _get(client: TestClient, org_id: str, token: str | None):
     headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
     return client.get(f"/api/service/ops-center-orgs/{org_id}/tenant", headers=headers)
 
 
 def test_lookup_returns_the_org_tenant(lookup_client):
-    resp = _get(lookup_client.client, ORG_A)
-    assert resp.status_code == 200
+    resp = _get(lookup_client.client, ORG_A, lookup_client.token)
+    assert resp.status_code == 200, resp.text
     assert resp.json() == {
         "ops_center_org_id": ORG_A,
         "tenant_id": "5a5a5a5a-0000-4000-8000-00000000005a",
@@ -600,25 +676,56 @@ def test_lookup_returns_the_org_tenant(lookup_client):
 
 
 def test_lookup_404_when_the_org_has_no_tenant(lookup_client):
-    resp = _get(lookup_client.client, ORG_NONE)
+    resp = _get(lookup_client.client, ORG_NONE, lookup_client.token)
     assert resp.status_code == 404
 
 
-def test_lookup_refuses_a_missing_or_wrong_token(lookup_client):
-    assert _get(lookup_client.client, ORG_A, token=None).status_code == 401
-    assert _get(lookup_client.client, ORG_A, token="wrong-fixture-token").status_code == 401
+def test_lookup_accepts_its_audience_among_others(lookup_client):
+    token = _lookup_token(lookup_client.keys["pem"], aud=[LOOKUP_AUD, "account"])
+    assert _get(lookup_client.client, ORG_A, token).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"aud": "contact-ops-mcp"},
+        {"aud": "contact-ops-app"},
+        {"aud": None},
+        {"azp": "contact-ops-app"},
+        {"azp": "contact-ops-mcp"},
+        {"azp": None},
+        {"iss": "https://evil.example/realms/uchub"},
+        {"exp_in": -600},
+        {"typ": "ID"},
+        {"typ": None},
+    ],
+    ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items()),
+)
+def test_lookup_refuses_any_other_token(lookup_client, overrides):
+    token = _lookup_token(lookup_client.keys["pem"], **overrides)
+    assert _get(lookup_client.client, ORG_A, token).status_code == 401
     assert lookup_client.seen == [], "no lookup runs before the caller is authenticated"
 
 
-def test_lookup_rejects_a_non_uuid_org_id(lookup_client):
-    assert _get(lookup_client.client, "Northwind").status_code == 422
+def test_lookup_refuses_a_missing_forged_or_shared_secret_token(lookup_client):
+    keys = lookup_client.keys
+    assert _get(lookup_client.client, ORG_A, None).status_code == 401
+    assert _get(lookup_client.client, ORG_A, _lookup_token(keys["other_pem"])).status_code == 401
+    header, payload, _sig = lookup_client.token.split(".")
+    assert _get(lookup_client.client, ORG_A, f"{header}.{payload}.").status_code == 401
+    assert _get(lookup_client.client, ORG_A, "fixture-shared-secret").status_code == 401
     assert lookup_client.seen == []
 
 
-def test_lookup_is_inert_until_configured(lookup_client, monkeypatch):
-    monkeypatch.setattr(get_settings(), "ORG_TENANT_LOOKUP_TOKEN", "", raising=False)
-    assert _get(lookup_client.client, ORG_A, token="").status_code == 503
-    assert _get(lookup_client.client, ORG_A).status_code == 503
+def test_lookup_rejects_a_non_uuid_org_id(lookup_client):
+    assert _get(lookup_client.client, "Northwind", lookup_client.token).status_code == 422
+    assert lookup_client.seen == []
+
+
+def test_lookup_is_dormant_until_the_client_is_configured(lookup_client, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ORG_LOOKUP_CLIENT_ID", "", raising=False)
+    assert _get(lookup_client.client, ORG_A, lookup_client.token).status_code == 503
+    assert _get(lookup_client.client, ORG_A, None).status_code == 503
     assert lookup_client.seen == []
 
 

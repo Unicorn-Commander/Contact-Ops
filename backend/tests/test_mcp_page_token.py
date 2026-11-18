@@ -449,3 +449,43 @@ def test_membership_lookup_error_is_503_not_403(
     assert "tools" not in response.text
     assert "fixture outage" not in response.text
     assert response.headers.get("retry-after")
+
+
+# ---------------------------------------------------------------------------
+# GATE-201: the org-lookup audience is refused by the general middleware on
+# every path (the lookup route authenticates itself, outside the middleware).
+# ---------------------------------------------------------------------------
+
+LOOKUP_AUD = "contact-ops-org-lookup"
+LOOKUP_CLIENT = "fixture-org-lookup-client"
+
+
+@pytest.fixture
+def lookup_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ORG_LOOKUP_AUDIENCE", LOOKUP_AUD, raising=False)
+    monkeypatch.setattr(settings, "ORG_LOOKUP_CLIENT_ID", LOOKUP_CLIENT, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("aud", "azp"),
+    [
+        # A lookup token a realm mapper also gave the MCP audience.
+        ([LOOKUP_AUD, "contact-ops-mcp"], LOOKUP_CLIENT),
+        # The lookup audience on a page-client token (the page path needs no aud).
+        (LOOKUP_AUD, "contact-ops-app"),
+        ([LOOKUP_AUD, "contact-ops-mcp"], "contact-ops-app"),
+        # The lookup client with the MCP audience only.
+        ("contact-ops-mcp", LOOKUP_CLIENT),
+    ],
+)
+def test_lookup_audience_and_client_are_refused_everywhere_else(
+    page_app, lookup_configured, monkeypatch: pytest.MonkeyPatch, rsa_keypair, aud: Any, azp: str
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    client = TestClient(page_app, raise_server_exceptions=False)
+    for tenant_id in (None, TENANT_ID):
+        token = _page_token(rsa_keypair["private_pem"], aud=aud, azp=azp, tenant_id=tenant_id)
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.post("/api/auth/onboard", headers=headers).status_code == 401
+        assert _post(page_app, token).status_code == 401

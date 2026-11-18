@@ -374,7 +374,13 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         if claims is None:
             logger.warning("jwt_invalid", error="Invalid audience")
             return None
-        # 3a. Only an access token is an API credential. Keycloak stamps every
+        # 3a. The org-lookup audience and client (GATE-201) are good for the
+        # service read alone, which authenticates itself outside this
+        # middleware. Here they are refused on every path, onboard included.
+        if self._is_org_lookup_token(claims):
+            logger.warning("jwt_org_lookup_token_refused", azp=claims.get("azp"))
+            return None
+        # 3b. Only an access token is an API credential. Keycloak stamps every
         # token with its type; an ID token ("ID") names the page client as both
         # aud and azp, so without this check it would pass as a page token.
         if not _is_access_token_type(claims):
@@ -467,6 +473,16 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 _append_effective_human_role(claims, membership_role)
 
         return claims
+
+    def _is_org_lookup_token(self, claims: dict[str, Any]) -> bool:
+        lookup_audience = self.settings.ORG_LOOKUP_AUDIENCE
+        lookup_client = self.settings.ORG_LOOKUP_CLIENT_ID
+        if lookup_audience and lookup_audience in _audiences(claims):
+            return True
+        return bool(lookup_client) and lookup_client in (
+            claims.get("azp"),
+            claims.get("client_id"),
+        )
 
     def _is_page_client_token(self, claims: dict[str, Any]) -> bool:
         """True for any Keycloak token a page client was issued, whatever its aud.
@@ -852,6 +868,15 @@ def _root_subject(claims: dict[str, Any]) -> str:
 
 
 ACCESS_TOKEN_TYP = "Bearer"
+
+
+def _audiences(claims: dict[str, Any]) -> set[str]:
+    aud = claims.get("aud")
+    if isinstance(aud, str):
+        return {aud}
+    if isinstance(aud, list):
+        return {str(a) for a in aud}
+    return set()
 
 
 def _is_audience_error(exc: Exception) -> bool:

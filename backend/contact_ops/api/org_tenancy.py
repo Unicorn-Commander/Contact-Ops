@@ -7,17 +7,22 @@ email or first match). The answer comes from ``tenant_for_ops_center_org``
 exactly, skips deprecated tenants and never returns a personal tenant.
 
 Callers are services, not users, so the route sits outside the JWT middleware
-(``SKIP_PREFIXES``) and authenticates a shared bearer token
-(``ORG_TENANT_LOOKUP_TOKEN``) in constant time. Inert (503) until that token is
-configured. No lookup runs before the caller is authenticated, and the response
-carries only the tenant id and slug.
+(``SKIP_PREFIXES``) and verifies its own bearer (GATE-201): a Keycloak access
+token (``typ`` "Bearer") signed by a realm key, from ``KEYCLOAK_ISSUER``, not
+expired, whose ``aud`` contains ``ORG_LOOKUP_AUDIENCE`` and whose ``azp`` is
+``ORG_LOOKUP_CLIENT_ID``. Nothing else passes; the general middleware refuses
+that audience and client on every other route. Inert (503) until the client id
+is configured. No lookup runs before the caller is authenticated, and the
+response carries only the tenant id and slug.
 """
 
 from __future__ import annotations
 
-import hmac
+import time
 import uuid
+from typing import Any
 
+import httpx
 import structlog
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
@@ -39,23 +44,97 @@ class OrgTenantResponse(BaseModel):
     tenant_slug: str
 
 
-def _authenticate(request: Request) -> None:
-    configured = get_settings().ORG_TENANT_LOOKUP_TOKEN
-    if not configured:
+_JWKS_CACHE: dict[str, Any] = {"keys": None, "expires": 0.0}
+
+
+async def _fetch_jwks() -> dict[str, Any] | None:
+    """The realm's signing keys, cached like the middleware's (JWKS_CACHE_TTL_SECONDS)."""
+    settings = get_settings()
+    now = time.time()
+    if _JWKS_CACHE["keys"] is not None and now < _JWKS_CACHE["expires"]:
+        return dict(_JWKS_CACHE["keys"])
+    url = settings.KEYCLOAK_JWKS_URL
+    if not url:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            keys = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("org_lookup_jwks_fetch_failed", error_type=type(exc).__name__)
+        return None
+    _JWKS_CACHE["keys"] = keys
+    _JWKS_CACHE["expires"] = now + settings.JWKS_CACHE_TTL_SECONDS
+    return dict(keys)
+
+
+def _unauthorized(reason: str) -> HTTPException:
+    logger.warning("org_lookup_token_refused", reason=reason)
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="invalid service token",
+        headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+    )
+
+
+async def _authenticate(request: Request) -> None:
+    """Verify the lookup client's access token in full, or raise 401 / 503."""
+    settings = get_settings()
+    audience = settings.ORG_LOOKUP_AUDIENCE
+    client_id = settings.ORG_LOOKUP_CLIENT_ID
+    if not (audience and client_id and settings.KEYCLOAK_ISSUER):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="org tenant lookup not configured",
         )
     header = request.headers.get("authorization", "")
-    provided = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    if not provided or not hmac.compare_digest(
-        provided.encode("utf-8"), configured.encode("utf-8")
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid service token",
-            headers={"WWW-Authenticate": "Bearer"},
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    if not token:
+        raise _unauthorized("missing bearer token")
+
+    from jose import jwt
+    from jose.exceptions import JWTError
+
+    try:
+        unverified = jwt.get_unverified_header(token)
+    except JWTError as exc:
+        raise _unauthorized("unparseable header") from exc
+    if unverified.get("alg") not in settings.JWT_ALLOWED_ALGORITHMS:
+        raise _unauthorized("algorithm not allowed")
+    jwks = await _fetch_jwks()
+    key = next(
+        (k for k in (jwks or {}).get("keys", []) if k.get("kid") == unverified.get("kid")),
+        None,
+    )
+    if key is None:
+        raise _unauthorized("unknown signing key")
+    try:
+        claims = jwt.decode(
+            token,
+            key,
+            algorithms=settings.JWT_ALLOWED_ALGORITHMS,
+            audience=audience,
+            issuer=settings.KEYCLOAK_ISSUER,
+            options={
+                "verify_signature": True,
+                "verify_aud": True,
+                "verify_iss": True,
+                "verify_exp": True,
+                "verify_nbf": True,
+                "verify_iat": True,
+                "verify_at_hash": False,
+                "require_aud": True,
+                "require_iss": True,
+                "require_exp": True,
+            },
         )
+    except JWTError as exc:
+        raise _unauthorized("verification failed") from exc
+    if claims.get("typ") != "Bearer":
+        raise _unauthorized("not an access token")
+    if claims.get("azp") != client_id:
+        raise _unauthorized("wrong client")
 
 
 async def _tenant_for_org(org_id: uuid.UUID) -> tuple[uuid.UUID, str] | None:
@@ -80,7 +159,7 @@ async def _tenant_for_org(org_id: uuid.UUID) -> tuple[uuid.UUID, str] | None:
 @router.get("/{org_id}/tenant", response_model=OrgTenantResponse)
 async def tenant_for_org(org_id: str, request: Request) -> OrgTenantResponse:
     """Return the tenant owned by ``org_id``; 404 when the org owns none."""
-    _authenticate(request)
+    await _authenticate(request)
     try:
         parsed = uuid.UUID(org_id)
     except ValueError as exc:
