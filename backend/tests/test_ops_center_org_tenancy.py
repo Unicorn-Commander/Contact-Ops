@@ -435,6 +435,131 @@ async def test_org_claim_is_ignored_while_the_switch_is_unset(org_onboarding, mo
     assert kind == "personal"
 
 
+# ---------------------------------------------------------------------------
+# DESK-241 (3): the first member's setup succeeds or rolls back as one unit.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def first_member_setup(org_onboarding, monkeypatch):
+    """org_onboarding plus recorders for audit, storage and billing."""
+    ctx = org_onboarding
+    ctx.audits = []
+    ctx.storage = []
+    ctx.billing = []
+
+    async def _audit(_request: Any, **kwargs: Any) -> None:
+        ctx.audits.append(kwargs)
+
+    async def _storage(*, tenant_slug: str, **_kwargs: Any) -> None:
+        ctx.storage.append(tenant_slug)
+
+    async def _billing(*, tenant_id: str, **_kwargs: Any) -> None:
+        ctx.billing.append(tenant_id)
+
+    monkeypatch.setattr(ctx.auth, "_emit_onboard_audit_event", _audit)
+    monkeypatch.setattr(
+        "contact_ops.services.garage_lifecycle.provision_tenant_storage", _storage
+    )
+    monkeypatch.setattr("contact_ops.billing.plan_admin.provision_lago_customer", _billing)
+    return ctx
+
+
+async def _org_rows(db: AsyncSession, org_id: str) -> tuple[int, int]:
+    tenants = (await db.execute(
+        text("SELECT count(*) FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
+        {"o": org_id},
+    )).scalar()
+    members = (await db.execute(
+        text(
+            "SELECT count(*) FROM user_tenant_membership m JOIN tenants t "
+            "ON t.id = m.tenant_id WHERE t.ops_center_org_id = CAST(:o AS uuid)"
+        ),
+        {"o": org_id},
+    )).scalar()
+    return int(tenants or 0), int(members or 0)
+
+
+def _assert_creator_setup(ctx: Any, resp: Any) -> None:
+    assert resp.provisioned is True
+    assert ctx.storage == [resp.tenant_slug], "storage is set up exactly once"
+    assert ctx.billing == [str(resp.tenant_id)], "billing is set up exactly once"
+    assert [a["mechanism"] for a in ctx.audits] == ["ops-center-org-create"]
+    assert ctx.audits[0]["uc_uid"] == UC_A
+
+
+async def test_keycloak_failure_rolls_back_the_first_member_setup(
+    first_member_setup, monkeypatch
+):
+    from fastapi import HTTPException
+
+    ctx = first_member_setup
+    real_kc = ctx.auth._set_keycloak_tenant_attributes
+    failures = {"left": 1}
+
+    async def _flaky_kc(settings, **kwargs):  # type: ignore[no-untyped-def]
+        if failures["left"]:
+            failures["left"] -= 1
+            raise ctx.auth._KeycloakError("admin_write", "fixture outage")
+        await real_kc(settings, **kwargs)
+
+    monkeypatch.setattr(ctx.auth, "_set_keycloak_tenant_attributes", _flaky_kc)
+    claims = _claims(UC_A, ops_center_org_id=ORG_A, ops_center_org_name="Northwind Fixture Co")
+
+    with pytest.raises(HTTPException) as ei:
+        await ctx.auth.onboard(_fake_request(claims))
+    assert ei.value.status_code == 502
+    assert await _org_rows(ctx.db, ORG_A) == (0, 0), "nothing half-made survives the failure"
+    assert ctx.storage == [] and ctx.billing == [] and ctx.audits == []
+
+    resp = await ctx.auth.onboard(_fake_request(claims))
+    _assert_creator_setup(ctx, resp)
+    assert await _org_rows(ctx.db, ORG_A) == (1, 1), "no duplicate tenant or membership"
+    role = (await ctx.db.execute(
+        text("SELECT role FROM user_tenant_membership WHERE user_uc_uid = :u"), {"u": UC_A}
+    )).scalar()
+    assert role == "admin"
+
+
+async def test_unset_switch_secret_rolls_back_the_first_member_setup(
+    first_member_setup, monkeypatch
+):
+    from fastapi import HTTPException
+
+    ctx = first_member_setup
+    settings = get_settings()
+    monkeypatch.setattr(settings, "KEYCLOAK_SWITCH_CLIENT_SECRET", "", raising=False)
+    claims = _claims(UC_A, ops_center_org_id=ORG_A)
+
+    with pytest.raises(HTTPException) as ei:
+        await ctx.auth.onboard(_fake_request(claims))
+    assert ei.value.status_code == 503
+    assert await _org_rows(ctx.db, ORG_A) == (0, 0)
+
+    monkeypatch.setattr(settings, "KEYCLOAK_SWITCH_CLIENT_SECRET", "fixture-secret", raising=False)
+    resp = await ctx.auth.onboard(_fake_request(claims))
+    _assert_creator_setup(ctx, resp)
+    assert await _org_rows(ctx.db, ORG_A) == (1, 1)
+
+
+async def test_keycloak_failure_for_a_joiner_leaves_no_membership(
+    first_member_setup, monkeypatch
+):
+    from fastapi import HTTPException
+
+    ctx = first_member_setup
+    first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+
+    async def _down(*_args: Any, **_kwargs: Any) -> None:
+        raise ctx.auth._KeycloakError("admin_write", "fixture outage")
+
+    monkeypatch.setattr(ctx.auth, "_set_keycloak_tenant_attributes", _down)
+    with pytest.raises(HTTPException):
+        await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert await _org_rows(ctx.db, ORG_A) == (1, 1)
+    assert ctx.storage == [first.tenant_slug] and ctx.billing == [str(first.tenant_id)]
+
+
 # ===========================================================================
 # (4) service read: tenant for org id X
 # ===========================================================================

@@ -606,7 +606,9 @@ async def _onboard_into_org(
     (admin for the first, member after), and refuses a suspended or revoked
     member or a deprecated org tenant (NULL -> 403 here). The Keycloak tenant
     attributes are then set exactly like the personal path, so the next silent
-    re-auth carries the org tenant.
+    re-auth carries the org tenant. The DB rows commit only after that
+    Keycloak write succeeds, so a failed first setup leaves nothing behind and
+    its retry is again the creator's setup.
     """
     org_name = ""
     if settings.OPS_CENTER_ORG_NAME_CLAIM:
@@ -637,41 +639,50 @@ async def _onboard_into_org(
         tenant_id_str = str(tenant_id)
         await bind_session_context(session, tenant_id_str, uc_uid, settings)
         slug = await _tenant_slug(session, tenant_id_str)
+        if not slug:
+            await session.rollback()
+            logger.error("onboard_org_slug_unreadable", uc_uid=uc_uid, tenant_id=tenant_id_str)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="workspace provisioning failed",
+            )
+
+        # Steady state: the token already points at the org tenant. No KC write.
+        if str(claims.get("tenant_id") or "") == tenant_id_str:
+            await session.commit()
+            return OnboardResponse(tenant_id=tenant_id, tenant_slug=slug, provisioned=False)
+
+        # One unit (DESK-241 3): the tenant and membership commit only once the
+        # Keycloak step has succeeded. On 503 or 502 nothing is kept, so the
+        # retry runs this same path again and a first member is still the
+        # creator: storage, billing and the 'create' audit run then. The org
+        # advisory lock is held until commit, so a second member of the same
+        # org waits instead of joining a tenant that may yet roll back.
+        if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
+            await session.rollback()
+            logger.warning("onboard_not_configured", uc_uid=uc_uid)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="onboarding not configured",
+            )
+        try:
+            await _set_keycloak_tenant_attributes(
+                settings, uc_uid=uc_uid, tenant_id=tenant_id_str, tenant_slug=slug
+            )
+        except _KeycloakError as exc:
+            await session.rollback()
+            logger.warning(
+                "onboard_keycloak_failed",
+                uc_uid=uc_uid,
+                tenant_id=tenant_id_str,
+                stage=exc.stage,
+                detail=exc.detail,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="identity provider update failed",
+            ) from exc
         await session.commit()
-
-    if not slug:
-        logger.error("onboard_org_slug_unreadable", uc_uid=uc_uid, tenant_id=tenant_id_str)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="workspace provisioning failed",
-        )
-
-    # Steady state: the token already points at the org tenant. No KC write.
-    if str(claims.get("tenant_id") or "") == tenant_id_str:
-        return OnboardResponse(tenant_id=tenant_id, tenant_slug=slug, provisioned=False)
-
-    if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
-        logger.warning("onboard_not_configured", uc_uid=uc_uid)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="onboarding not configured",
-        )
-    try:
-        await _set_keycloak_tenant_attributes(
-            settings, uc_uid=uc_uid, tenant_id=tenant_id_str, tenant_slug=slug
-        )
-    except _KeycloakError as exc:
-        logger.warning(
-            "onboard_keycloak_failed",
-            uc_uid=uc_uid,
-            tenant_id=tenant_id_str,
-            stage=exc.stage,
-            detail=exc.detail,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="identity provider update failed",
-        ) from exc
 
     await _emit_onboard_audit_event(
         request,
