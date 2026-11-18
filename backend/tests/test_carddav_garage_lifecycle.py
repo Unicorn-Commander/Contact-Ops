@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import pytest
-
 import types
 
 import httpx
+import pytest
 
 from contact_ops.services.garage_lifecycle import (
     BUCKET_KINDS,
@@ -82,7 +81,7 @@ def test_retention_for_business_cards_follows_evidence_rule() -> None:
 def _garage_settings() -> types.SimpleNamespace:
     return types.SimpleNamespace(
         GARAGE_ADMIN_ENDPOINT="http://garage.example.com:3903",
-        GARAGE_ADMIN_TOKEN="fixture-token",
+        GARAGE_ADMIN_TOKEN="fixture-token",  # noqa: S106 (invented fixture value)
     )
 
 

@@ -33,7 +33,7 @@ from starlette.testclient import TestClient
 
 from contact_ops.core.config import get_settings
 from contact_ops.services.garage_lifecycle import (
-    provision_tenant_storage as _REAL_PROVISION_STORAGE,
+    provision_tenant_storage as _real_provision_storage,
 )
 
 UC_A = "a1a1a1a1-0000-4000-8000-00000000000a"
@@ -591,7 +591,7 @@ async def test_unconfirmed_garage_buckets_are_not_stamped_and_are_retried(
     monkeypatch.setattr(s, "GARAGE_ADMIN_ENDPOINT", "http://garage.example.com:3903", raising=False)
     monkeypatch.setattr(s, "GARAGE_ADMIN_TOKEN", "fixture-token", raising=False)
     monkeypatch.setattr(s, "GARAGE_ACCESS_KEY", "", raising=False)
-    monkeypatch.setattr(garage_lifecycle, "provision_tenant_storage", _REAL_PROVISION_STORAGE)
+    monkeypatch.setattr(garage_lifecycle, "provision_tenant_storage", _real_provision_storage)
 
     garage = types.SimpleNamespace(resolves=False, lookups=0)
     real_client = httpx.AsyncClient
