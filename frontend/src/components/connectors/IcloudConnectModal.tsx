@@ -5,7 +5,7 @@
  * envelope or a tool error with a user-facing reason.
  *
  * Form fields (verbatim with backend):
- *   - apple_id      : REMOVED / @me.com / @mac.com
+ *   - apple_id      : the Apple ID email (an iCloud, me or mac mailbox)
  *   - app_password  : 16-char `xxxx-xxxx-xxxx-xxxx` (we don't enforce the
  *                     dashes; Apple shows it grouped but pastes work either way)
  *   - display_name  : free text — appears on the card & in the audit log
@@ -266,7 +266,7 @@ export function IcloudConnectModal({
               autoComplete="email"
               spellCheck={false}
               autoCapitalize="off"
-              placeholder="REMOVED"
+              placeholder="Apple ID email"
               value={appleId}
               onChange={(event) => setAppleId(event.target.value)}
               onBlur={() => setTouched((prev) => ({ ...prev, appleId: true }))}
