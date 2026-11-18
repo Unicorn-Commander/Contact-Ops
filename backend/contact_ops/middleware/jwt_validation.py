@@ -47,6 +47,11 @@ logger = structlog.get_logger(__name__)
 # drift; the endpoint in api/auth.py is mounted at this exact path.
 ONBOARD_PATH = "/api/auth/onboard"
 
+# Switch-workspace authorizes from the TARGET workspace's membership itself
+# (api/auth.py), so a member removed from the workspace their token still
+# names can move to one they belong to. Only POST, only this exact path.
+SWITCH_WORKSPACE_PATH = "/api/auth/switch-workspace"
+
 _HUMAN_ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
     "admin": "ADMIN",
@@ -229,12 +234,15 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
 
         # A page-client token (F15) binds a workspace only through an ACTIVE
         # membership, regardless of MEMBERSHIP_GATE_ENFORCED: the page reaches
-        # its own tenant and nothing else. Onboarding resolves the tenant from
-        # membership itself, so it is the one route exempt from this check.
+        # its own tenant and nothing else. Onboarding and switch-workspace
+        # authorize from membership themselves, so they are exempt here.
+        authorizes_itself = allow_missing_tenant or (
+            request.method == "POST" and request.url.path == SWITCH_WORKSPACE_PATH
+        )
         if (
             self._is_page_client_token(claims)
             and claims.get("tenant_id")
-            and not allow_missing_tenant
+            and not authorizes_itself
             and not await self._page_member(claims)
         ):
             return _forbidden("not a member of this workspace")

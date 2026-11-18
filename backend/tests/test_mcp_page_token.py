@@ -340,3 +340,87 @@ def test_non_page_client_without_mcp_audience_is_refused(
     for azp in ("some-other-client", None):
         token = _page_token(rsa_keypair["private_pem"], aud="account", azp=azp)
         assert _post(page_app, token).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (DESK-241 (4)): a member removed from the CURRENT workspace can still
+# switch to a workspace they belong to. The token still names the old tenant;
+# switch-workspace authorizes from the TARGET membership itself.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def switch_backend(monkeypatch: pytest.MonkeyPatch):
+    from contact_ops.api import auth as auth_mod
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "KEYCLOAK_SWITCH_CLIENT_SECRET", "fixture-secret", raising=False)
+    writes: list[dict[str, str]] = []
+
+    async def membership(_db: Any, uc_uid: str, tenant_id: str) -> bool:
+        return uc_uid == USER and str(tenant_id) == TENANT_ID
+
+    async def target(_db: Any, _uc_uid: str, tenant_id: str) -> dict[str, Any] | None:
+        if tenant_id != TENANT_ID:
+            return None
+        return {"slug": "fixture-still-member", "hipaa_mode": False, "isolation_mode": "standard"}
+
+    async def kc_write(_settings: Any, **kwargs: str) -> None:
+        writes.append(kwargs)
+
+    async def no_audit(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(auth_mod, "async_session_maker", _session_maker(True))
+    monkeypatch.setattr(auth_mod, "bind_session_context", _noop_bind)
+    monkeypatch.setattr(auth_mod, "_user_is_active_member", membership)
+    monkeypatch.setattr(auth_mod, "_load_target_tenant", target)
+    monkeypatch.setattr(auth_mod, "_set_keycloak_tenant_attributes", kc_write)
+    monkeypatch.setattr(auth_mod, "_emit_switch_audit_event", no_audit)
+    return writes
+
+
+def _switch(app: Any, token: str, target: str) -> Any:
+    return TestClient(app, raise_server_exceptions=False).post(
+        "/api/auth/switch-workspace",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"target_tenant_id": target},
+    )
+
+
+@pytest.mark.parametrize("aud", ACCESS_SHAPES.values(), ids=ACCESS_SHAPES.keys())
+def test_removed_member_can_switch_to_a_workspace_they_still_belong_to(
+    page_app, switch_backend, monkeypatch: pytest.MonkeyPatch, rsa_keypair, aud: Any
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], aud=aud, tenant_id=OTHER_TENANT_ID)
+    assert _post(page_app, token).status_code == 403, "the removed workspace stays closed"
+
+    response = _switch(page_app, token, TENANT_ID)
+    assert response.status_code == 200, response.text
+    assert response.json()["tenant_id"] == TENANT_ID
+    assert switch_backend == [
+        {"uc_uid": USER, "tenant_id": TENANT_ID, "tenant_slug": "fixture-still-member"}
+    ]
+
+
+def test_removed_member_cannot_switch_to_a_workspace_they_do_not_belong_to(
+    page_app, switch_backend, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], aud="account", tenant_id=OTHER_TENANT_ID)
+    third = "33333333-3333-4333-8333-333333333333"
+    assert _switch(page_app, token, third).status_code == 403
+    assert _switch(page_app, token, OTHER_TENANT_ID).status_code == 403
+    assert switch_backend == []
+
+
+def test_switch_exemption_is_post_switch_workspace_only(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], aud="account", tenant_id=OTHER_TENANT_ID)
+    client = TestClient(page_app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/auth/switch-workspace", headers=headers).status_code == 403
+    assert client.post("/api/auth/switch-workspace/x", headers=headers).status_code == 403
