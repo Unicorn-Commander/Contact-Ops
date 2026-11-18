@@ -436,26 +436,44 @@ async def test_org_claim_is_ignored_while_the_switch_is_unset(org_onboarding, mo
 
 
 # ---------------------------------------------------------------------------
-# DESK-241 (3): the first member's setup succeeds or rolls back as one unit.
+# DESK-241 (3): the first member's setup is resumable. Tenant and admin
+# membership commit first; storage and billing each stamp
+# tenants.org_*_ready_at (0055) only once they succeeded, and every onboard
+# for the org retries a step still NULL. The creator stays the creator.
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture
 def first_member_setup(org_onboarding, monkeypatch):
-    """org_onboarding plus recorders for audit, storage and billing."""
+    """org_onboarding plus recorders for audit, storage and billing.
+
+    ``ctx.storage_fail`` / ``ctx.billing_fail`` count the next calls that fail
+    (a fictional outage): storage raises, billing reports False, exactly as the
+    real step functions do.
+    """
     ctx = org_onboarding
     ctx.audits = []
     ctx.storage = []
     ctx.billing = []
+    ctx.storage_fail = 0
+    ctx.billing_fail = 0
 
     async def _audit(_request: Any, **kwargs: Any) -> None:
         ctx.audits.append(kwargs)
 
-    async def _storage(*, tenant_slug: str, **_kwargs: Any) -> None:
+    async def _storage(*, tenant_slug: str, **_kwargs: Any) -> list[str]:
         ctx.storage.append(tenant_slug)
+        if ctx.storage_fail:
+            ctx.storage_fail -= 1
+            raise RuntimeError("fixture storage outage")
+        return [f"contact-ops-{tenant_slug}-media"]
 
-    async def _billing(*, tenant_id: str, **_kwargs: Any) -> None:
+    async def _billing(*, tenant_id: str, **_kwargs: Any) -> bool:
         ctx.billing.append(tenant_id)
+        if ctx.billing_fail:
+            ctx.billing_fail -= 1
+            return False
+        return True
 
     monkeypatch.setattr(ctx.auth, "_emit_onboard_audit_event", _audit)
     monkeypatch.setattr(
@@ -480,6 +498,18 @@ async def _org_rows(db: AsyncSession, org_id: str) -> tuple[int, int]:
     return int(tenants or 0), int(members or 0)
 
 
+async def _setup_state(db: AsyncSession, org_id: str) -> tuple[str, bool, bool]:
+    row = (await db.execute(
+        text(
+            "SELECT owner_user_id::text, org_storage_ready_at IS NOT NULL, "
+            "org_billing_ready_at IS NOT NULL FROM tenants "
+            "WHERE ops_center_org_id = CAST(:o AS uuid)"
+        ),
+        {"o": org_id},
+    )).one()
+    return str(row[0]), bool(row[1]), bool(row[2])
+
+
 def _assert_creator_setup(ctx: Any, resp: Any) -> None:
     assert resp.provisioned is True
     assert ctx.storage == [resp.tenant_slug], "storage is set up exactly once"
@@ -488,9 +518,111 @@ def _assert_creator_setup(ctx: Any, resp: Any) -> None:
     assert ctx.audits[0]["uc_uid"] == UC_A
 
 
-async def test_keycloak_failure_rolls_back_the_first_member_setup(
-    first_member_setup, monkeypatch
-):
+async def _expect_setup_pending(ctx: Any, claims: dict[str, Any], step: str) -> None:
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as ei:
+        await ctx.auth.onboard(_fake_request(claims))
+    assert ei.value.status_code == 503
+    detail = cast(dict[str, Any], ei.value.detail)
+    assert detail["code"] == "SETUP_PENDING" and detail["retryable"] is True
+    assert detail["pending_steps"] == [step]
+    assert ctx.kc_calls == [], "no workspace switch while setup is unfinished"
+
+
+async def test_storage_failure_is_retried_by_the_replay(first_member_setup):
+    ctx = first_member_setup
+    ctx.storage_fail = 1
+    claims = _claims(UC_A, ops_center_org_id=ORG_A, ops_center_org_name="Northwind Fixture Co")
+
+    await _expect_setup_pending(ctx, claims, "storage")
+    assert await _setup_state(ctx.db, ORG_A) == (UC_A, False, True)
+
+    resp = await ctx.auth.onboard(_fake_request(claims))
+    assert resp.provisioned is True
+    assert ctx.storage == [resp.tenant_slug, resp.tenant_slug], "storage retried once"
+    assert ctx.billing == [str(resp.tenant_id)], "a finished step is not run again"
+    assert await _setup_state(ctx.db, ORG_A) == (UC_A, True, True)
+    assert [a["mechanism"] for a in ctx.audits] == ["ops-center-org-create"]
+    assert ctx.audits[0]["uc_uid"] == UC_A
+    assert await _org_rows(ctx.db, ORG_A) == (1, 1)
+
+
+async def test_billing_failure_is_retried_by_another_member(first_member_setup):
+    ctx = first_member_setup
+    ctx.billing_fail = 1
+
+    await _expect_setup_pending(ctx, _claims(UC_A, ops_center_org_id=ORG_A), "billing")
+    assert await _setup_state(ctx.db, ORG_A) == (UC_A, True, False)
+
+    joined = await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert joined.provisioned is True
+    assert ctx.billing == [str(joined.tenant_id)] * 2, "billing retried once"
+    assert ctx.storage == [joined.tenant_slug]
+    owner, storage_ready, billing_ready = await _setup_state(ctx.db, ORG_A)
+    assert owner == UC_A, "the retrying member never becomes the creator"
+    assert storage_ready and billing_ready
+    assert [(a["mechanism"], a["uc_uid"]) for a in ctx.audits] == [
+        ("ops-center-org-create", UC_A),
+        ("ops-center-org-join", UC_A2),
+    ]
+    role = (await ctx.db.execute(
+        text("SELECT role FROM user_tenant_membership WHERE user_uc_uid = :u"), {"u": UC_A2}
+    )).scalar()
+    assert role == "member"
+
+
+async def test_a_token_already_on_the_org_tenant_still_finishes_setup(first_member_setup):
+    """The steady-state early return must not skip a step that never ran."""
+    ctx = first_member_setup
+    ctx.storage_fail = 1
+    claims = _claims(UC_A, ops_center_org_id=ORG_A)
+    await _expect_setup_pending(ctx, claims, "storage")
+    owner, _storage_ready, _billing_ready = await _setup_state(ctx.db, ORG_A)
+    tenant_id = (await ctx.db.execute(
+        text("SELECT id::text FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
+        {"o": ORG_A},
+    )).scalar()
+
+    resp = await ctx.auth.onboard(_fake_request({**claims, "tenant_id": tenant_id}))
+    assert resp.provisioned is False, "already on the org tenant: nothing new to switch"
+    assert len(ctx.storage) == 2
+    assert await _setup_state(ctx.db, ORG_A) == (owner, True, True)
+    assert ctx.kc_calls == []
+
+
+async def test_finished_setup_makes_no_second_call(first_member_setup):
+    ctx = first_member_setup
+    first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    _assert_creator_setup(ctx, first)
+
+    # Replay with an older token (no tenant claim) and with the current one.
+    await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, tenant_id=str(first.tenant_id))
+    ))
+    await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert ctx.storage == [first.tenant_slug] and ctx.billing == [str(first.tenant_id)]
+    assert [a["mechanism"] for a in ctx.audits] == [
+        "ops-center-org-create",
+        "ops-center-org-join",
+    ], "a creator replay is not recorded as a join"
+
+
+async def test_dormant_steps_count_as_done_and_stay_unstamped(org_onboarding, monkeypatch):
+    """Storage and billing switched off: nothing to provision, setup is ready."""
+
+    async def _dormant_billing(**_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr("contact_ops.billing.plan_admin.provision_lago_customer", _dormant_billing)
+    ctx = org_onboarding
+    resp = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    assert resp.provisioned is True
+    assert await _setup_state(ctx.db, ORG_A) == (UC_A, False, False)
+
+
+async def test_keycloak_failure_is_finished_by_the_retry(first_member_setup, monkeypatch):
     from fastapi import HTTPException
 
     ctx = first_member_setup
@@ -509,8 +641,7 @@ async def test_keycloak_failure_rolls_back_the_first_member_setup(
     with pytest.raises(HTTPException) as ei:
         await ctx.auth.onboard(_fake_request(claims))
     assert ei.value.status_code == 502
-    assert await _org_rows(ctx.db, ORG_A) == (0, 0), "nothing half-made survives the failure"
-    assert ctx.storage == [] and ctx.billing == [] and ctx.audits == []
+    assert await _org_rows(ctx.db, ORG_A) == (1, 1)
 
     resp = await ctx.auth.onboard(_fake_request(claims))
     _assert_creator_setup(ctx, resp)
@@ -521,9 +652,7 @@ async def test_keycloak_failure_rolls_back_the_first_member_setup(
     assert role == "admin"
 
 
-async def test_unset_switch_secret_rolls_back_the_first_member_setup(
-    first_member_setup, monkeypatch
-):
+async def test_unset_switch_secret_creates_nothing(first_member_setup, monkeypatch):
     from fastapi import HTTPException
 
     ctx = first_member_setup
@@ -542,13 +671,14 @@ async def test_unset_switch_secret_rolls_back_the_first_member_setup(
     assert await _org_rows(ctx.db, ORG_A) == (1, 1)
 
 
-async def test_keycloak_failure_for_a_joiner_leaves_no_membership(
+async def test_keycloak_failure_for_a_joiner_is_finished_by_the_retry(
     first_member_setup, monkeypatch
 ):
     from fastapi import HTTPException
 
     ctx = first_member_setup
     first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    real_kc = ctx.auth._set_keycloak_tenant_attributes
 
     async def _down(*_args: Any, **_kwargs: Any) -> None:
         raise ctx.auth._KeycloakError("admin_write", "fixture outage")
@@ -556,8 +686,15 @@ async def test_keycloak_failure_for_a_joiner_leaves_no_membership(
     monkeypatch.setattr(ctx.auth, "_set_keycloak_tenant_attributes", _down)
     with pytest.raises(HTTPException):
         await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
-    assert await _org_rows(ctx.db, ORG_A) == (1, 1)
+    monkeypatch.setattr(ctx.auth, "_set_keycloak_tenant_attributes", real_kc)
+    again = await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert again.tenant_id == first.tenant_id and again.provisioned is True
+    assert await _org_rows(ctx.db, ORG_A) == (1, 2), "one membership for the joiner"
     assert ctx.storage == [first.tenant_slug] and ctx.billing == [str(first.tenant_id)]
+    assert [a["mechanism"] for a in ctx.audits] == [
+        "ops-center-org-create",
+        "ops-center-org-join",
+    ]
 
 
 # ===========================================================================
