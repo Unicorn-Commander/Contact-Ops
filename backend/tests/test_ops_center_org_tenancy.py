@@ -32,6 +32,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.testclient import TestClient
 
 from contact_ops.core.config import get_settings
+from contact_ops.services.garage_lifecycle import (
+    provision_tenant_storage as _REAL_PROVISION_STORAGE,
+)
 
 UC_A = "a1a1a1a1-0000-4000-8000-00000000000a"
 UC_A2 = "a2a2a2a2-0000-4000-8000-00000000000a"
@@ -566,6 +569,58 @@ async def test_storage_failure_is_retried_by_the_replay(first_member_setup):
     assert [a["mechanism"] for a in ctx.audits] == ["ops-center-org-create"]
     assert ctx.audits[0]["uc_uid"] == UC_A
     assert await _org_rows(ctx.db, ORG_A) == (1, 1)
+
+
+async def test_unconfirmed_garage_buckets_are_not_stamped_and_are_retried(
+    first_member_setup, monkeypatch
+):
+    """Garage accepts every create but no bucket lookup resolves: storage is not done.
+
+    Runs the REAL provision_tenant_storage against a fictional Garage, so the
+    stamp depends on what Garage confirmed, not on a returned list of names.
+    """
+    import httpx
+
+    from contact_ops.services import garage_lifecycle
+
+    ctx = first_member_setup
+    s = get_settings()
+    monkeypatch.setattr(s, "GARAGE_AUTO_PROVISION", True, raising=False)
+    monkeypatch.setattr(s, "DEPLOYMENT_MODE", "hosted", raising=False)
+    monkeypatch.setattr(s, "STANDALONE_MODE", False, raising=False)
+    monkeypatch.setattr(s, "GARAGE_ADMIN_ENDPOINT", "http://garage.example.com:3903", raising=False)
+    monkeypatch.setattr(s, "GARAGE_ADMIN_TOKEN", "fixture-token", raising=False)
+    monkeypatch.setattr(s, "GARAGE_ACCESS_KEY", "", raising=False)
+    monkeypatch.setattr(garage_lifecycle, "provision_tenant_storage", _REAL_PROVISION_STORAGE)
+
+    garage = types.SimpleNamespace(resolves=False, lookups=0)
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/bucket":
+            garage.lookups += 1
+            alias = request.url.params["globalAlias"]
+            if garage.resolves:
+                return httpx.Response(200, json={"id": f"id-{alias}"})
+            return httpx.Response(404)
+        return httpx.Response(200, json={})
+
+    def client(**kwargs: Any) -> httpx.AsyncClient:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    claims = _claims(UC_A, ops_center_org_id=ORG_A)
+
+    await _expect_setup_pending(ctx, claims, "storage")
+    assert garage.lookups > 0
+    assert await _setup_state(ctx.db, ORG_A) == (UC_A, False, True), "no storage stamp"
+
+    garage.resolves = True
+    lookups_before = garage.lookups
+    resp = await ctx.auth.onboard(_fake_request(claims))
+    assert resp.provisioned is True
+    assert garage.lookups > lookups_before, "the retry asked Garage again"
+    assert await _setup_state(ctx.db, ORG_A) == (UC_A, True, True)
 
 
 async def test_billing_failure_is_retried_by_another_member(first_member_setup):
