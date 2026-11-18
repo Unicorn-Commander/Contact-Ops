@@ -121,7 +121,8 @@ describe("useOnboarding: a member who already has a workspace (round 4, item 2)"
     expect(result.current.phase).toBe("done");
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toMatch(/\/api\/auth\/onboard$/);
+    // A setup-only call: the server finishes missing steps, never switches.
+    expect(url).toMatch(/\/api\/auth\/onboard\?setup_check=1$/);
     expect(init.method).toBe("POST");
     expect((init.headers as Record<string, string>).Authorization).toBe(
       `Bearer ${mockAuth.user?.access_token}`
@@ -148,14 +149,14 @@ describe("useOnboarding: a member who already has a workspace (round 4, item 2)"
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("re-auths when the server moved the member into the org workspace", async () => {
+  it("never re-auths from the check, even on a provisioned answer", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(ok()));
-    signinSilent.mockResolvedValue({ access_token: onOrgTenant() });
     const { useOnboarding } = await import("@/hooks/useOnboarding");
 
-    renderHook(() => useOnboarding());
-    await waitFor(() => expect(signinSilent).toHaveBeenCalledTimes(1));
-    expect(signinSilent).toHaveBeenCalledWith({ forceIframeAuth: true });
+    const { result } = renderHook(() => useOnboarding());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(signinSilent).not.toHaveBeenCalled();
+    expect(result.current.phase).toBe("done");
   });
 
   it("a failed check never locks out a member who has a workspace", async () => {

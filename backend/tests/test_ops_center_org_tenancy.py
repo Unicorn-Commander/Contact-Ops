@@ -623,6 +623,69 @@ async def test_unconfirmed_garage_buckets_are_not_stamped_and_are_retried(
     assert await _setup_state(ctx.db, ORG_A) == (UC_A, True, True)
 
 
+async def test_the_page_setup_check_finishes_a_step_and_never_switches(first_member_setup):
+    """The page's per-session check (setup_check) must not pull a member back.
+
+    An org member whose token points at another workspace they chose gets the
+    org's missing setup step retried, but no Keycloak write.
+    """
+    ctx = first_member_setup
+    ctx.storage_fail = 1
+    claims = _claims(UC_A, ops_center_org_id=ORG_A)
+    await _expect_setup_pending(ctx, claims, "storage")
+
+    elsewhere = str(uuid.uuid4())
+    resp = await ctx.auth.onboard(
+        _fake_request({**claims, "tenant_id": elsewhere}), setup_check=True
+    )
+    assert resp.provisioned is False, "a setup check never switches the workspace"
+    assert ctx.kc_calls == []
+    assert len(ctx.storage) == 2, "the unfinished step was still retried"
+    assert await _setup_state(ctx.db, ORG_A) == (UC_A, True, True)
+
+
+async def test_a_setup_check_still_answers_setup_pending(first_member_setup):
+    ctx = first_member_setup
+    ctx.billing_fail = 2
+    claims = _claims(UC_A, ops_center_org_id=ORG_A)
+    await _expect_setup_pending(ctx, claims, "billing")
+
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as ei:
+        await ctx.auth.onboard(
+            _fake_request({**claims, "tenant_id": str(uuid.uuid4())}), setup_check=True
+        )
+    assert ei.value.status_code == 503
+    assert cast(dict[str, Any], ei.value.detail)["code"] == "SETUP_PENDING"
+    assert len(ctx.billing) == 2 and ctx.kc_calls == []
+
+
+async def test_onboard_without_the_check_still_switches_once_setup_is_done(first_member_setup):
+    """A creator who held another workspace while setup was pending still lands in the org."""
+    ctx = first_member_setup
+    ctx.storage_fail = 1
+    personal = str(uuid.uuid4())
+    claims = _claims(UC_A, ops_center_org_id=ORG_A, tenant_id=personal)
+    await _expect_setup_pending(ctx, claims, "storage")
+
+    resp = await ctx.auth.onboard(_fake_request(claims))
+    assert resp.provisioned is True
+    assert ctx.kc_calls == [
+        {"uc_uid": UC_A, "tenant_id": str(resp.tenant_id), "tenant_slug": resp.tenant_slug}
+    ]
+
+
+def test_the_onboard_route_takes_the_setup_check_query_flag():
+    """The page sends ?setup_check=1; the route must read it as a query flag."""
+    from contact_ops.main import app
+
+    op = app.openapi()["paths"]["/api/auth/onboard"]["post"]
+    params = {p["name"]: p for p in op.get("parameters", [])}
+    assert params["setup_check"]["in"] == "query"
+    assert params["setup_check"]["schema"]["type"] == "boolean"
+
+
 async def test_billing_failure_is_retried_by_another_member(first_member_setup):
     ctx = first_member_setup
     ctx.billing_fail = 1
