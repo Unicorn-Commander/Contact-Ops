@@ -356,6 +356,20 @@ async def onboard(request: Request) -> OnboardResponse:
     preferred_username = str(claims.get("preferred_username") or "")
     email = str(claims.get("email") or "")
 
+    # (2b) Org-scoped tenancy (F5): a user signing in from an Ops-Center org
+    # creates or joins the tenant THAT ORG owns, keyed on the org id only. The
+    # personal path below never runs for them. Dormant while the claim name is
+    # unset.
+    ops_center_org_id = _ops_center_org_id(claims, settings)
+    if ops_center_org_id is not None:
+        return await _onboard_into_org(
+            request,
+            claims=claims,
+            uc_uid=uc_uid,
+            org_id=ops_center_org_id,
+            settings=settings,
+        )
+
     # (3) Idempotent fast path + (4) provisioning, in a single short-lived
     # session. We bind uc_uid for attribution but DELIBERATELY leave tenant
     # unbound at first (current_tenant_id() -> NULL): we do not yet know which
@@ -521,7 +535,7 @@ async def onboard(request: Request) -> OnboardResponse:
         from contact_ops.services.garage_lifecycle import provision_tenant_storage
 
         await provision_tenant_storage(tenant_slug=new_slug, hipaa_mode=False, settings=settings)
-    except Exception as exc:  # noqa: BLE001 — storage provisioning is best-effort
+    except Exception as exc:  # noqa: BLE001 (storage provisioning is best-effort)
         logger.warning(
             "onboard_garage_provision_failed",
             uc_uid=uc_uid,
@@ -547,6 +561,152 @@ async def onboard(request: Request) -> OnboardResponse:
         tenant_slug=new_slug,
         provisioned=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Org-scoped onboarding (F5): the Ops-Center org owns the tenant
+# ---------------------------------------------------------------------------
+
+
+def _ops_center_org_id(claims: dict[str, Any], settings: Settings) -> uuid.UUID | None:
+    """Return the verified token's Ops-Center org id, or None for a non-org user.
+
+    Only the configured claim is read, and only a UUID is accepted: a present
+    but malformed value is refused (400) rather than falling back to a personal
+    workspace, which is exactly the bug this path exists to fix.
+    """
+    claim_name = settings.OPS_CENTER_ORG_ID_CLAIM
+    if not claim_name:
+        return None
+    raw = claims.get(claim_name)
+    if raw is None or raw == "":
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError as exc:
+        logger.warning("onboard_org_claim_malformed", claim=claim_name)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="organization id claim is not valid",
+        ) from exc
+
+
+async def _onboard_into_org(
+    request: Request,
+    *,
+    claims: dict[str, Any],
+    uc_uid: str,
+    org_id: uuid.UUID,
+    settings: Settings,
+) -> OnboardResponse:
+    """Create or join the tenant owned by ``org_id`` and point the user at it.
+
+    ``provision_org_workspace`` (migration 0054, DEFINER, org advisory lock)
+    finds the tenant by org id only, adds an active membership for a new member
+    (admin for the first, member after), and refuses a suspended or revoked
+    member or a deprecated org tenant (NULL -> 403 here). The Keycloak tenant
+    attributes are then set exactly like the personal path, so the next silent
+    re-auth carries the org tenant.
+    """
+    org_name = ""
+    if settings.OPS_CENTER_ORG_NAME_CLAIM:
+        org_name = str(claims.get(settings.OPS_CENTER_ORG_NAME_CLAIM) or "")
+
+    async with async_session_maker() as session:
+        await bind_session_context(session, "", uc_uid, settings)
+        row = (
+            await session.execute(
+                text(
+                    "SELECT tenant_id, created FROM "
+                    "provision_org_workspace(:uc, CAST(:org AS uuid), :name)"
+                ),
+                {"uc": uc_uid, "org": str(org_id), "name": org_name},
+            )
+        ).first()
+        if row is None:
+            await session.rollback()
+            logger.warning(
+                "onboard_org_refused", uc_uid=uc_uid, ops_center_org_id=str(org_id)
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=NOT_A_MEMBER,
+            )
+        tenant_id = uuid.UUID(str(row[0]))
+        created = bool(row[1])
+        tenant_id_str = str(tenant_id)
+        await bind_session_context(session, tenant_id_str, uc_uid, settings)
+        slug = await _tenant_slug(session, tenant_id_str)
+        await session.commit()
+
+    if not slug:
+        logger.error("onboard_org_slug_unreadable", uc_uid=uc_uid, tenant_id=tenant_id_str)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="workspace provisioning failed",
+        )
+
+    # Steady state: the token already points at the org tenant. No KC write.
+    if str(claims.get("tenant_id") or "") == tenant_id_str:
+        return OnboardResponse(tenant_id=tenant_id, tenant_slug=slug, provisioned=False)
+
+    if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
+        logger.warning("onboard_not_configured", uc_uid=uc_uid)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="onboarding not configured",
+        )
+    try:
+        await _set_keycloak_tenant_attributes(
+            settings, uc_uid=uc_uid, tenant_id=tenant_id_str, tenant_slug=slug
+        )
+    except _KeycloakError as exc:
+        logger.warning(
+            "onboard_keycloak_failed",
+            uc_uid=uc_uid,
+            tenant_id=tenant_id_str,
+            stage=exc.stage,
+            detail=exc.detail,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="identity provider update failed",
+        ) from exc
+
+    await _emit_onboard_audit_event(
+        request,
+        claims=claims,
+        uc_uid=uc_uid,
+        tenant_id=tenant_id_str,
+        tenant_slug=slug,
+        mechanism="ops-center-org-create" if created else "ops-center-org-join",
+        ops_center_org_id=str(org_id),
+    )
+
+    if created:
+        try:
+            from contact_ops.services.garage_lifecycle import provision_tenant_storage
+
+            await provision_tenant_storage(tenant_slug=slug, hipaa_mode=False, settings=settings)
+        except Exception as exc:  # noqa: BLE001 (storage provisioning is best-effort)
+            logger.warning(
+                "onboard_garage_provision_failed",
+                uc_uid=uc_uid,
+                tenant_id=tenant_id_str,
+                error=str(exc),
+            )
+        from contact_ops.billing.plan_admin import provision_lago_customer
+
+        await provision_lago_customer(tenant_id=tenant_id_str, plan_tier="free", settings=settings)
+
+    logger.info(
+        "onboard_org_member",
+        uc_uid=uc_uid,
+        tenant_id=tenant_id_str,
+        ops_center_org_id=str(org_id),
+        created=created,
+    )
+    return OnboardResponse(tenant_id=tenant_id, tenant_slug=slug, provisioned=True)
 
 
 # ---------------------------------------------------------------------------
@@ -936,6 +1096,8 @@ async def _emit_onboard_audit_event(
     uc_uid: str,
     tenant_id: str,
     tenant_slug: str,
+    mechanism: str = "self-serve-onboard",
+    ops_center_org_id: str | None = None,
 ) -> None:
     """Write a `tenant.onboard` action_event via the audit role.
 
@@ -960,8 +1122,10 @@ async def _emit_onboard_audit_event(
         payload: dict[str, Any] = {
             "tenant_id": tenant_id,
             "tenant_slug": tenant_slug,
-            "mechanism": "self-serve-onboard",
+            "mechanism": mechanism,
         }
+        if ops_center_org_id is not None:
+            payload["ops_center_org_id"] = ops_center_org_id
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         content_hash = hashlib.sha256(payload_json.encode("utf-8")).digest()
 

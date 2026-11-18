@@ -31,6 +31,7 @@ from contact_ops.api.chat import router as chat_router
 from contact_ops.api.connectors import router as connectors_router
 from contact_ops.api.import_csv import router as import_csv_router
 from contact_ops.api.import_vcard import router as import_vcard_router
+from contact_ops.api.org_tenancy import router as org_tenancy_router
 from contact_ops.api.people import router as people_router
 from contact_ops.api.test_brigade_jwt import router as test_brigade_jwt_router
 from contact_ops.api.webhooks import router as webhooks_router
@@ -410,6 +411,7 @@ def create_application() -> FastAPI:
     # SKIP_PREFIXES — see middleware/jwt_validation.py. Fails closed (503) until a
     # signature can be verified.
     app.include_router(webhooks_router)
+    app.include_router(org_tenancy_router)
     app.include_router(import_vcard_router)
     app.include_router(import_csv_router)
     app.include_router(well_known_router)

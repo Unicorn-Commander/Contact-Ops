@@ -154,6 +154,8 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         "/api/connectors/m365/oauth/callback",
         "/api/connectors/gmail/oauth/callback",
         "/api/webhooks/lago",
+        # Service-token route; authenticates its own bearer (api/org_tenancy.py).
+        "/api/service/ops-center-orgs",
     )
 
     def __init__(self, app: Any, settings: Settings) -> None:

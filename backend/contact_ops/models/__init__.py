@@ -49,6 +49,9 @@ class Tenant(Base):
     # tenants default to 'free'.
     plan_tier: Mapped[str] = mapped_column(Text, nullable=False, server_default=sa.text("'free'"))
     parent_tenant_id: Mapped[uuid_module.UUID | None] = mapped_column(ForeignKey("tenants.id"))
+    # The Ops-Center organization that owns this tenant (migration 0054). Unique;
+    # never set on a personal tenant. Other apps map org -> tenant by this only.
+    ops_center_org_id: Mapped[uuid_module.UUID | None] = mapped_column(PGUUID)
     branding: Mapped[dict] = mapped_column(JSONB, default=dict)
     retention_policy: Mapped[dict] = mapped_column(JSONB, default=dict)
     hipaa_mode: Mapped[bool] = mapped_column(Boolean, default=False)

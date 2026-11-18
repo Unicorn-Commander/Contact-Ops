@@ -110,6 +110,20 @@ class Settings(BaseSettings):
     SIGNUP_ENABLED: bool = False
     SIGNUP_MODE: Literal["suite", "standalone"] = "suite"
     SUITE_SIGNUP_URL: str = ""
+    # Org-scoped tenancy (F5). A user who signs in from an Ops-Center
+    # organization creates or joins the tenant that org owns, keyed ONLY on the
+    # org id (tenants.ops_center_org_id, migration 0054). DORMANT while the
+    # claim name is empty: onboarding then keeps the personal-workspace path.
+    # The claim must carry the Ops-Center org UUID; the name claim is display
+    # text for a newly created tenant and never selects one. The claim MUST be
+    # mapped from an attribute only admins (Ops-Center) can write: a user who
+    # could edit it could name another org's id and join that org's tenant.
+    # Same trust model as the tenant_id attribute switch-workspace writes.
+    OPS_CENTER_ORG_ID_CLAIM: str = ""
+    OPS_CENTER_ORG_NAME_CLAIM: str = ""
+    # Service read GET /api/service/ops-center-orgs/{org_id}/tenant: callers
+    # present this as a bearer token. Empty = the route answers 503.
+    ORG_TENANT_LOOKUP_TOKEN: str = ""
 
     # Tenant resolution
     TENANT_GUC_NAME: str = "app.tenant_id"

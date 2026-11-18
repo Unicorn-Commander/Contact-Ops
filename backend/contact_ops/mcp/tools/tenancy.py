@@ -61,7 +61,9 @@ SLUG_TAKEN = "SLUG_TAKEN"
 ORG_NOT_FOUND = "ORG_NOT_FOUND"
 
 GRAPH_MODES = ("shared", "per_org_graph", "per_org_instance")
-TENANT_KINDS = tuple(kind.value for kind in TenantKind)
+# Org-owned tenants are created only by Ops-Center org onboarding, which also
+# records the owning org id; create_tenant cannot mint one without it.
+TENANT_KINDS = tuple(kind.value for kind in TenantKind if kind is not TenantKind.organization)
 MEMBERSHIP_VISIBILITIES = ("visible", "hidden", "archived")
 CONSENT_BASES = tuple(member.value for member in ConsentBasis)
 
