@@ -56,6 +56,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        transaction_per_migration=True,
     )
 
     with context.begin_transaction():
@@ -63,7 +64,15 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    # One transaction per revision. Current Postgres 16 minors refuse a PL/pgSQL
+    # trigger (touch_updated) that saw a table's old row type earlier in the same
+    # transaction, so a whole-chain transaction fails at 0041's tenants
+    # backfill on a fresh database. Each revision stays atomic on its own.
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        transaction_per_migration=True,
+    )
 
     with context.begin_transaction():
         context.run_migrations()
