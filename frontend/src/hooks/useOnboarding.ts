@@ -14,6 +14,8 @@ import { accessTokenTenantId } from "@/lib/tokenClaims";
  * Backend contract:
  *   POST {mcpBaseUrl}/api/auth/onboard   (Bearer access token, no body)
  *     200  → personal workspace provisioned + KC `tenant_id` attribute set
+ *     503 SETUP_PENDING → an org workspace exists but a setup step (storage,
+ *                         billing) is not finished; retried after Retry-After
  *     503  → onboarding not configured on this deployment
  *     4xx/5xx → other failure
  *
@@ -51,6 +53,28 @@ export type OnboardingState = {
   retry: () => void;
 };
 
+/** Bounded automatic retries of an unfinished org setup before asking the user. */
+export const SETUP_PENDING_RETRIES = 5;
+const SETUP_PENDING_MAX_WAIT_MS = 30_000;
+
+/**
+ * For a 503 SETUP_PENDING answer, the wait in ms before retrying; otherwise
+ * null (a plain 503 means onboarding is not configured here).
+ */
+export async function setupPendingDelayMs(res: Response): Promise<number | null> {
+  if (res.status !== 503) return null;
+  let body: unknown;
+  try {
+    body = await res.clone().json();
+  } catch {
+    return null;
+  }
+  const detail = (body as { detail?: { code?: unknown } } | null)?.detail;
+  if (!detail || typeof detail !== "object" || detail.code !== "SETUP_PENDING") return null;
+  const seconds = Number(res.headers.get("Retry-After"));
+  const ms = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 5000;
+  return Math.min(ms, SETUP_PENDING_MAX_WAIT_MS);
+}
 
 export function useOnboarding(): OnboardingState {
   const auth = useAuth();
@@ -95,13 +119,32 @@ export function useOnboarding(): OnboardingState {
         // Bearer-only, matching lib/mcp.ts + useSwitchWorkspace: NO
         // `credentials: "include"`. The endpoint sets no cookie and sending
         // credentials would force a stricter CORS contract.
-        const res = await fetch(`${env.mcpBaseUrl}/api/auth/onboard`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`
+        const postOnboard = () =>
+          fetch(`${env.mcpBaseUrl}/api/auth/onboard`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`
+            }
+          });
+        let res = await postOnboard();
+
+        // An org workspace whose storage or billing step has not finished yet:
+        // the server retries the missing step on every call, so wait and ask
+        // again a few times, then hand the user a manual retry.
+        for (let attempt = 0; ; attempt++) {
+          const waitMs = await setupPendingDelayMs(res);
+          if (waitMs === null) break;
+          if (attempt >= SETUP_PENDING_RETRIES) {
+            if (cancelled) return;
+            setMessage("Your workspace is still being set up. Please try again in a moment.");
+            setPhase("error");
+            return;
           }
-        });
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          if (cancelled) return;
+          res = await postOnboard();
+        }
 
         if (res.status === 503) {
           if (cancelled) return;
