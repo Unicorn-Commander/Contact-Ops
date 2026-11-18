@@ -1,0 +1,511 @@
+"""F5: a user who signs in from an Ops-Center org lands in a tenant OWNED BY THAT ORG.
+
+Migration 0054 adds ``tenants.ops_center_org_id`` (unique, never on a personal
+tenant), ``provision_org_workspace`` (create-or-join by org id under an org
+advisory lock) and ``tenant_for_ops_center_org`` (the service lookup). The org
+id is the ONLY key: never a name, an email or a first match.
+
+Four layers:
+  (1) the DB functions, run AS the RLS-subject ``contact_ops_runtime`` role with
+      no tenant bound (the first-login posture);
+  (2) isolation: org A's user never reads or writes org B's tenant, two orgs
+      never share a tenant, a personal tenant is never an org-id answer;
+  (3) the onboard handler: an org claim routes to the org tenant, never to a
+      personal workspace named after the email;
+  (4) the service read ``GET /api/service/ops-center-orgs/{org_id}/tenant``.
+
+Every identity and org id here is invented.
+"""
+
+from __future__ import annotations
+
+import types
+import uuid
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any, cast
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.testclient import TestClient
+
+from contact_ops.core.config import get_settings
+
+UC_A = "a1a1a1a1-0000-4000-8000-00000000000a"
+UC_A2 = "a2a2a2a2-0000-4000-8000-00000000000a"
+UC_B = "b1b1b1b1-0000-4000-8000-00000000000b"
+UC_P = "c1c1c1c1-0000-4000-8000-00000000000c"
+ORG_A = "0a0a0a0a-1111-4111-8111-0000000000aa"
+ORG_B = "0b0b0b0b-2222-4222-8222-0000000000bb"
+ORG_NONE = "0c0c0c0c-3333-4333-8333-0000000000cc"
+ISSUER = "https://test-keycloak.invalid/realms/uchub"
+
+
+# ===========================================================================
+# (1) + (2) DB functions and isolation
+# ===========================================================================
+
+
+@pytest.fixture(scope="module")
+def rt_engine(postgres_container: str):
+    sync_url = postgres_container.replace("postgresql+asyncpg://", "postgresql://")
+    eng = create_engine(sync_url, future=True)
+    with eng.begin() as c:
+        c.execute(text(
+            "DO $$ BEGIN CREATE ROLE contact_ops_runtime LOGIN PASSWORD 'rtpw' "
+            "NOSUPERUSER NOBYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END $$"
+        ))
+        c.execute(text("GRANT contact_ops_app TO contact_ops_runtime"))
+    yield eng
+    eng.dispose()
+
+
+def _org(c, uc_uid: str, org_id: str, name: str = "") -> tuple[str | None, bool | None]:
+    row = c.execute(
+        text("SELECT tenant_id, created FROM provision_org_workspace(:u, CAST(:o AS uuid), :n)"),
+        {"u": uc_uid, "o": org_id, "n": name},
+    ).first()
+    if row is None:
+        return None, None
+    return str(row[0]), bool(row[1])
+
+
+def _lookup(c, org_id: str) -> list[Any]:
+    return list(c.execute(
+        text("SELECT tenant_id, tenant_slug FROM tenant_for_ops_center_org(CAST(:o AS uuid))"),
+        {"o": org_id},
+    ).all())
+
+
+def _personal(c, uc_uid: str) -> str:
+    return str(c.execute(
+        text("SELECT provision_personal_workspace(:u, :n, :e)"),
+        {"u": uc_uid, "n": "fixture", "e": "REMOVED"},
+    ).scalar())
+
+
+def test_first_org_member_creates_an_org_owned_tenant(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id, created = _org(c, UC_A, ORG_A, "Northwind Fixture Co")
+            assert tenant_id and created is True
+
+            c.execute(text("RESET ROLE"))
+            row = c.execute(
+                text(
+                    "SELECT kind::text, ops_center_org_id::text, display_name, slug, "
+                    "owner_user_id::text FROM tenants WHERE id = CAST(:t AS uuid)"
+                ),
+                {"t": tenant_id},
+            ).mappings().one()
+            assert row["kind"] == "organization"
+            assert row["ops_center_org_id"] == ORG_A
+            assert row["display_name"] == "Northwind Fixture Co"
+            assert row["slug"].startswith("northwind-fixture-co-")
+            assert row["owner_user_id"] == UC_A
+            members = c.execute(
+                text(
+                    "SELECT user_uc_uid, role, status FROM user_tenant_membership "
+                    "WHERE tenant_id = CAST(:t AS uuid)"
+                ),
+                {"t": tenant_id},
+            ).all()
+            assert [tuple(m) for m in members] == [(UC_A, "admin", "active")]
+        finally:
+            trans.rollback()
+
+
+def test_second_org_member_joins_the_same_tenant(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            first, _ = _org(c, UC_A, ORG_A, "Northwind Fixture Co")
+            second, created = _org(c, UC_A2, ORG_A, "Renamed In Ops-Center")
+            assert second == first and created is False
+            replay, created_again = _org(c, UC_A2, ORG_A)
+            assert replay == first and created_again is False
+
+            c.execute(text("RESET ROLE"))
+            assert c.execute(
+                text("SELECT count(*) FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
+                {"o": ORG_A},
+            ).scalar() == 1
+            role = c.execute(
+                text(
+                    "SELECT role FROM user_tenant_membership "
+                    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+                ),
+                {"u": UC_A2, "t": first},
+            ).scalar()
+            assert role == "member"
+        finally:
+            trans.rollback()
+
+
+def test_org_member_with_personal_tenant_still_gets_the_org_tenant(rt_engine):
+    """The personal fast path (any active membership wins) must not swallow an org user."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            personal = _personal(c, UC_A)
+            org_tenant, created = _org(c, UC_A, ORG_A, "Northwind Fixture Co")
+            assert org_tenant != personal and created is True
+        finally:
+            trans.rollback()
+
+
+def test_revoked_member_is_not_silently_readmitted(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id, _ = _org(c, UC_A, ORG_A)
+            _org(c, UC_A2, ORG_A)
+            c.execute(text("RESET ROLE"))
+            c.execute(
+                text(
+                    "UPDATE user_tenant_membership SET status = 'revoked' "
+                    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+                ),
+                {"u": UC_A2, "t": tenant_id},
+            )
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _org(c, UC_A2, ORG_A) == (None, None)
+        finally:
+            trans.rollback()
+
+
+def test_lookup_matches_org_id_only(rt_engine):
+    """Same display name, different org ids: each id answers with its own tenant."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            t_a, _ = _org(c, UC_A, ORG_A, "Same Name Fixture")
+            t_b, _ = _org(c, UC_B, ORG_B, "Same Name Fixture")
+            assert t_a != t_b
+            assert [str(r[0]) for r in _lookup(c, ORG_A)] == [t_a]
+            assert [str(r[0]) for r in _lookup(c, ORG_B)] == [t_b]
+            assert _lookup(c, ORG_NONE) == []
+        finally:
+            trans.rollback()
+
+
+def test_two_orgs_never_share_a_tenant(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            t_a, _ = _org(c, UC_A, ORG_A)
+            t_b, _ = _org(c, UC_B, ORG_B)
+            assert t_a != t_b
+            c.execute(text("RESET ROLE"))
+            nested = c.begin_nested()
+            with pytest.raises(IntegrityError):
+                c.execute(
+                    text(
+                        "UPDATE tenants SET ops_center_org_id = CAST(:o AS uuid) "
+                        "WHERE id = CAST(:t AS uuid)"
+                    ),
+                    {"o": ORG_A, "t": t_b},
+                )
+            nested.rollback()
+        finally:
+            trans.rollback()
+
+
+def test_personal_tenant_is_never_an_org_id_answer(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            personal = _personal(c, UC_P)
+            assert _lookup(c, ORG_NONE) == []
+            c.execute(text("RESET ROLE"))
+            nested = c.begin_nested()
+            with pytest.raises(IntegrityError):
+                c.execute(
+                    text(
+                        "UPDATE tenants SET ops_center_org_id = CAST(:o AS uuid) "
+                        "WHERE id = CAST(:t AS uuid)"
+                    ),
+                    {"o": ORG_NONE, "t": personal},
+                )
+            nested.rollback()
+        finally:
+            trans.rollback()
+
+
+def test_deprecated_org_tenant_is_not_returned_or_reopened(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id, _ = _org(c, UC_A, ORG_A)
+            c.execute(text("RESET ROLE"))
+            c.execute(
+                text("UPDATE tenants SET deprecated_at = now() WHERE id = CAST(:t AS uuid)"),
+                {"t": tenant_id},
+            )
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _lookup(c, ORG_A) == []
+            assert _org(c, UC_A2, ORG_A) == (None, None)
+        finally:
+            trans.rollback()
+
+
+def test_org_a_member_cannot_read_or_write_org_b_tenant(rt_engine):
+    """RLS bound to org A's tenant as org A's user: org B's rows are invisible and unwritable."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            t_a, _ = _org(c, UC_A, ORG_A)
+            t_b, _ = _org(c, UC_B, ORG_B)
+            c.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": t_a})
+            c.execute(text("SELECT set_config('app.uc_uid', :u, true)"), {"u": UC_A})
+
+            assert c.execute(
+                text("SELECT count(*) FROM tenants WHERE id = CAST(:t AS uuid)"), {"t": t_b}
+            ).scalar() == 0
+            assert c.execute(
+                text("SELECT user_is_active_member(:u, CAST(:t AS uuid))"),
+                {"u": UC_A, "t": t_b},
+            ).scalar() is False
+            assert c.execute(
+                text("SELECT user_is_active_member(:u, CAST(:t AS uuid))"),
+                {"u": UC_A, "t": t_a},
+            ).scalar() is True
+
+            nested = c.begin_nested()
+            with pytest.raises(DBAPIError):
+                c.execute(
+                    text(
+                        "INSERT INTO persons (id, display_name, canonical_owner_tenant_id) "
+                        "VALUES (gen_random_uuid(), 'Fixture Person', CAST(:t AS uuid))"
+                    ),
+                    {"t": t_b},
+                )
+            nested.rollback()
+        finally:
+            trans.rollback()
+
+
+def test_org_functions_are_security_definer(rt_engine):
+    with rt_engine.connect() as c:
+        rows = dict(c.execute(text(
+            "SELECT proname, prosecdef FROM pg_proc WHERE proname IN "
+            "('provision_org_workspace', 'tenant_for_ops_center_org')"
+        )).all())
+    assert rows == {"provision_org_workspace": True, "tenant_for_ops_center_org": True}
+
+
+# ===========================================================================
+# (3) onboard handler: an org claim routes to the org tenant
+# ===========================================================================
+
+
+def _session_factory(session: AsyncSession) -> Any:
+    @asynccontextmanager
+    async def _ctx() -> AsyncGenerator[AsyncSession, None]:
+        yield session
+
+    return cast(Any, _ctx)
+
+
+def _fake_request(claims: dict[str, Any]) -> Any:
+    req = types.SimpleNamespace(state=types.SimpleNamespace(jwt_claims=claims))
+    req.headers = {}
+    return cast(Any, req)
+
+
+def _claims(sub: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "sub": sub,
+        "uc_uid": sub,
+        "iss": ISSUER,
+        "preferred_username": "fixture.user",
+        "email": "REMOVED",
+        **extra,
+    }
+
+
+@pytest.fixture
+def org_onboarding(db_session, monkeypatch):
+    from contact_ops.api import auth as auth_mod
+
+    s = get_settings()
+    monkeypatch.setattr(s, "KEYCLOAK_ISSUER", ISSUER, raising=False)
+    monkeypatch.setattr(s, "KEYCLOAK_SWITCH_CLIENT_SECRET", "fixture-secret", raising=False)
+    monkeypatch.setattr(s, "OPS_CENTER_ORG_ID_CLAIM", "ops_center_org_id", raising=False)
+    monkeypatch.setattr(s, "OPS_CENTER_ORG_NAME_CLAIM", "ops_center_org_name", raising=False)
+    monkeypatch.setattr(auth_mod, "async_session_maker", _session_factory(db_session))
+
+    kc_calls: list[dict[str, str]] = []
+
+    async def _fake_kc(settings, *, uc_uid, tenant_id, tenant_slug):  # type: ignore[no-untyped-def]
+        kc_calls.append({"uc_uid": uc_uid, "tenant_id": tenant_id, "tenant_slug": tenant_slug})
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(auth_mod, "_set_keycloak_tenant_attributes", _fake_kc)
+    monkeypatch.setattr(auth_mod, "_emit_onboard_audit_event", _noop)
+    monkeypatch.setattr("contact_ops.billing.plan_admin.provision_lago_customer", _noop)
+    return types.SimpleNamespace(auth=auth_mod, kc_calls=kc_calls, db=db_session)
+
+
+async def test_onboard_with_org_claim_lands_in_the_org_tenant(org_onboarding):
+    ctx = org_onboarding
+    claims = _claims(UC_A, ops_center_org_id=ORG_A, ops_center_org_name="Northwind Fixture Co")
+    resp = await ctx.auth.onboard(_fake_request(claims))
+    assert resp.provisioned is True
+
+    row = (await ctx.db.execute(
+        text("SELECT kind::text, ops_center_org_id::text FROM tenants WHERE id = CAST(:t AS uuid)"),
+        {"t": str(resp.tenant_id)},
+    )).one()
+    assert tuple(row) == ("organization", ORG_A)
+    personal = (await ctx.db.execute(
+        text("SELECT count(*) FROM tenants WHERE owner_user_id = CAST(:u AS uuid) "
+             "AND kind = 'personal'"),
+        {"u": UC_A},
+    )).scalar()
+    assert personal == 0, "an org user must not get a personal tenant named after the email"
+    assert ctx.kc_calls == [
+        {"uc_uid": UC_A, "tenant_id": str(resp.tenant_id), "tenant_slug": resp.tenant_slug}
+    ]
+
+
+async def test_onboard_second_org_user_joins_and_replay_is_idempotent(org_onboarding):
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    joined = await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert joined.tenant_id == first.tenant_id and joined.provisioned is True
+
+    replay = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A2, ops_center_org_id=ORG_A, tenant_id=str(first.tenant_id))
+    ))
+    assert replay.tenant_id == first.tenant_id and replay.provisioned is False
+    assert len(ctx.kc_calls) == 2, "the steady-state replay makes no Keycloak write"
+
+
+async def test_onboard_two_orgs_get_two_tenants(org_onboarding):
+    ctx = org_onboarding
+    a = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    b = await ctx.auth.onboard(_fake_request(_claims(UC_B, ops_center_org_id=ORG_B)))
+    assert a.tenant_id != b.tenant_id
+
+
+async def test_onboard_rejects_a_malformed_org_claim(org_onboarding):
+    from fastapi import HTTPException
+
+    ctx = org_onboarding
+    with pytest.raises(HTTPException) as ei:
+        await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id="Northwind")))
+    assert ei.value.status_code == 400
+    assert ctx.kc_calls == []
+
+
+async def test_onboard_without_org_claim_keeps_the_personal_path(org_onboarding):
+    ctx = org_onboarding
+    resp = await ctx.auth.onboard(_fake_request(_claims(UC_P)))
+    kind = (await ctx.db.execute(
+        text("SELECT kind::text FROM tenants WHERE id = CAST(:t AS uuid)"),
+        {"t": str(resp.tenant_id)},
+    )).scalar()
+    assert kind == "personal"
+
+
+async def test_org_claim_is_ignored_while_the_switch_is_unset(org_onboarding, monkeypatch):
+    """Dormant by default: with no claim name configured, behaviour is unchanged."""
+    ctx = org_onboarding
+    monkeypatch.setattr(get_settings(), "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
+    resp = await ctx.auth.onboard(_fake_request(_claims(UC_P, ops_center_org_id=ORG_A)))
+    kind = (await ctx.db.execute(
+        text("SELECT kind::text FROM tenants WHERE id = CAST(:t AS uuid)"),
+        {"t": str(resp.tenant_id)},
+    )).scalar()
+    assert kind == "personal"
+
+
+# ===========================================================================
+# (4) service read: tenant for org id X
+# ===========================================================================
+
+LOOKUP_TOKEN = "fixture-lookup-token-not-a-secret"
+
+
+@pytest.fixture
+def lookup_client(monkeypatch):
+    from contact_ops.api import org_tenancy
+    from contact_ops.main import app
+
+    seen: list[str] = []
+    known = {ORG_A: (uuid.UUID("5a5a5a5a-0000-4000-8000-00000000005a"), "northwind-fixture-abc123")}
+
+    async def _fake_lookup(org_id: uuid.UUID):  # type: ignore[no-untyped-def]
+        seen.append(str(org_id))
+        return known.get(str(org_id))
+
+    monkeypatch.setattr(get_settings(), "ORG_TENANT_LOOKUP_TOKEN", LOOKUP_TOKEN, raising=False)
+    monkeypatch.setattr(org_tenancy, "_tenant_for_org", _fake_lookup)
+    return types.SimpleNamespace(client=TestClient(app, raise_server_exceptions=False), seen=seen)
+
+
+def _get(client: TestClient, org_id: str, token: str | None = LOOKUP_TOKEN):
+    headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
+    return client.get(f"/api/service/ops-center-orgs/{org_id}/tenant", headers=headers)
+
+
+def test_lookup_returns_the_org_tenant(lookup_client):
+    resp = _get(lookup_client.client, ORG_A)
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "ops_center_org_id": ORG_A,
+        "tenant_id": "5a5a5a5a-0000-4000-8000-00000000005a",
+        "tenant_slug": "northwind-fixture-abc123",
+    }
+
+
+def test_lookup_404_when_the_org_has_no_tenant(lookup_client):
+    resp = _get(lookup_client.client, ORG_NONE)
+    assert resp.status_code == 404
+
+
+def test_lookup_refuses_a_missing_or_wrong_token(lookup_client):
+    assert _get(lookup_client.client, ORG_A, token=None).status_code == 401
+    assert _get(lookup_client.client, ORG_A, token="wrong-fixture-token").status_code == 401
+    assert lookup_client.seen == [], "no lookup runs before the caller is authenticated"
+
+
+def test_lookup_rejects_a_non_uuid_org_id(lookup_client):
+    assert _get(lookup_client.client, "Northwind").status_code == 422
+    assert lookup_client.seen == []
+
+
+def test_lookup_is_inert_until_configured(lookup_client, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ORG_TENANT_LOOKUP_TOKEN", "", raising=False)
+    assert _get(lookup_client.client, ORG_A, token="").status_code == 503
+    assert _get(lookup_client.client, ORG_A).status_code == 503
+    assert lookup_client.seen == []
+
+
+async def test_lookup_query_uses_the_definer_function(db_session, monkeypatch):
+    """The real query path: org id in, org tenant out; personal tenants never."""
+    from contact_ops.api import org_tenancy
+
+    monkeypatch.setattr(org_tenancy, "async_session_maker", _session_factory(db_session))
+    row = (await db_session.execute(
+        text("SELECT tenant_id FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org')"),
+        {"u": UC_A, "o": ORG_A},
+    )).one()
+    found = await org_tenancy._tenant_for_org(uuid.UUID(ORG_A))
+    assert found is not None and found[0] == row[0]
+    assert await org_tenancy._tenant_for_org(uuid.UUID(ORG_NONE)) is None
