@@ -52,6 +52,7 @@ def _page_token(
     azp: str | None = "contact-ops-app",
     tenant_id: str | None = TENANT_ID,
     issuer: str = ISSUER,
+    typ: str | None = "Bearer",
 ) -> str:
     from jose import jwt
 
@@ -60,13 +61,14 @@ def _page_token(
         "sub": USER,
         "iss": issuer,
         "aud": aud,
-        "typ": "Bearer",
         "iat": now - 30,
         "exp": now + 300,
         "nbf": now - 30,
     }
     if azp is not None:
         claims["azp"] = azp
+    if typ is not None:
+        claims["typ"] = typ
     if tenant_id is not None:
         claims["tenant_id"] = tenant_id
     return jwt.encode(
@@ -217,3 +219,49 @@ def test_page_audience_is_off_when_no_page_client_is_configured(
     monkeypatch.setattr(get_settings(), "KEYCLOAK_PAGE_CLIENT_IDS", [], raising=False)
     _serve_jwks(monkeypatch, rsa_keypair["jwk"])
     assert _post(page_app, _page_token(rsa_keypair["private_pem"])).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (DESK-241 (1)): an ID token is never an API credential.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "aud",
+    ["contact-ops-app", ["contact-ops-app", "contact-ops-mcp"], "contact-ops-mcp"],
+)
+def test_id_token_is_refused_at_mcp(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair, aud: str | list[str]
+):
+    """A contact-ops-app ID token (typ "ID") names the client as aud and azp; still 401."""
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], aud=aud, typ="ID")
+    response = _post(page_app, token)
+    assert response.status_code == 401
+    assert "tools" not in response.text
+
+
+def test_id_token_is_refused_at_onboard_and_switch(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    client = TestClient(page_app, raise_server_exceptions=False)
+    for tenant_id in (None, TENANT_ID):
+        token = _page_token(rsa_keypair["private_pem"], typ="ID", tenant_id=tenant_id)
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.post("/api/auth/onboard", headers=headers).status_code == 401
+        switched = client.post(
+            "/api/auth/switch-workspace",
+            headers=headers,
+            json={"target_tenant_id": TENANT_ID},
+        )
+        assert switched.status_code == 401
+
+
+@pytest.mark.parametrize("typ", ["Refresh", "Logout", "", "bearer"])
+def test_non_access_token_types_are_refused(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair, typ: str
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], typ=typ)
+    assert _post(page_app, token).status_code == 401

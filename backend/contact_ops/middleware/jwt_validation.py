@@ -356,6 +356,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         if claims is None:
             logger.warning("jwt_invalid", error="Invalid audience")
             return None
+        # 3a. Only an access token is an API credential. Keycloak stamps every
+        # token with its type; an ID token ("ID") names the page client as both
+        # aud and azp, so without this check it would pass as a page token.
+        if not _is_access_token_type(claims):
+            logger.warning("jwt_not_access_token", typ=claims.get("typ"))
+            return None
         if accepted_audience != self.settings.KEYCLOAK_AUDIENCE and (
             claims.get("azp") != accepted_audience
         ):
@@ -822,6 +828,19 @@ def _root_subject(claims: dict[str, Any]) -> str:
             return str(sub) if sub else ""
         current = act
     return ""
+
+
+ACCESS_TOKEN_TYP = "Bearer"
+
+
+def _is_access_token_type(claims: dict[str, Any]) -> bool:
+    """False for any token Keycloak typed as something other than an access token.
+
+    ID, Refresh and Logout tokens carry their own ``typ``. A token without a
+    ``typ`` passes here (non-Keycloak issuers on the MCP audience); the page
+    path additionally requires ``typ == "Bearer"``.
+    """
+    return "typ" not in claims or claims["typ"] == ACCESS_TOKEN_TYP
 
 
 def _role_from_scopes(scopes: list[Any]) -> str:
