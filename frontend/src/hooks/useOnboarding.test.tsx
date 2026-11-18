@@ -44,6 +44,7 @@ describe("useOnboarding: unfinished org setup (DESK-241 3)", () => {
     signinSilent.mockReset();
     signinRedirect.mockReset();
     vi.unstubAllGlobals();
+    mockAuth.user = { access_token: jwtWith({ sub: "fixture-user" }), profile: {} };
   });
 
   it("retries a SETUP_PENDING answer and re-auths only once setup is done", async () => {
@@ -84,6 +85,90 @@ describe("useOnboarding: unfinished org setup (DESK-241 3)", () => {
 
     const { result } = renderHook(() => useOnboarding());
     await waitFor(() => expect(result.current.phase).toBe("unavailable"));
+    expect(signinSilent).not.toHaveBeenCalled();
+  });
+});
+
+describe("useOnboarding: a member who already has a workspace (round 4, item 2)", () => {
+  const onOrgTenant = () => jwtWith({ sub: "fixture-user", tenant_id: "fixture-org-tenant" });
+
+  beforeEach(() => {
+    signinSilent.mockReset();
+    signinRedirect.mockReset();
+    vi.unstubAllGlobals();
+    mockAuth.user = { access_token: onOrgTenant(), profile: {} };
+  });
+
+  it("calls onboard once so the server retries an unfinished org setup step", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(pending())
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            tenant_id: "fixture-org-tenant",
+            tenant_slug: "fixture-org",
+            provisioned: false
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const { useOnboarding } = await import("@/hooks/useOnboarding");
+
+    const { result, rerender } = renderHook(() => useOnboarding());
+    // The app is usable at once: the check runs in the background.
+    expect(result.current.phase).toBe("done");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toMatch(/\/api\/auth\/onboard$/);
+    expect(init.method).toBe("POST");
+    expect((init.headers as Record<string, string>).Authorization).toBe(
+      `Bearer ${mockAuth.user?.access_token}`
+    );
+    rerender();
+    expect(result.current.phase).toBe("done");
+    expect(signinSilent).not.toHaveBeenCalled();
+  });
+
+  it("checks once per session, not on every render", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ provisioned: false }), { status: 200 })
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const { useOnboarding } = await import("@/hooks/useOnboarding");
+
+    const { rerender } = renderHook(() => useOnboarding());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    rerender();
+    rerender();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-auths when the server moved the member into the org workspace", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(ok()));
+    signinSilent.mockResolvedValue({ access_token: onOrgTenant() });
+    const { useOnboarding } = await import("@/hooks/useOnboarding");
+
+    renderHook(() => useOnboarding());
+    await waitFor(() => expect(signinSilent).toHaveBeenCalledTimes(1));
+    expect(signinSilent).toHaveBeenCalledWith({ forceIframeAuth: true });
+  });
+
+  it("a failed check never locks out a member who has a workspace", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("upstream down", { status: 502 }))
+    );
+    const { useOnboarding } = await import("@/hooks/useOnboarding");
+
+    const { result } = renderHook(() => useOnboarding());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(result.current.phase).toBe("done");
+    expect(signinRedirect).not.toHaveBeenCalled();
     expect(signinSilent).not.toHaveBeenCalled();
   });
 });
