@@ -8,8 +8,8 @@ import pytest
 from contact_ops.agents.graph_sync.falkordb_client import GraphQueryResult
 from contact_ops.agents.graph_sync.worker import (
     GraphOutboxRow,
-    promote_to_dlq,
     process_outbox_row,
+    promote_to_dlq,
 )
 
 

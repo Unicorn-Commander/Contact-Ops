@@ -266,7 +266,9 @@ async def process_outbox_row(
                 await project_current(db, client, row)
             except Exception as exc:
                 # Avoid putting source names or graph query params into logs/DLQ.
-                raise RuntimeError("current graph projection failed: " + type(exc).__name__) from None
+                raise RuntimeError(
+                    "current graph projection failed: " + type(exc).__name__
+                ) from None
         else:
             write = build_write(row.entity_kind, row.op, row.payload)
             await client.query(tenant_graph, write.cypher, write.params)
@@ -325,24 +327,24 @@ async def promote_to_dlq(
     error: str,
     attempts: int,
 ) -> None:
-        await db.execute(
-            text(
-                """
-                INSERT INTO graph_sync_dlq (
-                    outbox_id, tenant_id, graph_name, entity_kind, entity_id, op,
-                    payload, attempts, last_error
-                )
-                VALUES (
-                    :outbox_id, :tenant_id, :graph_name, :entity_kind, :entity_id, :op,
-                    :payload, :attempts, :last_error
-                )
-                ON CONFLICT (outbox_id) DO UPDATE
-                SET attempts = EXCLUDED.attempts,
-                    last_error = EXCLUDED.last_error,
-                    promoted_at = now()
-                """
-            ).bindparams(bindparam("payload", type_=JSONB)),
-            {
+    await db.execute(
+        text(
+            """
+            INSERT INTO graph_sync_dlq (
+                outbox_id, tenant_id, graph_name, entity_kind, entity_id, op,
+                payload, attempts, last_error
+            )
+            VALUES (
+                :outbox_id, :tenant_id, :graph_name, :entity_kind, :entity_id, :op,
+                :payload, :attempts, :last_error
+            )
+            ON CONFLICT (outbox_id) DO UPDATE
+            SET attempts = EXCLUDED.attempts,
+                last_error = EXCLUDED.last_error,
+                promoted_at = now()
+            """
+        ).bindparams(bindparam("payload", type_=JSONB)),
+        {
             "outbox_id": row.id,
             "tenant_id": row.tenant_id,
             "graph_name": row.graph_name,
