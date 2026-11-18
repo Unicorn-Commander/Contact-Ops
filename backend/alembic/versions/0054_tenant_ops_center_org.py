@@ -31,7 +31,9 @@ Safety for the running old app (additive only):
   * The new enum label is only ever written by the new org-onboarding path,
     which is dormant until OPS_CENTER_ORG_ID_CLAIM is set. The old app never
     sees an ``organization`` row unless that switch is flipped while it runs.
-  * The two functions are new names; nothing existing calls them.
+  * The two functions are new names; nothing existing calls them. Both are
+    SECURITY DEFINER, so EXECUTE is revoked from PUBLIC and granted to
+    ``contact_ops_app`` only (GATE-228 b).
   * No UPDATE, no backfill, no data change. Downgrade drops exactly what this
     adds (the enum label stays: Postgres cannot drop an enum value, and an
     unused label is harmless).
@@ -193,6 +195,9 @@ def upgrade() -> None:
         END
         $$
     """)
+    # A new function is EXECUTE-able by PUBLIC by default, and this one runs as
+    # its owner past RLS: revoke that before granting the app role alone.
+    op.execute("REVOKE ALL ON FUNCTION provision_org_workspace(text, uuid, text) FROM PUBLIC")
     op.execute(
         "GRANT EXECUTE ON FUNCTION provision_org_workspace(text, uuid, text) "
         "TO contact_ops_app"
@@ -211,10 +216,8 @@ def upgrade() -> None:
               AND t.deprecated_at IS NULL
         $$
     """)
-    op.execute(
-        "GRANT EXECUTE ON FUNCTION tenant_for_ops_center_org(uuid) "
-        "TO contact_ops_app, contact_ops_ro"
-    )
+    op.execute("REVOKE ALL ON FUNCTION tenant_for_ops_center_org(uuid) FROM PUBLIC")
+    op.execute("GRANT EXECUTE ON FUNCTION tenant_for_ops_center_org(uuid) TO contact_ops_app")
 
 
 def downgrade() -> None:
