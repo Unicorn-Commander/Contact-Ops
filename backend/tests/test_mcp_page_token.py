@@ -1,0 +1,219 @@
+"""F15: the Contact-Ops page's own sign-in token is accepted at /mcp, for its own tenant only.
+
+The SPA signs in through the ``contact-ops-app`` client and sends that access
+token as the bearer on ``POST /mcp`` (frontend/src/lib/mcp.ts). The documented
+client topology (docs/KEYCLOAK_CLIENTS.md) gives such a token
+``aud=contact-ops-app``; the SPA never performs the RFC 8693 exchange to
+``aud=contact-ops-mcp`` the docs describe, and the server accepted only
+``aud=contact-ops-mcp``, so a realm without the bootstrap script's extra
+audience mapper answered every page call with 401.
+
+The server now also accepts a token whose audience is a configured page client
+when ``azp`` is that same client, and for those tokens it ALWAYS requires an
+active membership in the claimed tenant (even with the global membership gate
+off). Everything else is unchanged: signature, issuer, expiry, the tenant_id
+claim and the UUID check.
+"""
+
+from __future__ import annotations
+
+import base64
+import time
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from contact_ops.core.config import get_settings
+from contact_ops.main import create_application
+from contact_ops.middleware import jwt_validation
+from tests.test_mcp_oauth_discovery import (
+    BRIGADE_JWKS_URL,
+    CANONICAL_MCP_URL,
+    ISSUER,
+    JWKS_URL,
+    TENANT_ID,
+    _noop_bind,
+    _serve_jwks,
+    _session_maker,
+    _tools_list_payload,
+    rsa_keypair,  # noqa: F401  (module-scoped fixture)
+)
+from contact_ops.mcp import server
+
+USER = "fictional-page-user-555-0103"
+OTHER_TENANT_ID = "22222222-2222-4222-8222-222222222222"
+
+
+def _page_token(
+    private_pem: str,
+    *,
+    aud: str | list[str] = "contact-ops-app",
+    azp: str | None = "contact-ops-app",
+    tenant_id: str | None = TENANT_ID,
+    issuer: str = ISSUER,
+) -> str:
+    from jose import jwt
+
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "sub": USER,
+        "iss": issuer,
+        "aud": aud,
+        "typ": "Bearer",
+        "iat": now - 30,
+        "exp": now + 300,
+        "nbf": now - 30,
+    }
+    if azp is not None:
+        claims["azp"] = azp
+    if tenant_id is not None:
+        claims["tenant_id"] = tenant_id
+    return jwt.encode(
+        claims, private_pem, algorithm="RS256", headers={"kid": "fictional-test-key"}
+    )
+
+
+@pytest.fixture
+def page_app(monkeypatch: pytest.MonkeyPatch):
+    """The real app with the membership gate OFF (the production default).
+
+    Membership is tenant-aware: USER is an active member of TENANT_ID only.
+    """
+    settings = get_settings()
+    names = (
+        "STANDALONE_MODE", "ENV", "KEYCLOAK_ISSUER", "KEYCLOAK_JWKS_URL",
+        "KEYCLOAK_AUDIENCE", "MCP_CANONICAL_URL", "MEMBERSHIP_GATE_ENFORCED",
+        "BRIGADE_JWKS_URL",
+    )
+    previous = {name: getattr(settings, name) for name in names}
+    settings.STANDALONE_MODE = False
+    settings.ENV = "test"
+    settings.KEYCLOAK_ISSUER = ISSUER
+    settings.KEYCLOAK_JWKS_URL = JWKS_URL
+    settings.KEYCLOAK_AUDIENCE = "contact-ops-mcp"
+    settings.MCP_CANONICAL_URL = CANONICAL_MCP_URL
+    settings.MEMBERSHIP_GATE_ENFORCED = False
+    settings.BRIGADE_JWKS_URL = BRIGADE_JWKS_URL
+
+    maker = _session_maker(True)
+    monkeypatch.setattr(jwt_validation, "async_session_maker", maker)
+    monkeypatch.setattr(server, "async_session_maker", maker)
+    monkeypatch.setattr(jwt_validation, "bind_session_context", _noop_bind)
+    monkeypatch.setattr(server, "bind_session_context", _noop_bind)
+    monkeypatch.setattr(jwt_validation, "verify_brigade_jwt", lambda _token: None)
+
+    checked: list[tuple[str, str]] = []
+
+    async def membership(_db: Any, uc_uid: str, tenant_id: str) -> bool:
+        checked.append((uc_uid, str(tenant_id)))
+        return uc_uid == USER and str(tenant_id) == TENANT_ID
+
+    monkeypatch.setattr(jwt_validation, "_user_is_active_member", membership)
+    monkeypatch.setattr("contact_ops.core.database._user_is_active_member", membership)
+    application = create_application()
+    application.state.membership_checks = checked
+    yield application
+    for name, value in previous.items():
+        setattr(settings, name, value)
+
+
+def _post(app: Any, token: str | None) -> Any:
+    headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
+    return TestClient(app, raise_server_exceptions=False).post(
+        "/mcp", headers=headers, json=_tools_list_payload()
+    )
+
+
+def test_signed_in_page_token_is_accepted_for_its_own_tenant(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    response = _post(page_app, _page_token(rsa_keypair["private_pem"]))
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["tools"]
+    assert (USER, TENANT_ID) in page_app.state.membership_checks
+
+
+def test_page_token_with_both_audiences_is_accepted(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    """A realm that already maps aud=contact-ops-mcp onto the page token keeps working."""
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], aud=["contact-ops-app", "contact-ops-mcp"])
+    assert _post(page_app, token).status_code == 200
+
+
+def test_page_token_for_another_tenant_is_refused_even_with_the_gate_off(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], tenant_id=OTHER_TENANT_ID)
+    response = _post(page_app, token)
+    assert response.status_code == 403
+    assert "tools" not in response.text
+
+
+def test_unsigned_call_is_refused(page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    missing = _post(page_app, None)
+    assert missing.status_code == 401
+    assert "resource_metadata=" in missing.headers["www-authenticate"]
+
+    header, payload, _sig = _page_token(rsa_keypair["private_pem"]).split(".")
+    unsigned = _post(page_app, f"{header}.{payload}.")
+    assert unsigned.status_code == 401
+
+    none_header = base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').rstrip(b"=").decode()
+    alg_none = _post(page_app, f"{none_header}.{payload}.")
+    assert alg_none.status_code == 401
+
+
+def test_page_token_signed_by_another_key_is_refused(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+    assert _post(page_app, _page_token(other)).status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("aud", "azp"),
+    [
+        ("contact-ops-app", "some-other-client"),
+        ("contact-ops-app", None),
+        ("some-other-client", "some-other-client"),
+        ("account", "contact-ops-app"),
+    ],
+)
+def test_page_audience_needs_the_matching_page_client(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair, aud: str, azp: str | None
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    token = _page_token(rsa_keypair["private_pem"], aud=aud, azp=azp)
+    assert _post(page_app, token).status_code == 401
+
+
+def test_page_token_without_tenant_or_from_another_issuer_is_refused(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    pem = rsa_keypair["private_pem"]
+    assert _post(page_app, _page_token(pem, tenant_id=None)).status_code == 401
+    evil = _page_token(pem, issuer="https://evil.example/realms/uchub")
+    assert _post(page_app, evil).status_code == 401
+
+
+def test_page_audience_is_off_when_no_page_client_is_configured(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair
+):
+    monkeypatch.setattr(get_settings(), "KEYCLOAK_PAGE_CLIENT_IDS", [], raising=False)
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    assert _post(page_app, _page_token(rsa_keypair["private_pem"])).status_code == 401
