@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 import uuid
 from datetime import UTC, datetime
@@ -226,6 +227,18 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 token_present=True,
             )
 
+        # A page-client token (F15) binds a workspace only through an ACTIVE
+        # membership, regardless of MEMBERSHIP_GATE_ENFORCED: the page reaches
+        # its own tenant and nothing else. Onboarding resolves the tenant from
+        # membership itself, so it is the one route exempt from this check.
+        if (
+            self._is_page_client_token(claims)
+            and claims.get("tenant_id")
+            and not allow_missing_tenant
+            and not await self._page_member(claims)
+        ):
+            return _forbidden("not a member of this workspace")
+
         request.state.jwt_claims = claims
         request.state.actor_chain = _build_actor_chain(claims)
         request.state.human_authority = _root_subject(claims)
@@ -273,7 +286,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         """
         try:
             from jose import jwt
-            from jose.exceptions import ExpiredSignatureError, JWTError
+            from jose.exceptions import ExpiredSignatureError, JWTClaimsError, JWTError
         except ImportError:
             logger.error("python-jose not installed; cannot validate JWT")
             return None
@@ -298,32 +311,59 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning("jwt_kid_not_in_jwks", kid=kid)
             return None
 
-        # 3. Decode + verify signature, issuer, audience, exp/nbf
-        try:
-            claims = jwt.decode(
-                token,
-                key,
-                algorithms=self.settings.JWT_ALLOWED_ALGORITHMS,
-                audience=self.settings.KEYCLOAK_AUDIENCE,
-                issuer=self.settings.KEYCLOAK_ISSUER,
-                options={
-                    "verify_signature": True,
-                    "verify_exp": True,
-                    "verify_nbf": True,
-                    "verify_iat": True,
-                    "verify_aud": True,
-                    "verify_iss": True,
-                    "verify_at_hash": False,
-                    "require_exp": True,
-                    "require_iss": True,
-                    "require_aud": True,
-                },
-            )
-        except ExpiredSignatureError:
-            logger.info("jwt_expired")
+        # 3. Decode + verify signature, issuer, audience, exp/nbf. The MCP
+        # audience comes first; a configured page client's own audience is the
+        # only alternative (F15: the SPA sends its contact-ops-app access token
+        # and never exchanges it), and only when azp names that same client.
+        # Every candidate runs the full verification; only the audience differs.
+        audiences = [self.settings.KEYCLOAK_AUDIENCE, *self.settings.KEYCLOAK_PAGE_CLIENT_IDS]
+        claims = None
+        accepted_audience = None
+        for audience in dict.fromkeys(a for a in audiences if a):
+            try:
+                claims = jwt.decode(
+                    token,
+                    key,
+                    algorithms=self.settings.JWT_ALLOWED_ALGORITHMS,
+                    audience=audience,
+                    issuer=self.settings.KEYCLOAK_ISSUER,
+                    options={
+                        "verify_signature": True,
+                        "verify_exp": True,
+                        "verify_nbf": True,
+                        "verify_iat": True,
+                        "verify_aud": True,
+                        "verify_iss": True,
+                        "verify_at_hash": False,
+                        "require_exp": True,
+                        "require_iss": True,
+                        "require_aud": True,
+                    },
+                )
+            except ExpiredSignatureError:
+                logger.info("jwt_expired")
+                return None
+            except JWTClaimsError as exc:
+                if "audience" in str(exc).lower():
+                    continue
+                logger.warning("jwt_invalid", error=str(exc))
+                return None
+            except JWTError as exc:
+                logger.warning("jwt_invalid", error=str(exc))
+                return None
+            accepted_audience = audience
+            break
+        if claims is None:
+            logger.warning("jwt_invalid", error="Invalid audience")
             return None
-        except JWTError as exc:
-            logger.warning("jwt_invalid", error=str(exc))
+        if accepted_audience != self.settings.KEYCLOAK_AUDIENCE and (
+            claims.get("azp") != accepted_audience
+        ):
+            logger.warning(
+                "jwt_page_audience_azp_mismatch",
+                audience=accepted_audience,
+                azp=claims.get("azp"),
+            )
             return None
 
         # 4. Required custom claim: tenant_id. FAIL-CLOSED by default — the ONLY
@@ -404,6 +444,33 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 _append_effective_human_role(claims, membership_role)
 
         return claims
+
+    def _is_page_client_token(self, claims: dict[str, Any]) -> bool:
+        """True for a Keycloak token admitted on a page client's audience only."""
+        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
+            return False
+        aud = claims.get("aud")
+        audiences = {aud} if isinstance(aud, str) else set(aud or [])
+        return (
+            self.settings.KEYCLOAK_AUDIENCE not in audiences
+            and claims.get("azp") in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
+        )
+
+    async def _page_member(self, claims: dict[str, Any]) -> bool:
+        """Fail-closed active-membership check for a page-client token."""
+        uc_uid = str(claims.get("uc_uid") or "")
+        tenant_id = str(claims.get("tenant_id") or "")
+        try:
+            uuid.UUID(tenant_id)
+        except ValueError:
+            return False
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, tenant_id, uc_uid, self.settings)
+                return bool(await _user_is_active_member(db, uc_uid, tenant_id))
+        except Exception as exc:  # noqa: BLE001 (membership failures fail closed)
+            logger.warning("page_token_membership_lookup_failed", error_type=type(exc).__name__)
+            return False
 
     async def _lookup_human_membership_role(
         self, uc_uid: str, tenant_id: str
@@ -766,6 +833,14 @@ def _role_from_scopes(scopes: list[Any]) -> str:
     if any(scope.startswith("write:") or scope.endswith(":write") for scope in normalized):
         return "STAFF"
     return "CLIENT"
+
+
+def _forbidden(reason: str) -> Response:
+    return Response(
+        content=json.dumps({"error": "forbidden", "detail": reason}).encode(),
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
 
 
 def _unauthorized(

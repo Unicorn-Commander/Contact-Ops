@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "react-oidc-context";
 import { env } from "@/lib/env";
+import { accessTokenTenantId } from "@/lib/tokenClaims";
 
 /**
  * First-login auto-onboarding (Phase 8 — public onboarding launch).
@@ -17,9 +18,8 @@ import { env } from "@/lib/env";
  *     4xx/5xx → other failure
  *
  * IDEMPOTENCY / NO-LOOP (the load-bearing invariant):
- *   - We only onboard when `tenant_id` is GENUINELY absent (same claim-name
- *     fallbacks as `useActiveTenantId` in useMcp.ts: tenant_id → tenant →
- *     active_tenant_id).
+ *   - We only onboard when the ACCESS token's `tenant_id` is GENUINELY absent
+ *     (the one claim the backend binds; the ID token is not what /mcp sees).
  *   - After the silent re-auth the token should carry the claim, so the gate
  *     condition flips false and this never re-fires.
  *   - A `ranRef` guards against React Strict-Mode double-invoke and any
@@ -51,11 +51,6 @@ export type OnboardingState = {
   retry: () => void;
 };
 
-/** Read the workspace claim with the same fallbacks as `useActiveTenantId`. */
-function readTenantClaim(profile: Record<string, unknown> | undefined): string | undefined {
-  const claim = profile?.["tenant_id"] ?? profile?.["tenant"] ?? profile?.["active_tenant_id"];
-  return typeof claim === "string" && claim.length > 0 ? claim : undefined;
-}
 
 export function useOnboarding(): OnboardingState {
   const auth = useAuth();
@@ -68,8 +63,10 @@ export function useOnboarding(): OnboardingState {
   const [retryToken, setRetryToken] = useState(0);
 
   const isAuthenticated = auth.isAuthenticated;
-  const profile = auth.user?.profile as Record<string, unknown> | undefined;
-  const tenantId = readTenantClaim(profile);
+  // Decide from the ACCESS token: it is the credential the page sends to /mcp,
+  // and the server binds the workspace from its tenant_id claim only. A tenant
+  // visible only on the ID token would otherwise skip onboarding and 401.
+  const tenantId = accessTokenTenantId(auth.user?.access_token);
   const hasTenant = Boolean(tenantId);
 
   useEffect(() => {
@@ -137,7 +134,7 @@ export function useOnboarding(): OnboardingState {
         // top-level `hasTenant` branch will flip us to "done" on the re-render
         // the new token triggers; we don't set "done" here to keep one source
         // of truth for the terminal state.
-        const newClaim = readTenantClaim(newUser?.profile as Record<string, unknown> | undefined);
+        const newClaim = accessTokenTenantId(newUser?.access_token);
         if (!newClaim) {
           setMessage("Your workspace was created but didn't activate. Please try again.");
           setPhase("error");

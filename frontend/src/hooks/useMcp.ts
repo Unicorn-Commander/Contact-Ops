@@ -4,6 +4,7 @@ import { useAuth } from "react-oidc-context";
 import { UnauthorizedError, tools } from "@/lib/mcp";
 import { tenantKey, userKey, type TenantKeyFactory } from "@/lib/queryKeys";
 import { env } from "@/lib/env";
+import { decodeJwtPayload } from "@/lib/tokenClaims";
 
 export function useAccessToken() {
   const auth = useAuth();
@@ -36,29 +37,6 @@ export function useActiveTenantId(): string {
 export function useQueryKeys(): TenantKeyFactory {
   const tenantId = useActiveTenantId();
   return useMemo(() => tenantKey(tenantId), [tenantId]);
-}
-
-/**
- * Decode a JWT payload without verifying its signature. Verification is the
- * BACKEND's job — this only feeds advisory UI gating, so a tampered token can
- * at most reveal a button that the server will still reject with a scope error.
- */
-function decodeJwtPayload(token: string): Record<string, unknown> | undefined {
-  const part = token.split(".")[1];
-  if (!part) return undefined;
-  try {
-    const base64 = part.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
-    const json = decodeURIComponent(
-      atob(padded)
-        .split("")
-        .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
-        .join("")
-    );
-    return JSON.parse(json) as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
 }
 
 /**
