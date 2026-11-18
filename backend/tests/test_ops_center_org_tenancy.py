@@ -329,6 +329,60 @@ def test_org_functions_are_security_definer(rt_engine):
     assert rows == {"provision_org_workspace": True, "tenant_for_ops_center_org": True}
 
 
+# GATE-228 (b): a new function is EXECUTE-able by PUBLIC unless revoked, and a
+# DEFINER function runs past RLS. Only contact_ops_app may call these two.
+_ORG_FUNCTION_CALLS = (
+    "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org')",
+    "SELECT * FROM tenant_for_ops_center_org(CAST(:o AS uuid))",
+)
+
+
+@pytest.mark.parametrize(
+    "set_role",
+    ["SET LOCAL ROLE contact_ops_ro", "SET LOCAL ROLE contact_ops_fixture_nogrant"],
+    ids=["contact_ops_ro", "fresh-login-role"],
+)
+@pytest.mark.parametrize("call", _ORG_FUNCTION_CALLS, ids=["provision", "lookup"])
+def test_org_functions_refuse_every_role_but_the_app(rt_engine, set_role, call):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            # A role that can log in and holds no grant at all. CREATE ROLE is
+            # transactional: the rollback removes it again.
+            c.execute(text("CREATE ROLE contact_ops_fixture_nogrant LOGIN NOSUPERUSER NOBYPASSRLS"))
+            c.execute(text(set_role))
+            with pytest.raises(DBAPIError, match="permission denied for function"):
+                c.execute(text(call), {"u": UC_A, "o": ORG_A})
+        finally:
+            trans.rollback()
+
+
+@pytest.mark.parametrize("call", _ORG_FUNCTION_CALLS, ids=["provision", "lookup"])
+def test_org_functions_run_for_the_app_role(rt_engine, call):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_app"))
+            c.execute(text(call), {"u": UC_A, "o": ORG_A}).all()
+        finally:
+            trans.rollback()
+
+
+def test_org_functions_grant_execute_to_the_app_only(rt_engine):
+    with rt_engine.connect() as c:
+        rows = c.execute(text(
+            "SELECT p.proname, coalesce(r.rolname, 'PUBLIC') FROM pg_proc p "
+            "CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a "
+            "LEFT JOIN pg_roles r ON r.oid = a.grantee "
+            "WHERE p.proname IN ('provision_org_workspace', 'tenant_for_ops_center_org') "
+            "AND a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner"
+        )).all()
+    assert sorted(tuple(r) for r in rows) == [
+        ("provision_org_workspace", "contact_ops_app"),
+        ("tenant_for_ops_center_org", "contact_ops_app"),
+    ]
+
+
 # ===========================================================================
 # (3) onboard handler: an org claim routes to the org tenant
 # ===========================================================================
