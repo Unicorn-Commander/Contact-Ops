@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 
 from contact_ops.core.config import get_settings
 from contact_ops.main import create_application
+from contact_ops.mcp import server
 from contact_ops.middleware import jwt_validation
 from tests.test_mcp_oauth_discovery import (
     BRIGADE_JWKS_URL,
@@ -37,12 +38,16 @@ from tests.test_mcp_oauth_discovery import (
     _serve_jwks,
     _session_maker,
     _tools_list_payload,
-    rsa_keypair,  # noqa: F401  (module-scoped fixture)
+    make_rsa_keypair,
 )
-from contact_ops.mcp import server
 
 USER = "fictional-page-user-555-0103"
 OTHER_TENANT_ID = "22222222-2222-4222-8222-222222222222"
+
+
+@pytest.fixture(scope="module")
+def rsa_keypair() -> dict[str, Any]:
+    return make_rsa_keypair()
 
 
 def _page_token(
@@ -313,7 +318,8 @@ def test_page_path_keeps_signature_issuer_and_expiry(
 
     _serve_jwks(monkeypatch, rsa_keypair["jwk"])
     pem = rsa_keypair["private_pem"]
-    assert _post(page_app, _page_token(pem, aud=aud, issuer="https://evil.example/realms/uchub")).status_code == 401
+    forged = _page_token(pem, aud=aud, issuer="https://evil.example/realms/uchub")
+    assert _post(page_app, forged).status_code == 401
     header, payload, _sig = _page_token(pem, aud=aud).split(".")
     assert _post(page_app, f"{header}.{payload}.").status_code == 401
     now = int(time.time())
