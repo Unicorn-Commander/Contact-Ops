@@ -801,6 +801,61 @@ async def test_finished_setup_makes_no_second_call(first_member_setup):
     ], "a creator replay is not recorded as a join"
 
 
+@pytest.mark.parametrize("auto_provision", [False, True], ids=["storage-off", "storage-on"])
+async def test_storage_setup_in_both_auto_provision_modes(
+    first_member_setup, monkeypatch, auto_provision
+):
+    """Production runs GARAGE_AUTO_PROVISION=false with Garage otherwise configured.
+
+    OFF: the storage step is deliberately not run, so it is not required: the
+    creator and a joiner both finish (provisioned=True), Garage is never called
+    and nothing is stamped (the step runs for real once storage is switched on).
+    ON: today's rule, Garage confirms every bucket and the step is stamped.
+    Runs the REAL provision_tenant_storage against a fictional Garage.
+    """
+    import httpx
+
+    from contact_ops.services import garage_lifecycle
+
+    ctx = first_member_setup
+    s = get_settings()
+    monkeypatch.setattr(s, "GARAGE_AUTO_PROVISION", auto_provision, raising=False)
+    monkeypatch.setattr(s, "DEPLOYMENT_MODE", "hosted", raising=False)
+    monkeypatch.setattr(s, "STANDALONE_MODE", False, raising=False)
+    monkeypatch.setattr(s, "GARAGE_ADMIN_ENDPOINT", "http://garage.example.com:3903", raising=False)
+    monkeypatch.setattr(s, "GARAGE_ADMIN_TOKEN", "fixture-token", raising=False)
+    monkeypatch.setattr(s, "GARAGE_ACCESS_KEY", "", raising=False)
+    monkeypatch.setattr(garage_lifecycle, "provision_tenant_storage", _real_provision_storage)
+
+    garage_requests: list[str] = []
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        garage_requests.append(request.url.path)
+        if request.method == "GET" and request.url.path == "/v1/bucket":
+            return httpx.Response(200, json={"id": f"id-{request.url.params['globalAlias']}"})
+        return httpx.Response(200, json={})
+
+    def client(**kwargs: Any) -> httpx.AsyncClient:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+
+    creator = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    assert creator.provisioned is True
+    joiner = await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert joiner.provisioned is True and joiner.tenant_id == creator.tenant_id
+    assert [c["uc_uid"] for c in ctx.kc_calls] == [UC_A, UC_A2], "no SETUP_PENDING"
+    assert ctx.billing == [str(creator.tenant_id)], "billing finished once"
+
+    if auto_provision:
+        assert garage_requests, "storage on: Garage is asked"
+        assert await _setup_state(ctx.db, ORG_A) == (UC_A, True, True)
+    else:
+        assert garage_requests == [], "storage off: Garage is never called"
+        assert await _setup_state(ctx.db, ORG_A) == (UC_A, False, True)
+
+
 async def test_dormant_steps_count_as_done_and_stay_unstamped(org_onboarding, monkeypatch):
     """Storage and billing switched off: nothing to provision, setup is ready."""
 
