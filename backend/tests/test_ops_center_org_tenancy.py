@@ -297,6 +297,26 @@ def test_org_a_member_cannot_read_or_write_org_b_tenant(rt_engine):
             trans.rollback()
 
 
+def test_runtime_role_stamps_only_its_own_org_setup(rt_engine):
+    """The setup stamp (0055) runs as the RLS-subject role: own tenant only."""
+    from contact_ops.api.auth import _STAMP_ORG_SETUP_SQL
+
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            t_a, _ = _org(c, UC_A, ORG_A)
+            t_b, _ = _org(c, UC_B, ORG_B)
+            c.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": t_a})
+            c.execute(text("SELECT set_config('app.uc_uid', :u, true)"), {"u": UC_A})
+            for step in ("storage", "billing"):
+                assert c.execute(text(_STAMP_ORG_SETUP_SQL[step]), {"t": t_a}).rowcount == 1
+                assert c.execute(text(_STAMP_ORG_SETUP_SQL[step]), {"t": t_a}).rowcount == 0
+                assert c.execute(text(_STAMP_ORG_SETUP_SQL[step]), {"t": t_b}).rowcount == 0
+        finally:
+            trans.rollback()
+
+
 def test_org_functions_are_security_definer(rt_engine):
     with rt_engine.connect() as c:
         rows = dict(c.execute(text(
