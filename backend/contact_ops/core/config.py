@@ -230,10 +230,11 @@ class Settings(BaseSettings):
     )
     KEYCLOAK_CLIENT_ID: str = "contact-ops-mcp"
     KEYCLOAK_AUDIENCE: str | None = None
-    # Page clients (F15): the SPA signs in as contact-ops-app and sends that
-    # access token (aud=contact-ops-app) straight to the API; it never does the
-    # RFC 8693 exchange to aud=contact-ops-mcp. A token on one of these
-    # audiences is accepted only when azp is that same client, and then only
+    # Page clients (F15, ADR 0004): the SPA signs in as contact-ops-app and
+    # sends that access token straight to the API; it never does the RFC 8693
+    # exchange. A token is accepted on the page path only when typ == "Bearer"
+    # and azp is one of these clients (aud is not required: a standard realm
+    # does not name the client in its own access token's aud), and then only
     # for a tenant the user is an ACTIVE member of (always, gate or no gate).
     # Empty list = only KEYCLOAK_AUDIENCE is accepted, as before.
     KEYCLOAK_PAGE_CLIENT_IDS: list[str] = ["contact-ops-app"]

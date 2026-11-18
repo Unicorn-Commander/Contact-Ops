@@ -17,27 +17,41 @@ mapper to `contact-ops-app`; any realm without it refuses every page call.
 
 ## Decision
 
-`KEYCLOAK_PAGE_CLIENT_IDS` (default `["contact-ops-app"]`) names page clients.
-A token whose audience is one of them is accepted when, and only when:
+Revised 2026-11-18 (round 2, DESK-241 findings 1 and 2, decided rule, no
+Keycloak change). Round 1 matched the page token on `aud == azp ==
+contact-ops-app`; that admitted the client's ID token and refused a real access
+token, whose `aud` on a standard realm is not `contact-ops-app` (only
+`contact-ops-mcp` has an audience mapper).
 
+`KEYCLOAK_PAGE_CLIENT_IDS` (default `["contact-ops-app"]`) names page clients.
+A token is accepted on the page path when, and only when:
+
+- `typ == "Bearer"` (an access token). Any token typed `ID`, `Refresh`,
+  `Logout` or anything else is refused on EVERY path, MCP audience included;
+- `azp` is a configured page client;
 - signature, issuer, expiry, `nbf`, `iat` and algorithm all verify exactly as
-  for an MCP-audience token (the same `jwt.decode` call, audience swapped);
-- `azp` is that same page client (a token minted for another client is refused);
+  for an MCP-audience token. `aud` is NOT required on this path;
 - it carries a UUID `tenant_id` claim (unchanged rule);
 - the user holds an ACTIVE membership in that tenant, checked on every request
-  whatever `MEMBERSHIP_GATE_ENFORCED` says (403 otherwise). `POST
-  /api/auth/onboard` is the one exemption: it resolves the tenant from
-  membership itself.
+  whatever `MEMBERSHIP_GATE_ENFORCED` says (403 otherwise, 503 when the lookup
+  itself fails). This applies to every page-client token, including one that
+  also carries `aud=contact-ops-mcp` through a realm mapper. `POST
+  /api/auth/onboard` and `POST /api/auth/switch-workspace` are exempt: each
+  authorizes from membership itself (onboard resolves the tenant, switch checks
+  the TARGET workspace).
 
-Tokens on `contact-ops-mcp` keep the existing path. An empty list restores the
-old behaviour.
+Tokens of other clients on `contact-ops-mcp` keep the existing path. An empty
+list restores the old behaviour.
 
 ## Consequences
 
 - A signed-in user's page reaches their own tenant without a Keycloak change.
 - The API now trusts a token issued to its own web client, which ADR 0003's
-  strict RFC 8707 separation did not. The blast radius is bounded by the azp
-  binding and the always-on membership check.
+  strict RFC 8707 separation did not. The blast radius is bounded by the
+  access-token type, the azp binding and the always-on membership check.
+- A page-client token whose tenant claim has no active membership row is now
+  refused even where it carries `aud=contact-ops-mcp`. Measure before rollout:
+  every active page user must hold a membership in the tenant their token names.
 - One extra membership query per page-token request (same DEFINER predicate the
   gate uses).
 

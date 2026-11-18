@@ -286,7 +286,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         """
         try:
             from jose import jwt
-            from jose.exceptions import ExpiredSignatureError, JWTClaimsError, JWTError
+            from jose.exceptions import ExpiredSignatureError, JWTError
         except ImportError:
             logger.error("python-jose not installed; cannot validate JWT")
             return None
@@ -311,15 +311,34 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning("jwt_kid_not_in_jwks", kid=kid)
             return None
 
-        # 3. Decode + verify signature, issuer, audience, exp/nbf. The MCP
-        # audience comes first; a configured page client's own audience is the
-        # only alternative (F15: the SPA sends its contact-ops-app access token
-        # and never exchanges it), and only when azp names that same client.
-        # Every candidate runs the full verification; only the audience differs.
-        audiences = [self.settings.KEYCLOAK_AUDIENCE, *self.settings.KEYCLOAK_PAGE_CLIENT_IDS]
+        # 3. Decode + verify signature, issuer, exp/nbf/iat. Two shapes pass:
+        #   * the MCP audience (KEYCLOAK_AUDIENCE), verified as before;
+        #   * the page path (F15, DESK-241 decided rule): an ACCESS token
+        #     (typ == "Bearer") whose azp is a configured page client. A real
+        #     contact-ops-app access token names the client as azp but not as
+        #     aud, so aud is not required here; signature, issuer and expiry
+        #     still are, and dispatch() always checks membership for it.
+        mcp_audience = self.settings.KEYCLOAK_AUDIENCE
+        base_options = {
+            "verify_signature": True,
+            "verify_exp": True,
+            "verify_nbf": True,
+            "verify_iat": True,
+            "verify_iss": True,
+            "verify_at_hash": False,
+            "require_exp": True,
+            "require_iss": True,
+        }
         claims = None
-        accepted_audience = None
-        for audience in dict.fromkeys(a for a in audiences if a):
+        candidates: list[tuple[str | None, dict[str, bool]]] = []
+        if mcp_audience:
+            candidates.append(
+                (mcp_audience, {**base_options, "verify_aud": True, "require_aud": True})
+            )
+        if self.settings.KEYCLOAK_PAGE_CLIENT_IDS:
+            candidates.append((None, {**base_options, "verify_aud": False}))
+        on_page_path = False
+        for audience, options in candidates:
             try:
                 claims = jwt.decode(
                     token,
@@ -327,31 +346,19 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     algorithms=self.settings.JWT_ALLOWED_ALGORITHMS,
                     audience=audience,
                     issuer=self.settings.KEYCLOAK_ISSUER,
-                    options={
-                        "verify_signature": True,
-                        "verify_exp": True,
-                        "verify_nbf": True,
-                        "verify_iat": True,
-                        "verify_aud": True,
-                        "verify_iss": True,
-                        "verify_at_hash": False,
-                        "require_exp": True,
-                        "require_iss": True,
-                        "require_aud": True,
-                    },
+                    options=options,
                 )
             except ExpiredSignatureError:
                 logger.info("jwt_expired")
                 return None
-            except JWTClaimsError as exc:
-                if "audience" in str(exc).lower():
+            except JWTError as exc:
+                # A wrong or missing aud only rules out the MCP shape; the page
+                # path below still runs every other check.
+                if audience is not None and _is_audience_error(exc):
                     continue
                 logger.warning("jwt_invalid", error=str(exc))
                 return None
-            except JWTError as exc:
-                logger.warning("jwt_invalid", error=str(exc))
-                return None
-            accepted_audience = audience
+            on_page_path = audience is None
             break
         if claims is None:
             logger.warning("jwt_invalid", error="Invalid audience")
@@ -362,13 +369,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         if not _is_access_token_type(claims):
             logger.warning("jwt_not_access_token", typ=claims.get("typ"))
             return None
-        if accepted_audience != self.settings.KEYCLOAK_AUDIENCE and (
-            claims.get("azp") != accepted_audience
+        if on_page_path and (
+            claims.get("typ") != ACCESS_TOKEN_TYP
+            or claims.get("azp") not in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
         ):
             logger.warning(
-                "jwt_page_audience_azp_mismatch",
-                audience=accepted_audience,
-                azp=claims.get("azp"),
+                "jwt_page_token_refused", typ=claims.get("typ"), azp=claims.get("azp")
             )
             return None
 
@@ -452,13 +458,13 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         return claims
 
     def _is_page_client_token(self, claims: dict[str, Any]) -> bool:
-        """True for a Keycloak token admitted on a page client's audience only."""
-        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
-            return False
-        aud = claims.get("aud")
-        audiences = {aud} if isinstance(aud, str) else set(aud or [])
+        """True for any Keycloak token a page client was issued, whatever its aud.
+
+        Membership is checked for every one of them, including a page token
+        that also carries the MCP audience through a realm mapper.
+        """
         return (
-            self.settings.KEYCLOAK_AUDIENCE not in audiences
+            claims.get("iss") == self.settings.KEYCLOAK_ISSUER
             and claims.get("azp") in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
         )
 
@@ -831,6 +837,12 @@ def _root_subject(claims: dict[str, Any]) -> str:
 
 
 ACCESS_TOKEN_TYP = "Bearer"
+
+
+def _is_audience_error(exc: Exception) -> bool:
+    """python-jose's wrong-aud (JWTClaimsError) or missing-aud (JWTError) failure."""
+    message = str(exc)
+    return "audience" in message.lower() or 'missing required key "aud"' in message
 
 
 def _is_access_token_type(claims: dict[str, Any]) -> bool:
