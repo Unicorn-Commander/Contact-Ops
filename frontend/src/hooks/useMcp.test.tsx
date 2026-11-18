@@ -100,3 +100,31 @@ describe("useMcp — 401 handling", () => {
     expect(result.current.error).toBeInstanceOf(UnauthorizedError);
   });
 });
+
+// DESK-241 (6): the active workspace is the one the SERVER binds, i.e. the
+// access token's tenant_id, never the ID token (user.profile).
+describe("useMcp — active workspace (useActiveTenantId)", () => {
+  it("reads tenant_id from the ACCESS token, not the ID token", async () => {
+    mockAuth.user = {
+      access_token: jwtWith({ tenant_id: "tenant-from-access" }),
+      profile: { tenant_id: "tenant-from-id-token" }
+    };
+    const { useActiveTenantId } = await import("@/hooks/useMcp");
+    expect(renderHook(() => useActiveTenantId()).result.current).toBe("tenant-from-access");
+  });
+
+  it("is 'none' when only the ID token names a tenant", async () => {
+    mockAuth.user = {
+      access_token: jwtWith({ sub: "fixture-user" }),
+      profile: { tenant_id: "tenant-from-id-token", tenant: "t", active_tenant_id: "t" }
+    };
+    const { useActiveTenantId } = await import("@/hooks/useMcp");
+    expect(renderHook(() => useActiveTenantId()).result.current).toBe("none");
+  });
+
+  it("is 'none' before the first token loads", async () => {
+    mockAuth.user = undefined;
+    const { useActiveTenantId } = await import("@/hooks/useMcp");
+    expect(renderHook(() => useActiveTenantId()).result.current).toBe("none");
+  });
+});

@@ -10,10 +10,15 @@ import type { InboxFilters } from "@/hooks/useInbox";
 import type { ListPendingProposalsResult } from "@/lib/types";
 
 // --- Mocks: auth token + spyable login redirect, and a no-op toaster.
+// The access token is an unsigned fixture whose payload is {"tenant_id":"tenant-1"}:
+// the active workspace is read from the access token, never the ID token.
 const signinRedirect = vi.fn();
 vi.mock("react-oidc-context", () => ({
   useAuth: () => ({
-    user: { access_token: "test-token", profile: { tenant_id: "tenant-1", name: "Tester" } },
+    user: {
+      access_token: "eyJhbGciOiJub25lIn0.eyJ0ZW5hbnRfaWQiOiJ0ZW5hbnQtMSJ9.",
+      profile: { name: "Tester" }
+    },
     signinRedirect
   })
 }));

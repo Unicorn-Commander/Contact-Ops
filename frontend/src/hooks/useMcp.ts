@@ -4,7 +4,7 @@ import { useAuth } from "react-oidc-context";
 import { UnauthorizedError, tools } from "@/lib/mcp";
 import { tenantKey, userKey, type TenantKeyFactory } from "@/lib/queryKeys";
 import { env } from "@/lib/env";
-import { decodeJwtPayload } from "@/lib/tokenClaims";
+import { accessTokenTenantId, decodeJwtPayload } from "@/lib/tokenClaims";
 
 export function useAccessToken() {
   const auth = useAuth();
@@ -12,25 +12,19 @@ export function useAccessToken() {
 }
 
 /**
- * The active workspace id, read from the access-token claim bag.
+ * The active workspace id: the ACCESS token's `tenant_id` claim.
  *
- * This is derived from the TOKEN, not from React state or the URL — so the
- * instant `signinSilent` swaps the token after a workspace switch, every key
- * built from `useQueryKeys()` re-prefixes automatically.
- *
- * NOTE: the exact claim name is server-granted (see lib/env.ts). We read
- * `tenant_id` first (matches the DB column + the `switch-workspace` response
- * field), then fall back to `tenant` and `active_tenant_id`. Returns "none"
- * before the first token loads so keys are still stable/typed. VERIFY the claim
- * name against a decoded prod token (see the frontend review: this is
- * load-bearing for the post-swap assertion below).
+ * That is the one claim the backend binds (the JWT middleware reads it from
+ * the bearer the page sends), so it is the only correct answer. The ID token
+ * (`user.profile`) can lag or differ after a workspace switch and is never
+ * read here. Derived from the TOKEN, not React state or the URL, so the
+ * instant `signinSilent` swaps the token every key built from
+ * `useQueryKeys()` re-prefixes. Returns "none" before the first token loads
+ * so keys are still stable/typed.
  */
 export function useActiveTenantId(): string {
   const auth = useAuth();
-  const profile = auth.user?.profile as Record<string, unknown> | undefined;
-  const claim =
-    profile?.["tenant_id"] ?? profile?.["tenant"] ?? profile?.["active_tenant_id"];
-  return typeof claim === "string" && claim.length > 0 ? claim : "none";
+  return accessTokenTenantId(auth.user?.access_token) ?? "none";
 }
 
 /** Tenant-scoped query-key factory bound to the live workspace. */
