@@ -387,7 +387,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning("jwt_not_access_token", typ=claims.get("typ"))
             return None
         if on_page_path and (
-            claims.get("typ") != ACCESS_TOKEN_TYP
+            claims.get("typ") != BEARER_TYP
             or claims.get("azp") not in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
         ):
             logger.warning(
@@ -867,7 +867,7 @@ def _root_subject(claims: dict[str, Any]) -> str:
     return ""
 
 
-ACCESS_TOKEN_TYP = "Bearer"
+BEARER_TYP = "Bearer"
 
 
 def _audiences(claims: dict[str, Any]) -> set[str]:
@@ -892,7 +892,7 @@ def _is_access_token_type(claims: dict[str, Any]) -> bool:
     ``typ`` passes here (non-Keycloak issuers on the MCP audience); the page
     path additionally requires ``typ == "Bearer"``.
     """
-    return "typ" not in claims or claims["typ"] == ACCESS_TOKEN_TYP
+    return "typ" not in claims or claims["typ"] == BEARER_TYP
 
 
 def _role_from_scopes(scopes: list[Any]) -> str:
