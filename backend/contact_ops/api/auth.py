@@ -300,7 +300,7 @@ async def switch_workspace(
     response_model=OnboardResponse,
     summary="Provision the caller's personal workspace on first login (self-serve)",
 )
-async def onboard(request: Request) -> OnboardResponse:
+async def onboard(request: Request, setup_check: bool = False) -> OnboardResponse:
     """Materialize the caller's first personal workspace (idempotent).
 
     Reached by a Keycloak token that has passed FULL signature/issuer/audience
@@ -326,6 +326,13 @@ async def onboard(request: Request) -> OnboardResponse:
          so a subsequent signinSilent mints a tenant-bearing token. INERT-503 if
          the switch client secret is unset; any KC failure -> 502 (secret never
          leaks). Emit a `tenant.onboard` audit event. Return provisioned: true.
+
+    ``?setup_check=1`` is the page's once-per-session call for a user whose
+    token already carries a workspace. For an org user it creates or joins the
+    org tenant and finishes any setup step still missing, exactly as above, but
+    never writes the Keycloak tenant attributes: the user stays in the
+    workspace their token names. The personal path already writes nothing for
+    a token that carries a tenant.
     """
     settings = get_settings()
     claims = getattr(request.state, "jwt_claims", None)
@@ -368,6 +375,7 @@ async def onboard(request: Request) -> OnboardResponse:
             uc_uid=uc_uid,
             org_id=ops_center_org_id,
             settings=settings,
+            setup_check=setup_check,
         )
 
     # (3) Idempotent fast path + (4) provisioning, in a single short-lived
@@ -598,6 +606,7 @@ async def _onboard_into_org(
     uc_uid: str,
     org_id: uuid.UUID,
     settings: Settings,
+    setup_check: bool = False,
 ) -> OnboardResponse:
     """Create or join the tenant owned by ``org_id`` and point the user at it.
 
@@ -615,11 +624,17 @@ async def _onboard_into_org(
     the user's token stays tenant-less and the page's retry comes back here.
     Once setup is complete the Keycloak attributes are set exactly like the
     personal path, so the next silent re-auth carries the org tenant.
+
+    ``setup_check`` with a token that already names a workspace runs everything
+    up to the Keycloak write and then stops: a member who chose another
+    workspace is never pulled back into the org by the page's session check.
     """
     org_name = ""
     if settings.OPS_CENTER_ORG_NAME_CLAIM:
         org_name = str(claims.get(settings.OPS_CENTER_ORG_NAME_CLAIM) or "")
     claimed_tenant = str(claims.get("tenant_id") or "")
+    # The page's session check never switches a token that names a workspace.
+    switch_allowed = not (setup_check and claimed_tenant)
 
     async with async_session_maker() as session:
         await bind_session_context(session, "", uc_uid, settings)
@@ -630,8 +645,10 @@ async def _onboard_into_org(
             )
         ).scalar()
         # Fail before creating anything when the workspace switch cannot run.
-        if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET and (
-            existing is None or str(existing) != claimed_tenant
+        if (
+            switch_allowed
+            and not settings.KEYCLOAK_SWITCH_CLIENT_SECRET
+            and (existing is None or str(existing) != claimed_tenant)
         ):
             await session.rollback()
             logger.warning("onboard_not_configured", uc_uid=uc_uid)
@@ -742,8 +759,9 @@ async def _onboard_into_org(
             headers={"Retry-After": str(_SETUP_RETRY_AFTER_SECONDS)},
         )
 
-    # Steady state: the token already points at the org tenant. No KC write.
-    if claimed_tenant == tenant_id_str:
+    # Steady state: the token already points at the org tenant, or this is the
+    # page's session check for a token that names another workspace. No KC write.
+    if claimed_tenant == tenant_id_str or not switch_allowed:
         return OnboardResponse(tenant_id=tenant_id, tenant_slug=slug, provisioned=False)
 
     if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
