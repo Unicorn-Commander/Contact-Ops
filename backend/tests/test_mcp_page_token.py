@@ -424,3 +424,28 @@ def test_switch_exemption_is_post_switch_workspace_only(
     headers = {"Authorization": f"Bearer {token}"}
     assert client.get("/api/auth/switch-workspace", headers=headers).status_code == 403
     assert client.post("/api/auth/switch-workspace/x", headers=headers).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (DESK-241 (5)): a database error in the membership lookup is 503,
+# not 403 "not a member": still fail closed, but distinguishable.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("aud", ACCESS_SHAPES.values(), ids=ACCESS_SHAPES.keys())
+def test_membership_lookup_error_is_503_not_403(
+    page_app, monkeypatch: pytest.MonkeyPatch, rsa_keypair, aud: Any
+):
+    from sqlalchemy.exc import OperationalError
+
+    async def broken(_db: Any, _uc_uid: str, _tenant_id: str) -> bool:
+        raise OperationalError("SELECT user_is_active_member", {}, Exception("fixture outage"))
+
+    monkeypatch.setattr(jwt_validation, "_user_is_active_member", broken)
+    _serve_jwks(monkeypatch, rsa_keypair["jwk"])
+    response = _post(page_app, _page_token(rsa_keypair["private_pem"], aud=aud))
+    assert response.status_code == 503, response.text
+    assert "not a member" not in response.text
+    assert "tools" not in response.text
+    assert "fixture outage" not in response.text
+    assert response.headers.get("retry-after")

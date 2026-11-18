@@ -243,9 +243,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             self._is_page_client_token(claims)
             and claims.get("tenant_id")
             and not authorizes_itself
-            and not await self._page_member(claims)
         ):
-            return _forbidden("not a member of this workspace")
+            member = await self._page_member(claims)
+            if member is None:
+                return _membership_unavailable()
+            if not member:
+                return _forbidden("not a member of this workspace")
 
         request.state.jwt_claims = claims
         request.state.actor_chain = _build_actor_chain(claims)
@@ -476,8 +479,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             and claims.get("azp") in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
         )
 
-    async def _page_member(self, claims: dict[str, Any]) -> bool:
-        """Fail-closed active-membership check for a page-client token."""
+    async def _page_member(self, claims: dict[str, Any]) -> bool | None:
+        """Active-membership check for a page-client token.
+
+        True or False is the answer; None means the lookup itself failed (the
+        caller answers 503, still refusing, but never claims "not a member").
+        """
         uc_uid = str(claims.get("uc_uid") or "")
         tenant_id = str(claims.get("tenant_id") or "")
         try:
@@ -490,7 +497,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 return bool(await _user_is_active_member(db, uc_uid, tenant_id))
         except Exception as exc:  # noqa: BLE001 (membership failures fail closed)
             logger.warning("page_token_membership_lookup_failed", error_type=type(exc).__name__)
-            return False
+            return None
 
     async def _lookup_human_membership_role(
         self, uc_uid: str, tenant_id: str
@@ -879,6 +886,18 @@ def _forbidden(reason: str) -> Response:
         content=json.dumps({"error": "forbidden", "detail": reason}).encode(),
         status_code=status.HTTP_403_FORBIDDEN,
         media_type="application/json",
+    )
+
+
+def _membership_unavailable() -> Response:
+    """503 when the membership lookup failed: refused, and retryable."""
+    return Response(
+        content=json.dumps(
+            {"error": "unavailable", "detail": "membership check unavailable"}
+        ).encode(),
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        media_type="application/json",
+        headers={"Retry-After": "5"},
     )
 
 
