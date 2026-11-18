@@ -4,6 +4,7 @@ interface ImportMetaEnv {
   readonly VITE_API_BASE: string
   readonly VITE_DESKTOP_HANDOFF_URL?: string
   readonly VITE_MCP_BASE_URL?: string
+  readonly VITE_SUITE_PLANS_URL?: string
   readonly VITE_KEYCLOAK_ISSUER?: string
   readonly VITE_KEYCLOAK_CLIENT_ID?: string
   readonly VITE_UMAMI_SRC?: string
