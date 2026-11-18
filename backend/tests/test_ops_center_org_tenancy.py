@@ -522,7 +522,7 @@ async def test_org_claim_is_ignored_while_the_switch_is_unset(org_onboarding, mo
 
 @pytest.fixture
 def first_member_setup(org_onboarding, monkeypatch):
-    """org_onboarding plus recorders for audit, storage and billing.
+    """org_onboarding plus recorders for audit, storage and billing (storage on).
 
     ``ctx.storage_fail`` / ``ctx.billing_fail`` count the next calls that fail
     (a fictional outage): storage raises, billing reports False, exactly as the
@@ -553,6 +553,8 @@ def first_member_setup(org_onboarding, monkeypatch):
         return True
 
     monkeypatch.setattr(ctx.auth, "_emit_onboard_audit_event", _audit)
+    # These tests exercise a storage step that runs: auto-provisioning on.
+    monkeypatch.setattr(get_settings(), "GARAGE_AUTO_PROVISION", True, raising=False)
     monkeypatch.setattr(
         "contact_ops.services.garage_lifecycle.provision_tenant_storage", _storage
     )

@@ -810,11 +810,16 @@ async def _org_setup_storage(
 
     Stamps ``org_storage_ready_at`` only when Garage confirmed every bucket; a
     bucket it cannot find after the create raises, so the step stays open and
-    the next onboard retries it. A dormant deployment (provision returns []) is
-    not stamped, so the step runs for real once storage is switched on.
+    the next onboard retries it. With GARAGE_AUTO_PROVISION off (production
+    today) the step is deliberately not run, so it is not required for setup:
+    True without a Garage call or a stamp, and the step runs for real once
+    storage is switched on. Any other dormant guard (provision returns []) is
+    treated the same way.
     """
     from contact_ops.services.garage_lifecycle import provision_tenant_storage
 
+    if not settings.GARAGE_AUTO_PROVISION:
+        return True
     try:
         buckets = await provision_tenant_storage(
             tenant_slug=tenant_slug, hipaa_mode=False, settings=settings
