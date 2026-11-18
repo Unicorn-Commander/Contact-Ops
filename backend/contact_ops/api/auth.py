@@ -790,9 +790,10 @@ async def _org_setup_storage(
 ) -> bool:
     """Run the org's Garage step; True when done or dormant (nothing to do).
 
-    Stamps ``org_storage_ready_at`` only when buckets were provisioned. A
-    dormant deployment (provision returns []) is not stamped, so the step runs
-    for real once storage is switched on.
+    Stamps ``org_storage_ready_at`` only when Garage confirmed every bucket; a
+    bucket it cannot find after the create raises, so the step stays open and
+    the next onboard retries it. A dormant deployment (provision returns []) is
+    not stamped, so the step runs for real once storage is switched on.
     """
     from contact_ops.services.garage_lifecycle import provision_tenant_storage
 
