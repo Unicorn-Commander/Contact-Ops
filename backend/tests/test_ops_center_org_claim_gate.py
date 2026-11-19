@@ -49,6 +49,7 @@ UC_P = "c1c1c1c1-0000-4000-8000-0000000000c1"
 ORG_A = "0a0a0a0a-1111-4111-8111-0000000000aa"
 ORG_B = "0b0b0b0b-2222-4222-8222-0000000000bb"
 CLAIM = "ops_center_org_id"
+ROLE_CLAIM = "ops_center_role"
 
 
 @pytest.fixture(scope="module")
@@ -93,6 +94,7 @@ def gate(db_session, monkeypatch, rsa_keypair):
     monkeypatch.setattr(s, "KEYCLOAK_PAGE_CLIENT_IDS", ["contact-ops-app"], raising=False)
     monkeypatch.setattr(s, "MEMBERSHIP_GATE_ENFORCED", False, raising=False)
     monkeypatch.setattr(s, "OPS_CENTER_ORG_ID_CLAIM", CLAIM, raising=False)
+    monkeypatch.setattr(s, "OPS_CENTER_ROLE_CLAIM", ROLE_CLAIM, raising=False)
     monkeypatch.setattr(jwt_validation, "async_session_maker", _session_factory(db_session))
     monkeypatch.setattr(jwt_validation, "verify_brigade_jwt", lambda _token: None)
     getattr(jwt_validation, "_ORG_CLAIM_ABSENT_LOGGED", {}).clear()
@@ -326,3 +328,87 @@ async def test_ended_claim_write_is_scoped_by_rls_as_the_app_role(gate):
     finally:
         await gate.db.execute(text("RESET ROLE"))
     assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+
+
+# ===========================================================================
+# GATE-198 (c): the tenant role follows the Ops-Center role on every request
+# ===========================================================================
+
+
+async def _org_as(db: AsyncSession, uc_uid: str, org_id: str, role: str) -> str:
+    row = (await db.execute(
+        text("SELECT tenant_id FROM provision_org_workspace(:u, CAST(:o AS uuid), '', :r)"),
+        {"u": uc_uid, "o": org_id, "r": role},
+    )).first()
+    assert row is not None
+    return str(row[0])
+
+
+async def test_role_change_in_the_claim_is_reflected_on_the_next_request(gate):
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    up = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
+    assert up.status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+
+    down = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "member"}))
+    assert down.status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "member")
+    assert [a["event_type"] for a in gate.audits] == [
+        "tenant.membership_role_changed",
+        "tenant.membership_role_changed",
+    ]
+    assert [a["payload"]["role"] for a in gate.audits] == ["admin", "member"]
+
+
+async def test_unchanged_role_writes_nothing(gate):
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "admin"}))
+    assert resp.status_code == 200
+    assert gate.audits == []
+
+
+@pytest.mark.parametrize("held", ["admin", "member"])
+async def test_missing_role_claim_neither_promotes_nor_demotes(gate, held):
+    t = await _org_as(gate.db, UC_A, ORG_A, held)
+    for extra in ({}, {ROLE_CLAIM: ""}, {ROLE_CLAIM: []}):
+        resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, **extra}))
+        assert resp.status_code == 200
+        assert (await _member(gate.db, UC_A, t))[:2] == ("active", held)
+    assert gate.audits == []
+
+
+async def test_role_sync_is_dormant_while_the_role_claim_is_unset(gate, monkeypatch):
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ROLE_CLAIM", "", raising=False)
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
+    assert resp.status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "member")
+
+
+async def test_role_claim_never_changes_membership_itself(gate):
+    """An owner claim does not re-activate an ended or suspended membership."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    await _org_as(gate.db, UC_A2, ORG_A, "member")
+    for status in ("ended_claim", "suspended"):
+        await gate.db.execute(
+            text(
+                "UPDATE user_tenant_membership SET status = :s "
+                "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+            ),
+            {"s": status, "u": UC_A2, "t": t},
+        )
+        resp = await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
+        assert resp.status_code == 403
+        assert (await _member(gate.db, UC_A2, t))[:2] == (status, "member")
+    assert gate.audits == []
+
+
+async def test_role_claim_is_ignored_on_a_personal_tenant(gate):
+    personal = str((await gate.db.execute(
+        text("SELECT provision_personal_workspace(:u, 'fixture', 'REMOVED')"),
+        {"u": UC_P},
+    )).scalar())
+    before = await _member(gate.db, UC_P, personal)
+    resp = await gate.call(gate.tok(UC_P, personal, **{ROLE_CLAIM: "member"}))
+    assert resp.status_code == 200
+    assert await _member(gate.db, UC_P, personal) == before

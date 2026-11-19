@@ -194,6 +194,15 @@ def test_0056_downgrade_restores_0055_exactly(postgres_container):
         _run_migration("upgrade", cfg, "0056")
         at_0056 = snapshot()
         assert at_0056 != at_0055
+        assert [f[0] for f in at_0056[0]] == [
+            "provision_org_workspace(text,uuid,text)",
+            "provision_org_workspace(text,uuid,text,text)",
+        ]
+        assert at_0056[0][0][2] == at_0055[0][0][2], "the 0054 signature keeps its grants"
+        # proacl entries are grantee=privs/grantor; PUBLIC is the empty grantee.
+        acl = str(at_0056[0][1][2]).strip("{}").split(",")
+        executors = {e.split("=")[0] for e in acl if "X" in e.split("=")[1].split("/")[0]}
+        assert executors == {"postgres", "contact_ops_app"}, "app only, never PUBLIC"
         assert "ended_claim" in str(at_0056[2])
         # A row only the claim check can produce survives the downgrade as 'revoked'.
         with eng.begin() as conn:

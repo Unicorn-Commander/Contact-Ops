@@ -117,7 +117,9 @@ def test_first_org_member_creates_an_org_owned_tenant(rt_engine):
                 ),
                 {"t": tenant_id},
             ).all()
-            assert [tuple(m) for m in members] == [(UC_A, "admin", "active")]
+            # GATE-198 (c): the first signer is NOT admin by order; with no
+            # Ops-Center role (the 3-argument call) every new member is member.
+            assert [tuple(m) for m in members] == [(UC_A, "member", "active")]
         finally:
             trans.rollback()
 
@@ -180,6 +182,88 @@ def test_revoked_member_is_not_silently_readmitted(rt_engine):
             )
             c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
             assert _org(c, UC_A2, ORG_A) == (None, None)
+        finally:
+            trans.rollback()
+
+
+def _org_role(c, uc_uid: str, org_id: str, role: str) -> str | None:
+    row = c.execute(
+        text(
+            "SELECT tenant_id FROM provision_org_workspace(:u, CAST(:o AS uuid), '', :r)"
+        ),
+        {"u": uc_uid, "o": org_id, "r": role},
+    ).first()
+    return str(row[0]) if row is not None else None
+
+
+def _role_of(c, uc_uid: str, tenant_id: str) -> str | None:
+    return c.execute(
+        text(
+            "SELECT role FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id},
+    ).scalar()
+
+
+def test_org_role_comes_from_ops_center_not_join_order(rt_engine):
+    """GATE-198 (c): an Ops-Center member creating the tenant is member; an owner second is admin."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "member")
+            assert tenant_id
+            assert _org_role(c, UC_A2, ORG_A, "admin") == tenant_id
+            c.execute(text("RESET ROLE"))
+            assert _role_of(c, UC_A, tenant_id) == "member"
+            assert _role_of(c, UC_A2, tenant_id) == "admin"
+        finally:
+            trans.rollback()
+
+
+@pytest.mark.parametrize("role", ["manager", "owner", "superuser", ""])
+def test_org_role_outside_admin_or_member_becomes_member(rt_engine, role):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, role)
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            assert _role_of(c, UC_A, tenant_id) == "member"
+        finally:
+            trans.rollback()
+
+
+def test_org_rejoin_after_ended_claim_takes_the_role_from_the_claim(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "admin")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            c.execute(
+                text(
+                    "UPDATE user_tenant_membership SET status = 'ended_claim' "
+                    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+                ),
+                {"u": UC_A, "t": tenant_id},
+            )
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _org_role(c, UC_A, ORG_A, "member") == tenant_id
+            # An active member's role is never changed by a replayed join.
+            assert _org_role(c, UC_A, ORG_A, "admin") == tenant_id
+            c.execute(text("RESET ROLE"))
+            row = c.execute(
+                text(
+                    "SELECT status, role FROM user_tenant_membership "
+                    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+                ),
+                {"u": UC_A, "t": tenant_id},
+            ).one()
+            assert tuple(row) == ("active", "member")
         finally:
             trans.rollback()
 
@@ -333,6 +417,7 @@ def test_org_functions_are_security_definer(rt_engine):
 # DEFINER function runs past RLS. Only contact_ops_app may call these two.
 _ORG_FUNCTION_CALLS = (
     "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org')",
+    "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org', 'admin')",
     "SELECT * FROM tenant_for_ops_center_org(CAST(:o AS uuid))",
 )
 
@@ -342,7 +427,9 @@ _ORG_FUNCTION_CALLS = (
     ["SET LOCAL ROLE contact_ops_ro", "SET LOCAL ROLE contact_ops_fixture_nogrant"],
     ids=["contact_ops_ro", "fresh-login-role"],
 )
-@pytest.mark.parametrize("call", _ORG_FUNCTION_CALLS, ids=["provision", "lookup"])
+@pytest.mark.parametrize(
+    "call", _ORG_FUNCTION_CALLS, ids=["provision", "provision-with-role", "lookup"]
+)
 def test_org_functions_refuse_every_role_but_the_app(rt_engine, set_role, call):
     with rt_engine.connect() as c:
         trans = c.begin()
@@ -357,7 +444,9 @@ def test_org_functions_refuse_every_role_but_the_app(rt_engine, set_role, call):
             trans.rollback()
 
 
-@pytest.mark.parametrize("call", _ORG_FUNCTION_CALLS, ids=["provision", "lookup"])
+@pytest.mark.parametrize(
+    "call", _ORG_FUNCTION_CALLS, ids=["provision", "provision-with-role", "lookup"]
+)
 def test_org_functions_run_for_the_app_role(rt_engine, call):
     with rt_engine.connect() as c:
         trans = c.begin()
@@ -377,7 +466,10 @@ def test_org_functions_grant_execute_to_the_app_only(rt_engine):
             "WHERE p.proname IN ('provision_org_workspace', 'tenant_for_ops_center_org') "
             "AND a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner"
         )).all()
+    # provision_org_workspace has two signatures since 0056 (with and without
+    # the Ops-Center role); each is granted to the app only.
     assert sorted(tuple(r) for r in rows) == [
+        ("provision_org_workspace", "contact_ops_app"),
         ("provision_org_workspace", "contact_ops_app"),
         ("tenant_for_ops_center_org", "contact_ops_app"),
     ]
@@ -422,6 +514,7 @@ def org_onboarding(db_session, monkeypatch):
     monkeypatch.setattr(s, "KEYCLOAK_SWITCH_CLIENT_SECRET", "fixture-secret", raising=False)
     monkeypatch.setattr(s, "OPS_CENTER_ORG_ID_CLAIM", "ops_center_org_id", raising=False)
     monkeypatch.setattr(s, "OPS_CENTER_ORG_NAME_CLAIM", "ops_center_org_name", raising=False)
+    monkeypatch.setattr(s, "OPS_CENTER_ROLE_CLAIM", "ops_center_role", raising=False)
     monkeypatch.setattr(auth_mod, "async_session_maker", _session_factory(db_session))
 
     kc_calls: list[dict[str, str]] = []
@@ -520,6 +613,64 @@ async def test_onboard_keeps_refusing_an_admin_ended_membership(org_onboarding, 
         await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
     assert ei.value.status_code == 403 and ei.value.detail == "NOT_A_MEMBER"
     assert await _status(ctx.db, UC_A2, first.tenant_id) == admin_status
+
+
+async def _role(db: AsyncSession, uc_uid: str, tenant_id: Any) -> str | None:
+    return (await db.execute(
+        text(
+            "SELECT role FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": str(tenant_id)},
+    )).scalar()
+
+
+async def test_onboard_first_ops_center_member_is_member_and_owner_is_admin(org_onboarding):
+    """GATE-198 (c): the role comes from Ops-Center, never from who signed in first."""
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="member")
+    ))
+    second = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A2, ops_center_org_id=ORG_A, ops_center_role="Owner")
+    ))
+    assert second.tenant_id == first.tenant_id
+    assert await _role(ctx.db, UC_A, first.tenant_id) == "member"
+    assert await _role(ctx.db, UC_A2, first.tenant_id) == "admin"
+
+
+@pytest.mark.parametrize(
+    ("role_claim", "expected"),
+    [("admin", "admin"), (["viewer", "owner"], "admin"), ("billing", "member"), (None, "member")],
+)
+async def test_onboard_maps_the_ops_center_role(org_onboarding, role_claim, expected):
+    ctx = org_onboarding
+    extra = {} if role_claim is None else {"ops_center_role": role_claim}
+    resp = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A, **extra)))
+    assert await _role(ctx.db, UC_A, resp.tenant_id) == expected
+
+
+async def test_onboard_role_is_member_while_the_role_claim_is_unset(org_onboarding, monkeypatch):
+    """Dormant role claim: every new join is member (no first-signer admin)."""
+    ctx = org_onboarding
+    monkeypatch.setattr(get_settings(), "OPS_CENTER_ROLE_CLAIM", "", raising=False)
+    resp = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="owner")
+    ))
+    assert await _role(ctx.db, UC_A, resp.tenant_id) == "member"
+
+
+async def test_onboard_rejoin_after_ended_claim_takes_the_claimed_role(org_onboarding):
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="owner")
+    ))
+    await _set_status(ctx.db, UC_A, first.tenant_id, "ended_claim")
+    await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="member")
+    ))
+    assert await _status(ctx.db, UC_A, first.tenant_id) == "active"
+    assert await _role(ctx.db, UC_A, first.tenant_id) == "member"
 
 
 async def test_onboard_two_orgs_get_two_tenants(org_onboarding):
@@ -934,7 +1085,12 @@ async def test_keycloak_failure_is_finished_by_the_retry(first_member_setup, mon
         await real_kc(settings, **kwargs)
 
     monkeypatch.setattr(ctx.auth, "_set_keycloak_tenant_attributes", _flaky_kc)
-    claims = _claims(UC_A, ops_center_org_id=ORG_A, ops_center_org_name="Northwind Fixture Co")
+    claims = _claims(
+        UC_A,
+        ops_center_org_id=ORG_A,
+        ops_center_org_name="Northwind Fixture Co",
+        ops_center_role="owner",
+    )
 
     with pytest.raises(HTTPException) as ei:
         await ctx.auth.onboard(_fake_request(claims))

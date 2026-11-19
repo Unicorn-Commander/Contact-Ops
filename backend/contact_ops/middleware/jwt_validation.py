@@ -34,6 +34,7 @@ from contact_ops.core.database import (
     bind_session_context,
     get_audit_db_context,
 )
+from contact_ops.core.ops_center import ops_center_membership_role
 from contact_ops.oauth_discovery import mcp_unauthorized_response
 from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt
 
@@ -549,7 +550,10 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             misconfigured mapper drops the claim for everyone, and that must
             never revoke a whole org. Logged once per user per hour.
 
-        A lookup failure refuses with 503 (retryable), never passes.
+        With the claim matching, an active row's role follows the Ops-Center
+        role claim (GATE-198 c) when one is configured and present; the update
+        commits before the role read in :meth:`_validate`, so this very request
+        already runs with it. A lookup failure refuses with 503, never passes.
         """
         claim_name = self.settings.OPS_CENTER_ORG_ID_CLAIM
         if not claim_name or not self._is_human_app_token(claims):
@@ -624,6 +628,45 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                             },
                         )
                     raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                # GATE-198 (c): an ACTIVE row follows the Ops-Center role. The
+                # role claim never touches membership itself, and no answer
+                # (claim unset or missing) keeps the role as it is.
+                role = ops_center_membership_role(claims, self.settings)
+                if row[1] == "active" and role is not None and role != row[2]:
+                    result = await db.execute(
+                        text(
+                            """
+                            UPDATE user_tenant_membership
+                            SET role = :role, updated_at = now()
+                            WHERE user_uc_uid = :u
+                              AND tenant_id = CAST(:t AS uuid)
+                              AND status = 'active'
+                              AND role <> :role
+                            """
+                        ),
+                        {"u": uc_uid, "t": tenant_id, "role": role},
+                    )
+                    await db.commit()
+                    if getattr(result, "rowcount", 0):
+                        logger.info(
+                            "ops_center_role_synced",
+                            uc_uid=uc_uid,
+                            tenant_id=tenant_id,
+                            previous_role=row[2],
+                            role=role,
+                        )
+                        await _emit_membership_event(
+                            claims=claims,
+                            uc_uid=uc_uid,
+                            tenant_id=tenant_id,
+                            event_type="tenant.membership_role_changed",
+                            payload={
+                                "user_uc_uid": uc_uid,
+                                "role": role,
+                                "previous_role": row[2],
+                                "source": "ops_center_role_claim",
+                            },
+                        )
         except _RequestRefusedError:
             raise
         except Exception as exc:  # noqa: BLE001 (the org-claim check fails closed)

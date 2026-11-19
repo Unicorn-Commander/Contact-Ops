@@ -15,9 +15,19 @@ absent claim refuses the request only and changes nothing here.
   * ``claim_ended_at timestamptz NULL`` / ``claim_ended_reason text NULL``:
     when and why the claim check last ended this membership. Only that check
     writes them; a later re-join keeps them as history.
+  * ``provision_org_workspace(text, uuid, text, text)`` (new, DEFINER, EXECUTE
+    for contact_ops_app only): the fourth argument is the role Ops-Center
+    gives (GATE-198 c; ``admin`` or else ``member``). It is the role of a NEW
+    membership and of a re-activated ``ended_claim`` one. The 0054 rule
+    "first member becomes admin" is gone: creating the tenant confers no role.
+    An ``ended_claim`` member is re-activated; ``suspended`` and ``revoked``
+    still refuse; an active member's role is never changed here.
   * ``provision_org_workspace(text, uuid, text)`` (CREATE OR REPLACE, same
-    signature, same grants): an ``ended_claim`` member is re-activated;
-    ``suspended`` and ``revoked`` still refuse.
+    signature, owner and grants) now calls the four-argument form with
+    ``member``.
+
+GATE-198 (c) also lets the JWT middleware move an ACTIVE row's role to follow
+the Ops-Center role claim; nothing else writes a membership on this path.
 
 Safety for the running old app (additive only):
   * The two columns are nullable with no default: catalog-only, and the old
@@ -25,11 +35,14 @@ Safety for the running old app (additive only):
     every existing row already satisfies it. The old app reads memberships
     with ``status = 'active'``, so an ``ended_claim`` row is simply inactive
     to it, exactly like ``revoked``.
-  * The function keeps its name, signature, owner and grants; for every
-    status the old app can produce it behaves exactly as 0054's.
+  * The three-argument function keeps its name, signature, owner and grants,
+    so the old app's onboarding keeps working during a rolling deploy. Its one
+    behaviour change is the GATE-198 (c) intent: a tenant's first member is
+    ``member``, not ``admin``.
   * No UPDATE, no backfill.
 
-Downgrade restores 0054's function text exactly and the 0035 CHECK. Rows the
+Downgrade restores 0054's function text exactly, drops the four-argument
+form and restores the 0035 CHECK. Rows the
 claim check ended become ``revoked`` first (the old CHECK has no
 ``ended_claim``; both refuse under 0054, and revoked is what leaving the org
 means), then the two columns are dropped.
@@ -48,16 +61,19 @@ depends_on: str | Sequence[str] | None = None
 _STATUS_CHECK_0035 = "CHECK (status IN ('active','suspended','revoked'))"
 _STATUS_CHECK_0056 = "CHECK (status IN ('active','suspended','revoked','ended_claim'))"
 
-# provision_org_workspace as 0056 defines it (3 arguments, same grants).
-_PROVISION_0056 = r"""
+# provision_org_workspace with the Ops-Center role (GATE-198 c). The role is
+# the membership role of a NEW or re-joined member, coerced to admin/member.
+_PROVISION_WITH_ROLE = r"""
         CREATE OR REPLACE FUNCTION provision_org_workspace(
             p_uc_uid   text,
             p_org_id   uuid,
-            p_org_name text
+            p_org_name text,
+            p_role     text
         ) RETURNS TABLE (tenant_id uuid, created boolean)
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
         AS $$
         DECLARE
+            v_role        text := CASE WHEN p_role = 'admin' THEN 'admin' ELSE 'member' END;
             v_tenant      uuid;
             v_deprecated  timestamptz;
             v_status      text;
@@ -97,9 +113,10 @@ _PROVISION_0056 = r"""
                 END IF;
                 IF v_status = 'ended_claim' THEN
                     -- Ended by the org-claim check (0056), and the caller's
-                    -- verified claim names this org again: re-activate.
+                    -- verified claim names this org again: re-activate, with
+                    -- the role Ops-Center gives now.
                     UPDATE user_tenant_membership m
-                    SET status = 'active', updated_at = now()
+                    SET status = 'active', role = v_role, updated_at = now()
                     WHERE m.user_uc_uid = p_uc_uid AND m.tenant_id = v_tenant;
                     RETURN QUERY SELECT v_tenant, false;
                     RETURN;
@@ -119,14 +136,15 @@ _PROVISION_0056 = r"""
                     user_uc_uid, tenant_id, role, status, is_default,
                     consent_basis, added_by
                 ) VALUES (
-                    p_uc_uid, v_tenant, 'member', 'active', NOT v_has_default,
+                    p_uc_uid, v_tenant, v_role, 'active', NOT v_has_default,
                     'self_provided', 'onboarding:ops-center-org'
                 );
                 RETURN QUERY SELECT v_tenant, false;
                 RETURN;
             END IF;
 
-            -- First member of this org: create the org-owned tenant.
+            -- First member of this org: create the org-owned tenant. Creating
+            -- it confers no role: the membership gets the Ops-Center role.
             BEGIN
                 v_owner_uuid := p_uc_uid::uuid;
             EXCEPTION WHEN others THEN
@@ -174,11 +192,25 @@ _PROVISION_0056 = r"""
                 user_uc_uid, tenant_id, role, status, is_default,
                 consent_basis, added_by
             ) VALUES (
-                p_uc_uid, v_tenant, 'admin', 'active', NOT v_has_default,
+                p_uc_uid, v_tenant, v_role, 'active', NOT v_has_default,
                 'self_provided', 'onboarding:ops-center-org'
             );
             RETURN QUERY SELECT v_tenant, true;
         END
+        $$
+"""
+
+# The 0054 signature, kept for the old app during a rolling deploy: no role
+# answer, so member. Same name, signature, owner and grants as 0054.
+_PROVISION_WITHOUT_ROLE = r"""
+        CREATE OR REPLACE FUNCTION provision_org_workspace(
+            p_uc_uid   text,
+            p_org_id   uuid,
+            p_org_name text
+        ) RETURNS TABLE (tenant_id uuid, created boolean)
+        LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp
+        AS $$
+            SELECT * FROM provision_org_workspace(p_uc_uid, p_org_id, p_org_name, 'member')
         $$
 """
 
@@ -323,11 +355,22 @@ def upgrade() -> None:
     op.execute(
         "ALTER TABLE user_tenant_membership ADD COLUMN IF NOT EXISTS claim_ended_reason text"
     )
-    op.execute(_PROVISION_0056)
+    op.execute(_PROVISION_WITH_ROLE)
+    # A new function is EXECUTE-able by PUBLIC by default, and this one runs as
+    # its owner past RLS: revoke that before granting the app role alone.
+    op.execute(
+        "REVOKE ALL ON FUNCTION provision_org_workspace(text, uuid, text, text) FROM PUBLIC"
+    )
+    op.execute(
+        "GRANT EXECUTE ON FUNCTION provision_org_workspace(text, uuid, text, text) "
+        "TO contact_ops_app"
+    )
+    op.execute(_PROVISION_WITHOUT_ROLE)
 
 
 def downgrade() -> None:
     op.execute(_PROVISION_0054)
+    op.execute("DROP FUNCTION IF EXISTS provision_org_workspace(text, uuid, text, text)")
     op.execute(
         "UPDATE user_tenant_membership SET status = 'revoked', updated_at = now() "
         "WHERE status = 'ended_claim'"
