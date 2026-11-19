@@ -21,6 +21,12 @@ authorized:
      Ops-Center's state at or after that time, so it never undoes a removal
      whose token was minted later (GATE-327 A).
 
+The bearer only ever goes to an allow-listed Ops-Center host
+(``OPS_CENTER_ALLOWED_HOSTS``): https, or plain http to a single-label
+internal service name. Any other URL, or an empty list, fails closed: no
+request is built, nothing is admitted, and one ``control_plane_admission_url_refused``
+line is logged per process (DESK-349 (4)).
+
 A negative or missing answer removes nothing (removal comes only through the
 provisioning DELETE). A failed read admits nothing for that org and keeps its
 current role. A ``suspended`` / ``revoked`` row is never lifted. This never
@@ -35,6 +41,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -52,6 +59,8 @@ FEATURE_KEY = "contact_ops_access"
 _USER_AGENT = "Contact-Ops-Provisioning/1.0"
 # Tests replace this with an in-process transport; None is the real network.
 _TRANSPORT: httpx.AsyncBaseTransport | None = None
+# The refused-URL line is logged once per process, not once per token.
+_url_refusal_logged = False
 
 
 @dataclass(frozen=True)
@@ -183,13 +192,56 @@ async def _admit(
         )
 
 
+def entitlements_url_refusal(settings: Settings) -> str | None:
+    """Why the person's bearer may NOT go to the entitlements URL, or None.
+
+    Allowed: https to a host on ``OPS_CENTER_ALLOWED_HOSTS``, or plain http to
+    a single-label internal service name on that list. No userinfo, no IP
+    literal or dotted name over plain http.
+    """
+    allowed = {host.lower() for host in settings.OPS_CENTER_ALLOWED_HOSTS}
+    if not allowed:
+        return "allow_list_empty"
+    try:
+        parts = urlsplit(settings.OPS_CENTER_ENTITLEMENTS_URL)
+        parts.port  # noqa: B018 (raises on a malformed port)
+    except ValueError:
+        return "url_malformed"
+    if parts.scheme not in ("https", "http"):
+        return "scheme_not_allowed"
+    if parts.username is not None or parts.password is not None:
+        return "userinfo_in_url"
+    host = (parts.hostname or "").lower()
+    if host not in allowed:
+        return "host_not_allowed"
+    if parts.scheme == "http" and ("." in host or ":" in host):
+        return "http_to_non_internal_host"
+    return None
+
+
+def entitlements_url_refused(settings: Settings) -> bool:
+    global _url_refusal_logged
+    reason = entitlements_url_refusal(settings)
+    if reason is not None and not _url_refusal_logged:
+        _url_refusal_logged = True
+        # The reason and host only: never the full URL (it could carry userinfo).
+        logger.error(
+            "control_plane_admission_url_refused",
+            reason=reason,
+            host=urlsplit(settings.OPS_CENTER_ENTITLEMENTS_URL).hostname,
+            hint="admission is OFF until OPS_CENTER_ENTITLEMENTS_URL is https (or http "
+            "to an internal service name) on a host in OPS_CENTER_ALLOWED_HOSTS",
+        )
+    return reason is not None
+
+
 async def admit_from_control_plane(token: str, claims: dict[str, Any], settings: Settings) -> None:
     """Admit the person behind ``token`` to the org tenants Ops-Center names.
 
     Never raises; see the module docstring for the rules.
     """
     url = settings.OPS_CENTER_ENTITLEMENTS_URL
-    if not (settings.PROVISIONING_ENABLED and url):
+    if not (settings.PROVISIONING_ENABLED and url) or entitlements_url_refused(settings):
         return
     uc_uid = str(claims.get("uc_uid") or "")
     issued_at = token_issued_at(claims)

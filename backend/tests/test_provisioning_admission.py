@@ -56,7 +56,8 @@ from tests.test_provisioning_workspaces import (
     prov,
 )
 
-URL = "https://ops-center.example.com/api/v1/entitlements"
+OC_HOST = "ops-center.example.com"
+URL = f"https://{OC_HOST}/api/v1/entitlements"
 NEWCOMER = "d1d1d1d1-0000-4000-8000-0000000000d1"
 ORG_3 = "3c3c3c3c-0000-4000-8000-0000000000f3"
 
@@ -103,6 +104,7 @@ def adm(gate, prov, monkeypatch):
     monkeypatch.setattr(s, "OPS_CENTER_ROLE_CLAIM", "", raising=False)
     monkeypatch.setattr(s, "PROVISIONING_ENABLED", True, raising=False)
     monkeypatch.setattr(s, "OPS_CENTER_ENTITLEMENTS_URL", URL, raising=False)
+    monkeypatch.setattr(s, "OPS_CENTER_ALLOWED_HOSTS", [OC_HOST], raising=False)
     fake = FakeOpsCenter()
     monkeypatch.setattr(
         control_plane_admission, "_TRANSPORT", httpx.MockTransport(fake.handler)
@@ -405,6 +407,104 @@ async def test_nothing_is_read_without_the_entitlements_url(adm, tok, monkeypatc
     monkeypatch.setattr(adm.settings, "OPS_CENTER_ENTITLEMENTS_URL", "", raising=False)
     await _sign_in(adm, tok(NEWCOMER))
     assert adm.oc.calls == [] and await _rows(adm.db, NEWCOMER) == {}
+
+
+# R2-1: the person's own bearer goes ONLY to an allow-listed Ops-Center host,
+# over https (plain http only to a single-label internal service name). Any
+# other URL fails closed: no request is built, so no bearer leaves the process.
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://elsewhere.example.net/api/v1/entitlements", [OC_HOST]),
+        (URL, []),
+        (f"http://{OC_HOST}/api/v1/entitlements", [OC_HOST]),
+        ("http://10.0.0.7/api/v1/entitlements", ["10.0.0.7"]),
+        (f"https://user@{OC_HOST}/api/v1/entitlements", [OC_HOST]),
+        (f"https://{OC_HOST}.elsewhere.example.net/api/v1/entitlements", [OC_HOST]),
+        ("ftp://ops-center/api/v1/entitlements", ["ops-center"]),
+    ],
+    ids=["host-not-listed", "empty-list", "http-public", "http-ip", "userinfo", "suffix", "ftp"],
+)
+async def test_a_url_off_the_allow_list_sends_nothing(adm, tok, monkeypatch, url, allowed):
+    from contact_ops.services import control_plane_admission
+
+    logged: list[tuple[str, dict[str, Any]]] = []
+
+    class _Log:
+        def __getattr__(self, _level: str) -> Any:
+            return lambda event, **kw: logged.append((event, kw))
+
+    monkeypatch.setattr(control_plane_admission, "logger", _Log())
+    monkeypatch.setattr(control_plane_admission, "_url_refusal_logged", False, raising=False)
+    sent: list[httpx.Request] = []
+    monkeypatch.setattr(
+        control_plane_admission,
+        "_TRANSPORT",
+        httpx.MockTransport(lambda r: sent.append(r) or httpx.Response(200, json={})),
+    )
+    await _org_tenant(adm, ORG)
+    adm.oc.member(ORG)
+    monkeypatch.setattr(adm.settings, "OPS_CENTER_ENTITLEMENTS_URL", url, raising=False)
+    monkeypatch.setattr(adm.settings, "OPS_CENTER_ALLOWED_HOSTS", allowed, raising=False)
+    await _sign_in(adm, tok(NEWCOMER))
+    await _sign_in(adm, tok(NEWCOMER, age=10))
+    assert sent == [] and adm.oc.calls == []
+    assert await _rows(adm.db, NEWCOMER) == {}
+    refusals = [kw for event, kw in logged if event == "control_plane_admission_url_refused"]
+    assert len(refusals) == 1, logged
+    assert "user@" not in json.dumps(refusals) and "Bearer" not in json.dumps(refusals)
+
+
+async def test_an_allow_listed_https_host_admits(adm, tok):
+    x = await _org_tenant(adm, ORG)
+    adm.oc.member(ORG, "admin")
+    await _sign_in(adm, tok(NEWCOMER))
+    assert await _rows(adm.db, NEWCOMER) == {x: ("admin", "active")}
+    assert [org for _bearer, org in adm.oc.calls] == [ORG]
+
+
+async def test_plain_http_to_an_internal_service_name_admits(adm, tok, monkeypatch):
+    x = await _org_tenant(adm, ORG)
+    adm.oc.member(ORG)
+    monkeypatch.setattr(
+        adm.settings,
+        "OPS_CENTER_ENTITLEMENTS_URL",
+        "http://ops-center-backend:8084/api/v1/entitlements",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        adm.settings, "OPS_CENTER_ALLOWED_HOSTS", ["ops-center-backend"], raising=False
+    )
+    await _sign_in(adm, tok(NEWCOMER))
+    assert await _rows(adm.db, NEWCOMER) == {x: ("member", "active")}
+
+
+async def test_a_refused_url_is_named_once_at_boot(monkeypatch):
+    from contact_ops import main
+    from contact_ops.core.config import Settings
+    from contact_ops.services import control_plane_admission
+
+    logged: list[str] = []
+
+    class _Log:
+        def __getattr__(self, _level: str) -> Any:
+            return lambda event, **_kw: logged.append(event)
+
+    monkeypatch.setattr(control_plane_admission, "logger", _Log())
+    monkeypatch.setattr(control_plane_admission, "_url_refusal_logged", False)
+    s = Settings(PROVISIONING_ENABLED=True, OPS_CENTER_ENTITLEMENTS_URL=URL)
+    assert control_plane_admission.entitlements_url_refused(s)
+    assert control_plane_admission.entitlements_url_refused(s)
+    assert logged == ["control_plane_admission_url_refused"]
+    assert main.entitlements_url_refused is control_plane_admission.entitlements_url_refused
+
+
+def test_the_allow_list_setting_reads_a_comma_list():
+    from contact_ops.core.config import Settings
+
+    s = Settings(OPS_CENTER_ALLOWED_HOSTS=" Ops-Center-Backend , ops-center.example.com ,")
+    assert s.OPS_CENTER_ALLOWED_HOSTS == ["ops-center-backend", "ops-center.example.com"]
+    assert Settings(OPS_CENTER_ALLOWED_HOSTS="").OPS_CENTER_ALLOWED_HOSTS == []
 
 
 async def test_a_service_account_token_is_never_admitted(adm, tok):

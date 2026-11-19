@@ -64,6 +64,7 @@ from contact_ops.ops.rls_status import (
 from contact_ops.routers import health_router
 from contact_ops.services.brigade_jwt_verifier import prime_brigade_jwks_cache
 from contact_ops.services.brigade_registration import register_with_brigade
+from contact_ops.services.control_plane_admission import entitlements_url_refused
 
 # Configure structured logging (JSON for prod-ready ingestion via Loki/Promtail)
 structlog.configure(
@@ -257,6 +258,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "standalone_mode_active",
             note="JWT validation is bypassed. Use only in dev/test environments.",
         )
+    # Contract D P5 (R2-1): say at boot, once, when admission is fail-closed
+    # because the entitlements URL is not an allow-listed Ops-Center host.
+    if settings.PROVISIONING_ENABLED and settings.OPS_CENTER_ENTITLEMENTS_URL:
+        entitlements_url_refused(settings)
 
     # Adaptive RLS self-test. Refuses boot when the configured probe contract
     # fails or a non-privileged role leaks cross-tenant rows.
