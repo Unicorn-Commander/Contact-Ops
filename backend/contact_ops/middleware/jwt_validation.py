@@ -587,15 +587,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
           * claim equals the org id: pass with an ACTIVE membership row, else
             refuse (403, no write; R3-1): no fallback to CLIENT;
           * claim names ANOTHER org: refuse (403) and end an active membership
-            (``ended_claim``, with time and reason). Onboarding re-activates it
-            once the claim names this org again (migration 0056);
+            (``ended_claim``, with time and reason) when the token's iat is
+            later than the row's ``authority_at`` (R5-1, 0057); an older or
+            undated token is refused without ending it. Onboarding re-activates
+            it from a token issued after the end (migrations 0056, 0057);
           * claim absent or not a UUID: refuse only. The row is NOT touched: a
             misconfigured mapper drops the claim for everyone, and that must
             never revoke a whole org. Logged once per user per hour.
 
         With the claim matching, an active row's role follows the Ops-Center
         role claim (GATE-198 c) when one is configured and present, and only
-        from a token issued after the row's last role change (R4-2, 0057); the
+        from a token issued after the row's ``authority_at`` (R4-2, 0057); the
         update commits before the role read in :meth:`_validate`, so this very
         request already runs with it. An older or undated token runs on the
         row's current role and changes nothing. A lookup failure refuses with 503, never passes.
@@ -622,7 +624,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     await db.execute(
                         text(
                             """
-                            SELECT t.ops_center_org_id, m.status, m.role
+                            SELECT t.ops_center_org_id, m.status, m.role, m.authority_at
                             FROM tenants t
                             LEFT JOIN user_tenant_membership m
                               ON m.tenant_id = t.id AND m.user_uc_uid = :u
@@ -644,13 +646,22 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                         typ=claims.get("typ"),
                     )
                     raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                # R5 (0057): every authority write on the row below is dated by
+                # this token's iat and runs only when it is STRICTLY later than
+                # the row's authority_at (NULL: any dated token may act); the
+                # write stamps authority_at = iat. A token that loses changes
+                # nothing and is answered from the row's current state.
+                issued_at = token_issued_at(claims)
                 claimed = _org_id_claim(claims.get(claim_name))
                 if claimed is None:
                     _warn_org_claim_absent(uc_uid, tenant_id)
                     raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
                 if claimed != org_id:
+                    # The end is an authority write: an undated token, or one
+                    # issued before the row's last authority (a re-join from a
+                    # newer token), is refused without ending it (R5-1).
                     ended = False
-                    if row[1] == "active":
+                    if row[1] == "active" and issued_at is not None:
                         # R2-5: the ended row and its event commit in ONE
                         # transaction. If the event cannot be written, nothing
                         # is: the row stays active, the request is refused all
@@ -663,13 +674,20 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                                     SET status = 'ended_claim',
                                         claim_ended_at = now(),
                                         claim_ended_reason = :reason,
+                                        authority_at = :iat,
                                         updated_at = now()
                                     WHERE user_uc_uid = :u
                                       AND tenant_id = CAST(:t AS uuid)
                                       AND status = 'active'
+                                      AND (authority_at IS NULL OR authority_at < :iat)
                                     """
                                 ),
-                                {"u": uc_uid, "t": tenant_id, "reason": ORG_CLAIM_MISMATCH_REASON},
+                                {
+                                    "u": uc_uid,
+                                    "t": tenant_id,
+                                    "reason": ORG_CLAIM_MISMATCH_REASON,
+                                    "iat": issued_at,
+                                },
                             )
                             ended = bool(getattr(result, "rowcount", 0))
                             if ended:
@@ -684,6 +702,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                                         "status": "ended_claim",
                                         "reason": ORG_CLAIM_MISMATCH_REASON,
                                         "ops_center_org_id": str(org_id),
+                                        "token_issued_at": issued_at.isoformat(),
                                     },
                                 )
                             await db.commit()
@@ -722,13 +741,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 # and its event commit together; a failure rolls both back and
                 # refuses with 503 below rather than run on the stale role.
                 #
-                # R4-2 (0057): only a token issued AFTER the row's last role
-                # change (role_changed_at) may change it, and the change is
-                # dated by that token's iat. An older token, or one with no
+                # R4-2 (0057): only a token issued AFTER the row's last
+                # authority (authority_at) may change the role, and the change
+                # is dated by that token's iat. An older token, or one with no
                 # numeric iat, neither promotes nor demotes: the request runs
                 # on the row's CURRENT role, read after this check.
                 role = ops_center_membership_role(claims, self.settings)
-                issued_at = token_issued_at(claims)
                 if role is None or role == row[2]:
                     pass
                 elif issued_at is None:
@@ -744,12 +762,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                             text(
                                 """
                                 UPDATE user_tenant_membership
-                                SET role = :role, role_changed_at = :iat, updated_at = now()
+                                SET role = :role, authority_at = :iat, updated_at = now()
                                 WHERE user_uc_uid = :u
                                   AND tenant_id = CAST(:t AS uuid)
                                   AND status = 'active'
                                   AND role <> :role
-                                  AND (role_changed_at IS NULL OR role_changed_at < :iat)
+                                  AND (authority_at IS NULL OR authority_at < :iat)
                                 """
                             ),
                             {"u": uc_uid, "t": tenant_id, "role": role, "iat": issued_at},

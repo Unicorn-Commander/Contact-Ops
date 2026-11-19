@@ -263,7 +263,7 @@ def _end_claim_at(c, uc_uid: str, tenant_id: str, ended_at: str) -> None:
 def _membership(c, uc_uid: str, tenant_id: str) -> tuple[Any, ...]:
     return tuple(c.execute(
         text(
-            "SELECT status, role, role_changed_at FROM user_tenant_membership "
+            "SELECT status, role, authority_at FROM user_tenant_membership "
             "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
         ),
         {"u": uc_uid, "t": tenant_id},

@@ -250,7 +250,7 @@ def test_0057_downgrade_restores_0056_exactly(postgres_container):
             "provision_org_workspace(text,uuid,text)",
             "provision_org_workspace(text,uuid,text,text)",
         ]
-        assert "role_changed_at" not in str(at_0056[1])
+        assert "authority_at" not in str(at_0056[1])
 
         _run_migration("upgrade", cfg, "0057")
         at_0057 = snapshot()
@@ -259,7 +259,7 @@ def test_0057_downgrade_restores_0056_exactly(postgres_container):
             "provision_org_workspace(text,uuid,text,text)",
             "provision_org_workspace(text,uuid,text,text,timestamp with time zone)",
         ]
-        assert "role_changed_at" in str(at_0057[1])
+        assert "authority_at" in str(at_0057[1])
         assert at_0057[2] == at_0056[2]
         # The older signatures keep their grants; the new one is the app's only.
         assert [f[2] for f in at_0057[0][:2]] == [f[2] for f in at_0056[0]]

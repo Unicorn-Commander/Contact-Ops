@@ -1,25 +1,30 @@
-"""user_tenant_membership.role_changed_at: an older token never reverses a newer change.
+"""user_tenant_membership.authority_at: an older token never reverses a newer change.
 
 Revision ID: 0057
 Revises: 0056
 Create Date: 2026-11-19
 
-GATE-198 R4 (codex 65cb48a1). One rule: a token issued BEFORE the membership
-row's last authority change can never reverse that change. The time of each
-change is on the row and is compared with the token's ``iat``; a token with no
-``iat`` changes nothing.
+GATE-198 R4 + R5 (codex 65cb48a1, 36690208). One rule: the membership row
+carries ONE authority watermark, ``authority_at``, the ``iat`` of the newest
+token that acted on it. Every authority write on the row (the org-claim end to
+``ended_claim``, a re-join, a role change, and a same-role confirmation) runs
+only when the token's ``iat`` is STRICTLY later than ``authority_at`` (NULL:
+any dated token may act; a token with no ``iat`` writes nothing) and stamps
+``authority_at = iat`` in the same conditional UPDATE. A token that loses the
+comparison changes nothing and is answered from the row's current state. Both
+sides of the comparison are Keycloak ``iat`` values, so the two hosts' clocks
+never meet in it.
 
-  * ``user_tenant_membership.role_changed_at timestamptz NULL``: the ``iat`` of
-    the token whose Ops-Center role last set this row's role (a join, a
-    re-join, or the JWT middleware's role sync). NULL: no dated authority yet.
-    The middleware applies a role only from a token with ``iat`` later than
-    this (R4-2).
+  * ``user_tenant_membership.authority_at timestamptz NULL``: the watermark.
+    The JWT middleware writes it on an end and on a role set or confirmation.
   * ``provision_org_workspace(text, uuid, text, text, timestamptz)`` (new,
     DEFINER, EXECUTE for contact_ops_app only): the fifth argument is the
     caller token's ``iat``. An ``ended_claim`` row is re-activated only when
-    ``p_iat > claim_ended_at`` (R4-1): an unexpired token from before the end
-    cannot undo it. A new or re-joined membership records ``p_iat`` as
-    ``role_changed_at``. Everything else is 0056's four-argument function.
+    ``p_iat > authority_at`` (R4-1); a row ended before this revision has no
+    watermark and is compared with its ``claim_ended_at`` instead, so an
+    unexpired token from before the end still cannot undo it. A new or
+    re-joined membership records ``p_iat`` as ``authority_at``. Everything
+    else is 0056's four-argument function.
   * ``provision_org_workspace(text, uuid, text, text)`` (CREATE OR REPLACE,
     same signature, owner and grants) now calls the five-argument form with a
     NULL ``iat``: it still creates and joins, but never re-activates an
@@ -59,7 +64,7 @@ def _revision_0056_function() -> str:
 
 
 # provision_org_workspace with the caller token's iat. 0056's function plus the
-# iat rule on re-join and role_changed_at on every membership it writes.
+# iat rule on re-join and authority_at on every membership it writes.
 _PROVISION_WITH_IAT = r"""
         CREATE OR REPLACE FUNCTION provision_org_workspace(
             p_uc_uid   text,
@@ -76,6 +81,7 @@ _PROVISION_WITH_IAT = r"""
             v_deprecated  timestamptz;
             v_status      text;
             v_ended_at    timestamptz;
+            v_authority   timestamptz;
             v_owner_uuid  uuid;
             v_base        text;
             v_slug        text;
@@ -102,7 +108,8 @@ _PROVISION_WITH_IAT = r"""
                     RETURN;
                 END IF;
 
-                SELECT m.status, m.claim_ended_at INTO v_status, v_ended_at
+                SELECT m.status, m.claim_ended_at, m.authority_at
+                INTO v_status, v_ended_at, v_authority
                 FROM user_tenant_membership m
                 WHERE m.user_uc_uid = p_uc_uid AND m.tenant_id = v_tenant;
 
@@ -112,18 +119,28 @@ _PROVISION_WITH_IAT = r"""
                 END IF;
                 IF v_status = 'ended_claim' THEN
                     -- Ended by the org-claim check (0056). Only a token issued
-                    -- AFTER the end is fresh Ops-Center authority (0057): an
-                    -- older one, or one with no iat, could not have known the
-                    -- membership ended and never re-activates it.
-                    IF p_iat IS NULL OR v_ended_at IS NULL OR p_iat <= v_ended_at THEN
+                    -- AFTER the row's last authority (the end) is fresh
+                    -- Ops-Center authority (0057): an older one, or one with
+                    -- no iat, could not have known the membership ended and
+                    -- never re-activates it. A row ended before 0057 has no
+                    -- watermark; its end time stands in.
+                    v_authority := coalesce(v_authority, v_ended_at);
+                    IF p_iat IS NULL OR v_authority IS NULL OR p_iat <= v_authority THEN
                         RETURN;
                     END IF;
                     -- The caller's verified claim names this org again:
-                    -- re-activate, with the role Ops-Center gives now.
+                    -- re-activate, with the role Ops-Center gives now. The
+                    -- predicate repeats the check, so a newer end that landed
+                    -- since the read above wins.
                     UPDATE user_tenant_membership m
-                    SET status = 'active', role = v_role, role_changed_at = p_iat,
+                    SET status = 'active', role = v_role, authority_at = p_iat,
                         updated_at = now()
-                    WHERE m.user_uc_uid = p_uc_uid AND m.tenant_id = v_tenant;
+                    WHERE m.user_uc_uid = p_uc_uid AND m.tenant_id = v_tenant
+                      AND m.status = 'ended_claim'
+                      AND coalesce(m.authority_at, m.claim_ended_at) < p_iat;
+                    IF NOT FOUND THEN
+                        RETURN;
+                    END IF;
                     RETURN QUERY SELECT v_tenant, false;
                     RETURN;
                 END IF;
@@ -140,7 +157,7 @@ _PROVISION_WITH_IAT = r"""
 
                 INSERT INTO user_tenant_membership (
                     user_uc_uid, tenant_id, role, status, is_default,
-                    consent_basis, added_by, role_changed_at
+                    consent_basis, added_by, authority_at
                 ) VALUES (
                     p_uc_uid, v_tenant, v_role, 'active', NOT v_has_default,
                     'self_provided', 'onboarding:ops-center-org', p_iat
@@ -196,7 +213,7 @@ _PROVISION_WITH_IAT = r"""
 
             INSERT INTO user_tenant_membership (
                 user_uc_uid, tenant_id, role, status, is_default,
-                consent_basis, added_by, role_changed_at
+                consent_basis, added_by, authority_at
             ) VALUES (
                 p_uc_uid, v_tenant, v_role, 'active', NOT v_has_default,
                 'self_provided', 'onboarding:ops-center-org', p_iat
@@ -227,7 +244,7 @@ _PROVISION_WITH_ROLE = r"""
 
 def upgrade() -> None:
     op.execute(
-        "ALTER TABLE user_tenant_membership ADD COLUMN IF NOT EXISTS role_changed_at timestamptz"
+        "ALTER TABLE user_tenant_membership ADD COLUMN IF NOT EXISTS authority_at timestamptz"
     )
     op.execute(_PROVISION_WITH_IAT)
     # A new function is EXECUTE-able by PUBLIC by default, and this one runs as
@@ -248,4 +265,4 @@ def downgrade() -> None:
     op.execute(
         "DROP FUNCTION IF EXISTS provision_org_workspace(text, uuid, text, text, timestamptz)"
     )
-    op.execute("ALTER TABLE user_tenant_membership DROP COLUMN IF EXISTS role_changed_at")
+    op.execute("ALTER TABLE user_tenant_membership DROP COLUMN IF EXISTS authority_at")

@@ -332,6 +332,50 @@ async def test_old_token_cannot_reactivate_through_onboarding(gate, onboard):
     assert (await gate.call(gate.tok(UC_A2, t, iat=fresh, **{CLAIM: ORG_A}))).status_code == 200
 
 
+async def test_replayed_old_other_org_token_cannot_end_a_fresh_rejoin(gate, onboard):
+    """R5-1 (codex 36690208 P1): a B-claim token ends A; a NEWER A token
+    re-joins; replaying the OLD, still-valid B token is refused on REST and MCP
+    but does NOT end A again: it lost to the re-join's authority_at. A B token
+    issued after the re-join still ends it."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    now = int(time.time())
+    old_b = gate.tok(UC_A2, t, iat=now - 30, **{CLAIM: ORG_B})
+    assert _refused(await gate.call(old_b))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+    assert await _authority_at(gate.db, UC_A2, t) == now - 30
+
+    assert await onboard(UC_A2, iat=now - 20, tenant_id=t, **{CLAIM: ORG_A}) == 200
+    rejoined = await _member(gate.db, UC_A2, t)
+    assert rejoined[0] == "active"
+    assert await _authority_at(gate.db, UC_A2, t) == now - 20
+    events = await gate.events()
+
+    for _ in range(2):
+        assert _refused(await gate.call(old_b))
+        assert _refused(await gate.call(old_b, path="/mcp", method="POST", body=LIST_PEOPLE))
+    assert await _member(gate.db, UC_A2, t) == rejoined
+    assert await _authority_at(gate.db, UC_A2, t) == now - 20
+    assert await gate.events() == events
+    assert (await gate.call(gate.tok(UC_A2, t, iat=now - 20, **{CLAIM: ORG_A}))
+            ).status_code == 200
+
+    assert _refused(await gate.call(gate.tok(UC_A2, t, iat=now - 10, **{CLAIM: ORG_B})))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+    assert await _authority_at(gate.db, UC_A2, t) == now - 10
+
+
+@pytest.mark.parametrize("iat", [None, "1700000000", True], ids=["absent", "string", "bool"])
+async def test_other_org_token_without_a_numeric_iat_refuses_without_ending(gate, iat):
+    """Ending is an authority write: no numeric iat, no write (403 all the same)."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    before = await _member(gate.db, UC_A2, t)
+    assert _refused(await gate.call(gate.tok(UC_A2, t, iat=iat, **{CLAIM: ORG_B})))
+    assert await _member(gate.db, UC_A2, t) == before
+    assert await gate.events() == []
+
+
 @pytest.mark.parametrize("admin_status", ["suspended", "revoked"])
 async def test_admin_suspended_member_with_valid_claim_stays_refused(gate, admin_status):
     t = await _org(gate.db, UC_A, ORG_A)
@@ -658,10 +702,10 @@ async def _org_as(db: AsyncSession, uc_uid: str, org_id: str, role: str) -> str:
     return str(row[0])
 
 
-async def _role_changed_at(db: AsyncSession, uc_uid: str, tenant_id: str) -> Any:
+async def _authority_at(db: AsyncSession, uc_uid: str, tenant_id: str) -> Any:
     return (await db.execute(
         text(
-            "SELECT extract(epoch FROM role_changed_at)::bigint FROM user_tenant_membership "
+            "SELECT extract(epoch FROM authority_at)::bigint FROM user_tenant_membership "
             "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
         ),
         {"u": uc_uid, "t": tenant_id},
@@ -674,14 +718,14 @@ async def test_role_change_in_the_claim_is_reflected_on_the_next_request(gate):
     up = await gate.call(gate.tok(UC_A, t, iat=now - 20, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
     assert up.status_code == 200
     assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
-    assert await _role_changed_at(gate.db, UC_A, t) == now - 20
+    assert await _authority_at(gate.db, UC_A, t) == now - 20
     assert [e["payload"]["role"] for e in await gate.events()] == ["admin"]
 
     down = await gate.call(gate.tok(UC_A, t, iat=now - 10,
                                     **{CLAIM: ORG_A, ROLE_CLAIM: "member"}))
     assert down.status_code == 200
     assert (await _member(gate.db, UC_A, t))[:2] == ("active", "member")
-    assert await _role_changed_at(gate.db, UC_A, t) == now - 10
+    assert await _authority_at(gate.db, UC_A, t) == now - 10
     events = await gate.events()
     assert [e["event_type"] for e in events] == ["tenant.membership_role_changed"] * 2
     assert sorted(e["payload"]["role"] for e in events) == ["admin", "member"]
@@ -710,7 +754,7 @@ async def test_replayed_older_owner_token_cannot_reverse_a_demotion(gate):
                 ).status_code == 200
         assert _effective_role(gate) == "STAFF"
     assert await _member(gate.db, UC_A, t) == after_demotion
-    assert await _role_changed_at(gate.db, UC_A, t) == now - 10
+    assert await _authority_at(gate.db, UC_A, t) == now - 10
     assert await gate.events() == events
 
 
