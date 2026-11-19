@@ -95,7 +95,7 @@ def _append_effective_human_role(
     raw_roles = realm_access.get("roles", [])
     if isinstance(raw_roles, str):
         roles: list[Any] = [raw_roles]
-    elif isinstance(raw_roles, (list, tuple, set)):
+    elif isinstance(raw_roles, list | tuple | set):
         roles = list(raw_roles)
     else:
         roles = []
@@ -118,6 +118,32 @@ def _append_effective_human_role(
     realm_access["roles"] = roles
     claims["realm_access"] = realm_access
     return effective_role
+
+
+def _set_membership_role_only(claims: dict[str, Any], membership_role: str | None) -> None:
+    """Make the membership role the token's ONLY tenant role (R2-4, org tenants).
+
+    Every ladder role (ADMIN/MANAGER/STAFF/CLIENT) the realm put in
+    ``realm_access.roles`` is dropped and the membership's mapped role is the
+    one left; other realm roles (offline_access, default-roles-*) stay. With
+    no active membership no ladder role is left, which reads as CLIENT.
+    """
+    realm_access = claims.get("realm_access")
+    if not isinstance(realm_access, dict):
+        realm_access = {}
+    raw_roles = realm_access.get("roles", [])
+    if isinstance(raw_roles, str):
+        roles: list[Any] = [raw_roles]
+    elif isinstance(raw_roles, list | tuple | set):
+        roles = list(raw_roles)
+    else:
+        roles = []
+    roles = [role for role in roles if str(role).upper() not in _HUMAN_ROLE_LADDER]
+    mapped = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(str(membership_role or "").lower())
+    if mapped is not None:
+        roles.append(mapped)
+    realm_access["roles"] = roles
+    claims["realm_access"] = realm_access
 
 
 class JWTValidationMiddleware(BaseHTTPMiddleware):
@@ -499,18 +525,28 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
 
         # GATE-198 (b): an org tenant needs the token's org claim on EVERY
         # request, before the role read below and before any route or tool.
+        org_tenant_person = False
         if org_claim_check and claims.get("tenant_id"):
-            await self._check_ops_center_org(claims)
+            org_tenant_person = await self._check_ops_center_org(claims)
 
         # Human Keycloak roles are the higher of the realm role and the active
         # membership role for this exact workspace. The membership gate still
         # runs at the downstream tenant/tool set-points; this lookup only adds
         # the role that those set-points already read from realm_access.roles.
+        #
+        # R2-4: a person on an ORG tenant (checked above) gets the membership
+        # role ALONE, which Ops-Center's role claim feeds: a realm role never
+        # lifts it, so an Ops-Center demotion removes tenant ADMIN. The one
+        # platform-admin override is off the org tenant: a token naming a
+        # personal or other non-org tenant keeps max(realm, membership), so
+        # realm ADMIN's cross-tenant tools run from there, as today.
         if claims.get("tenant_id"):
             membership_role = await self._lookup_human_membership_role(
                 str(claims["uc_uid"]), str(claims["tenant_id"])
             )
-            if membership_role is not None:
+            if org_tenant_person:
+                _set_membership_role_only(claims, membership_role)
+            elif membership_role is not None:
                 _append_effective_human_role(claims, membership_role)
 
         return claims
@@ -538,7 +574,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return "unclassifiable"
         return "person"
 
-    async def _check_ops_center_org(self, claims: dict[str, Any]) -> None:
+    async def _check_ops_center_org(self, claims: dict[str, Any]) -> bool:
         """GATE-198 (b): an org tenant answers only to a token naming its org.
 
         DORMANT while ``OPS_CENTER_ORG_ID_CLAIM`` is unset. Service tokens
@@ -560,19 +596,22 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         role claim (GATE-198 c) when one is configured and present; the update
         commits before the role read in :meth:`_validate`, so this very request
         already runs with it. A lookup failure refuses with 503, never passes.
+
+        Returns True when a person token passed the check on an ORG tenant (its
+        role then comes from the membership alone, R2-4), False otherwise.
         """
         claim_name = self.settings.OPS_CENTER_ORG_ID_CLAIM
         if not claim_name:
-            return
+            return False
         kind = self._org_claim_token_kind(claims)
         if kind == "service":
-            return
+            return False
         uc_uid = str(claims.get("uc_uid") or "")
         tenant_id = str(claims.get("tenant_id") or "")
         try:
             uuid.UUID(tenant_id)
         except ValueError:
-            return  # not a workspace id; every downstream set-point refuses it
+            return False  # not a workspace id; every downstream set-point refuses it
         try:
             async with async_session_maker() as db:
                 await bind_session_context(db, tenant_id, uc_uid, self.settings)
@@ -591,7 +630,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     )
                 ).first()
                 if row is None or row[0] is None:
-                    return
+                    return False
                 org_id = uuid.UUID(str(row[0]))
                 if kind != "person":
                     logger.warning(
@@ -707,6 +746,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     except Exception:
                         await db.rollback()
                         raise
+                return True
         except _RequestRefusedError:
             raise
         except Exception as exc:  # noqa: BLE001 (the org-claim check fails closed)

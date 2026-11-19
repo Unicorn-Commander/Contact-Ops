@@ -121,6 +121,8 @@ def gate(db_session, monkeypatch, rsa_keypair):
     monkeypatch.setattr(jwt_validation.JWTValidationMiddleware, "_refresh_jwks", _refresh)
     mw = jwt_validation.JWTValidationMiddleware(app=None, settings=s)
 
+    seen: list[dict[str, Any]] = []
+
     async def call(token: str, *, path: str = "/api/persons", method: str = "GET") -> Response:
         scope = {
             "type": "http",
@@ -131,7 +133,8 @@ def gate(db_session, monkeypatch, rsa_keypair):
             "headers": [(b"authorization", f"Bearer {token}".encode())],
         }
 
-        async def call_next(_request: Request) -> Response:
+        async def call_next(request: Request) -> Response:
+            seen.append(request.state.jwt_claims)
             return Response("ok", status_code=200)
 
         return await mw.dispatch(Request(scope), call_next)
@@ -139,7 +142,9 @@ def gate(db_session, monkeypatch, rsa_keypair):
     def tok(sub: str, tenant_id: str, **extra: Any) -> str:
         return _token(rsa_keypair["private_pem"], sub, tenant_id, **extra)
 
-    return types.SimpleNamespace(db=db_session, call=call, tok=tok, events=events, settings=s)
+    return types.SimpleNamespace(
+        db=db_session, call=call, tok=tok, events=events, settings=s, seen=seen
+    )
 
 
 async def _org(db: AsyncSession, uc_uid: str, org_id: str) -> str:
@@ -694,7 +699,7 @@ async def test_carddav_app_password_stops_when_the_org_membership_is_ended(gate)
 
     t = await _org(gate.db, UC_A, ORG_A)
     await _org(gate.db, UC_A2, ORG_A)
-    secret = "fixture-app-password-0001"
+    secret = "fixture-app-password-0001"  # noqa: S105 (invented fixture)
     await gate.db.execute(
         text(
             "INSERT INTO carddav_app_passwords "
@@ -710,3 +715,81 @@ async def test_carddav_app_password_stops_when_the_org_membership_is_ended(gate)
     assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
     row, tenant = await _verify_password_any_tenant(gate.db, username=UC_A2, password=secret)
     assert (row, tenant) == (None, None)
+
+
+# ===========================================================================
+# R2-4: on an org tenant the Ops-Center-fed membership role is the authority
+# ===========================================================================
+
+
+def _effective_role(gate: Any) -> str:
+    from contact_ops.mcp.rbac import get_role
+
+    return get_role(gate.seen[-1])
+
+
+REALM_ADMIN = {"realm_access": {"roles": ["ADMIN", "default-roles-uchub", "offline_access"]}}
+
+
+async def test_ops_center_demotion_removes_tenant_admin_despite_realm_admin(gate):
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "member"},
+                                    **REALM_ADMIN))
+    assert resp.status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "member")
+    assert _effective_role(gate) == "STAFF"
+    # Realm roles that are not tenant authority are kept.
+    assert "offline_access" in gate.seen[-1]["realm_access"]["roles"]
+
+
+async def test_org_tenant_admin_comes_from_the_membership(gate):
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    assert (await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A}))).status_code == 200
+    assert _effective_role(gate) == "ADMIN"
+
+
+async def test_realm_role_never_lifts_an_org_member(gate, monkeypatch):
+    """Also with no role claim configured: the row (member) decides."""
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ROLE_CLAIM", "", raising=False)
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    for roles in (["ADMIN"], ["MANAGER"], "ADMIN"):
+        token = gate.tok(UC_A, t, realm_access={"roles": roles}, **{CLAIM: ORG_A})
+        assert (await gate.call(token)).status_code == 200
+        assert _effective_role(gate) == "STAFF"
+
+
+async def test_org_tenant_without_an_active_membership_has_no_realm_uplift(gate):
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    # An MCP-client token (the page client always needs a row; the gate flag is off).
+    token = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                     **{CLAIM: ORG_A}, **REALM_ADMIN)
+    assert (await gate.call(token)).status_code == 200
+    assert _effective_role(gate) == "CLIENT"
+
+
+async def test_platform_admin_override_is_off_the_org_tenant_only(gate):
+    """The one platform-admin override: realm ADMIN on a token that names a
+    NON-org tenant keeps today's max(realm, membership) role, so cross-tenant
+    admin tools still work from a personal workspace. Service tokens on an org
+    tenant also keep their realm role."""
+    personal = str((await gate.db.execute(
+        text("SELECT provision_personal_workspace(:u, 'fixture', 'REMOVED')"),
+        {"u": UC_P},
+    )).scalar())
+    await gate.db.execute(text(
+        "UPDATE user_tenant_membership SET role = 'member' "
+        "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+    ), {"u": UC_P, "t": personal})
+    assert (await gate.call(gate.tok(UC_P, personal, **REALM_ADMIN))).status_code == 200
+    assert _effective_role(gate) == "ADMIN"
+
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    assert (await gate.call(_service_token(gate, t, **REALM_ADMIN))).status_code == 200
+    assert _effective_role(gate) == "ADMIN"
+
+
+async def test_realm_admin_kept_while_dormant(gate, monkeypatch):
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    assert (await gate.call(gate.tok(UC_A, t, **REALM_ADMIN))).status_code == 200
+    assert _effective_role(gate) == "ADMIN"
