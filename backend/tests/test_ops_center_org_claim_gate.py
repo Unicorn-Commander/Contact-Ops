@@ -123,21 +123,31 @@ def gate(db_session, monkeypatch, rsa_keypair):
 
     seen: list[dict[str, Any]] = []
 
-    async def call(token: str, *, path: str = "/api/persons", method: str = "GET") -> Response:
+    async def call(
+        token: str, *, path: str = "/api/persons", method: str = "GET",
+        body: dict[str, Any] | None = None,
+    ) -> Response:
+        raw = json.dumps(body).encode() if body is not None else b""
         scope = {
             "type": "http",
             "method": method,
             "path": path,
             "raw_path": path.encode(),
             "query_string": b"",
-            "headers": [(b"authorization", f"Bearer {token}".encode())],
+            "headers": [
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"content-type", b"application/json"),
+            ],
         }
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": raw, "more_body": False}
 
         async def call_next(request: Request) -> Response:
             seen.append(request.state.jwt_claims)
             return Response("ok", status_code=200)
 
-        return await mw.dispatch(Request(scope), call_next)
+        return await mw.dispatch(Request(scope, receive), call_next)
 
     def tok(sub: str, tenant_id: str, **extra: Any) -> str:
         return _token(rsa_keypair["private_pem"], sub, tenant_id, **extra)
@@ -758,13 +768,71 @@ async def test_realm_role_never_lifts_an_org_member(gate, monkeypatch):
         assert _effective_role(gate) == "STAFF"
 
 
-async def test_org_tenant_without_an_active_membership_has_no_realm_uplift(gate):
+async def test_org_tenant_without_a_membership_is_refused_not_client(gate):
+    """R3-1: with the org claim configured, a person on an org tenant needs an
+    ACTIVE row whatever MEMBERSHIP_GATE_ENFORCED says (off here); no row is 403,
+    never a fallback to CLIENT, and realm ADMIN does not help."""
     t = await _org_as(gate.db, UC_A, ORG_A, "admin")
-    # An MCP-client token (the page client always needs a row; the gate flag is off).
     token = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
                      **{CLAIM: ORG_A}, **REALM_ADMIN)
-    assert (await gate.call(token)).status_code == 200
-    assert _effective_role(gate) == "CLIENT"
+    assert _refused(await gate.call(token))
+    assert _refused(await gate.call(token, path="/mcp", method="POST", body=LIST_PEOPLE))
+    assert gate.seen == []
+    assert await _member(gate.db, UC_A2, t) is None
+
+
+LIST_PEOPLE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {"name": "list_people", "arguments": {}},
+}
+
+
+async def test_older_matching_token_is_refused_once_a_newer_one_ended_the_row(gate):
+    """R3-1: an unexpired older token whose org claim still matches stops at
+    once when a newer token (claim naming another org) ended the row: on MCP
+    list_people, on REST, for the MCP and the page client. Nothing reaches a
+    route or tool, and the refusal writes nothing more."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    old_mcp = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                       **{CLAIM: ORG_A})
+    old_page = gate.tok(UC_A2, t, **{CLAIM: ORG_A})
+    mcp = {"path": "/mcp", "method": "POST", "body": LIST_PEOPLE}
+    assert (await gate.call(old_mcp, **mcp)).status_code == 200
+    assert (await gate.call(old_page)).status_code == 200
+
+    assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
+    after_end = await _member(gate.db, UC_A2, t)
+    assert after_end[0] == "ended_claim"
+    reached = len(gate.seen)
+
+    assert _refused(await gate.call(old_mcp, **mcp))
+    assert _refused(await gate.call(old_mcp))
+    assert _refused(await gate.call(old_page))
+    assert _refused(await gate.call(old_page, **mcp))
+    assert len(gate.seen) == reached
+    assert await _member(gate.db, UC_A2, t) == after_end
+    assert [e["event_type"] for e in await gate.events()] == ["tenant.membership_ended"]
+
+
+@pytest.mark.parametrize("status", ["suspended", "revoked"])
+async def test_admin_ended_member_with_a_matching_claim_is_refused(gate, status):
+    """R3-1: an admin's suspend/revoke stops a matching-claim token too, on
+    MCP and REST, and the refusal leaves the row as the admin set it."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    await gate.db.execute(text(
+        "UPDATE user_tenant_membership SET status = :s "
+        "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+    ), {"s": status, "u": UC_A2, "t": t})
+    token = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                     **{CLAIM: ORG_A, ROLE_CLAIM: "owner"})
+    assert _refused(await gate.call(token, path="/mcp", method="POST", body=LIST_PEOPLE))
+    assert _refused(await gate.call(token))
+    assert gate.seen == []
+    assert (await _member(gate.db, UC_A2, t))[:2] == (status, "member")
 
 
 async def test_platform_admin_override_is_off_the_org_tenant_only(gate):

@@ -584,7 +584,8 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         untouched. For an org tenant:
 
           * a token that cannot be classified safely: refuse only (fail closed);
-          * claim equals the org id: pass;
+          * claim equals the org id: pass with an ACTIVE membership row, else
+            refuse (403, no write; R3-1): no fallback to CLIENT;
           * claim names ANOTHER org: refuse (403) and end an active membership
             (``ended_claim``, with time and reason). Onboarding re-activates it
             once the claim names this org again (migration 0056);
@@ -700,13 +701,26 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                         membership_ended=ended,
                     )
                     raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                # R3-1: a matching claim is not membership. A person on an org
+                # tenant needs an ACTIVE row on every surface, whatever
+                # MEMBERSHIP_GATE_ENFORCED says: no row, or an ended_claim /
+                # suspended / revoked one (an older token still naming this
+                # org after a newer one ended the row), is 403, never CLIENT.
+                if row[1] != "active":
+                    logger.warning(
+                        "ops_center_org_member_not_active",
+                        uc_uid=uc_uid,
+                        tenant_id=tenant_id,
+                        membership_status=row[1],
+                    )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
                 # GATE-198 (c): an ACTIVE row follows the Ops-Center role. The
                 # role claim never touches membership itself, and no answer
                 # (claim unset or missing) keeps the role as it is. The role
                 # and its event commit together; a failure rolls both back and
                 # refuses with 503 below rather than run on the stale role.
                 role = ops_center_membership_role(claims, self.settings)
-                if row[1] == "active" and role is not None and role != row[2]:
+                if role is not None and role != row[2]:
                     try:
                         result = await db.execute(
                             text(
