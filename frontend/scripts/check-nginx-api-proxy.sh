@@ -18,7 +18,11 @@
 #   3. if an nginx binary is reachable (system `nginx` or a `docker` CLI with a
 #      pullable image), run `nginx -t` on the real config and hard-fail on any
 #      syntax error. When neither is available the step is SKIPPED (not a fail)
-#      so the guard still runs on runners without nginx/docker.
+#      so the guard still runs on runners without nginx/docker. The generated
+#      main.conf only references CONTAINER-visible paths (/work/...): the
+#      scratch dir is mounted at /work, so include and every temp path
+#      resolve inside the image (a host-side /tmp path would be absent in the
+#      container and nginx -t would fail on a VALID config).
 #
 # Run from frontend/:  bash scripts/check-nginx-api-proxy.sh
 set -euo pipefail
@@ -145,22 +149,25 @@ elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     work="${TMPDIR:-/tmp}/nginx-docker-$$"
     mkdir -p "$work"
     cp "$CONF" "$work/default.conf"
+    # Container-visible paths only: $work is mounted as /work, so the generated
+    # main.conf must reference /work/... (include + temp paths), never the
+    # host-side $work path, which does not exist inside the container.
     cat > "$work/main.conf" <<NG
 worker_processes 1;
-pid $work/nginx.pid;
+pid /work/nginx.pid;
 error_log /dev/stdout;
 events { worker_connections 16; }
 http {
-  client_body_temp_path $work;
-  proxy_temp_path $work;
-  fastcgi_temp_path $work;
-  uwsgi_temp_path $work;
-  scgi_temp_path $work;
-  include $work/default.conf;
+  client_body_temp_path /work;
+  proxy_temp_path /work;
+  fastcgi_temp_path /work;
+  uwsgi_temp_path /work;
+  scgi_temp_path /work;
+  include /work/default.conf;
 }
 NG
     if docker run --rm -i -v "$work:/work:ro" "$img" \
-         nginx -t -c /work/main.conf >/dev/null 2>&1; then
+          nginx -t -c /work/main.conf >/dev/null 2>&1; then
       echo "3. nginx -t (docker $img): OK"
     else
       err "nginx -t (docker $img) FAILED"
