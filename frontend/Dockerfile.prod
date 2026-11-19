@@ -24,6 +24,10 @@ ENV VITE_KEYCLOAK_CLIENT_ID=$VITE_KEYCLOAK_CLIENT_ID
 # Project-Ops on a known domain.
 ARG VITE_PROJECTS_BASE_URL=
 ENV VITE_PROJECTS_BASE_URL=$VITE_PROJECTS_BASE_URL
+# The welcome page's one plans link goes to the suite plans page. Empty keeps
+# it on the suite home (https://unicorncommander.ai).
+ARG VITE_SUITE_PLANS_URL=
+ENV VITE_SUITE_PLANS_URL=$VITE_SUITE_PLANS_URL
 # Analytics (Umami + PostHog) — empty defaults so the bundle is byte-identical
 # until these are set; the SPA loaders stay dormant on empty values.
 ARG VITE_UMAMI_SRC=

@@ -4,6 +4,7 @@ import { useAuth } from "react-oidc-context";
 import { UnauthorizedError, tools } from "@/lib/mcp";
 import { tenantKey, userKey, type TenantKeyFactory } from "@/lib/queryKeys";
 import { env } from "@/lib/env";
+import { accessTokenTenantId, decodeJwtPayload } from "@/lib/tokenClaims";
 
 export function useAccessToken() {
   const auth = useAuth();
@@ -11,54 +12,25 @@ export function useAccessToken() {
 }
 
 /**
- * The active workspace id, read from the access-token claim bag.
+ * The active workspace id: the ACCESS token's `tenant_id` claim.
  *
- * This is derived from the TOKEN, not from React state or the URL — so the
- * instant `signinSilent` swaps the token after a workspace switch, every key
- * built from `useQueryKeys()` re-prefixes automatically.
- *
- * NOTE: the exact claim name is server-granted (see lib/env.ts). We read
- * `tenant_id` first (matches the DB column + the `switch-workspace` response
- * field), then fall back to `tenant` and `active_tenant_id`. Returns "none"
- * before the first token loads so keys are still stable/typed. VERIFY the claim
- * name against a decoded prod token (see the frontend review: this is
- * load-bearing for the post-swap assertion below).
+ * That is the one claim the backend binds (the JWT middleware reads it from
+ * the bearer the page sends), so it is the only correct answer. The ID token
+ * (`user.profile`) can lag or differ after a workspace switch and is never
+ * read here. Derived from the TOKEN, not React state or the URL, so the
+ * instant `signinSilent` swaps the token every key built from
+ * `useQueryKeys()` re-prefixes. Returns "none" before the first token loads
+ * so keys are still stable/typed.
  */
 export function useActiveTenantId(): string {
   const auth = useAuth();
-  const profile = auth.user?.profile as Record<string, unknown> | undefined;
-  const claim =
-    profile?.["tenant_id"] ?? profile?.["tenant"] ?? profile?.["active_tenant_id"];
-  return typeof claim === "string" && claim.length > 0 ? claim : "none";
+  return accessTokenTenantId(auth.user?.access_token) ?? "none";
 }
 
 /** Tenant-scoped query-key factory bound to the live workspace. */
 export function useQueryKeys(): TenantKeyFactory {
   const tenantId = useActiveTenantId();
   return useMemo(() => tenantKey(tenantId), [tenantId]);
-}
-
-/**
- * Decode a JWT payload without verifying its signature. Verification is the
- * BACKEND's job — this only feeds advisory UI gating, so a tampered token can
- * at most reveal a button that the server will still reject with a scope error.
- */
-function decodeJwtPayload(token: string): Record<string, unknown> | undefined {
-  const part = token.split(".")[1];
-  if (!part) return undefined;
-  try {
-    const base64 = part.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
-    const json = decodeURIComponent(
-      atob(padded)
-        .split("")
-        .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
-        .join("")
-    );
-    return JSON.parse(json) as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
 }
 
 /**

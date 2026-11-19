@@ -127,7 +127,8 @@ class GarageAdmin:
 
         Idempotent — existing buckets are detected via the 409 Conflict
         / "BucketAlreadyExists" path. Retention is always re-applied so
-        operators can change defaults by re-running the script.
+        operators can change defaults by re-running the script. Raises
+        GarageError when the bucket still cannot be found after the create.
         """
 
         existing = await self._bucket_id(name)
@@ -143,8 +144,10 @@ class GarageAdmin:
             existing = await self._bucket_id(name)
 
         if existing is None:
+            # Garage accepted the create but cannot find the bucket: it is not
+            # there yet, so the caller must not record it as provisioned.
             logger.warning("garage_bucket_unresolved_after_create", bucket=name)
-            return
+            raise GarageError(f"bucket unresolved after create: {name}")
 
         await self._apply_retention(bucket_id=existing, policy=retention)
 
@@ -282,7 +285,11 @@ async def provision_tenant_buckets(
     access_key_id: str | None = None,
     settings: Settings | None = None,
 ) -> list[str]:
-    """Create every per-tenant bucket and apply retention. Returns names."""
+    """Create every per-tenant bucket and apply retention. Returns names.
+
+    Every returned name was confirmed by Garage; a bucket it cannot confirm
+    raises GarageError, so a caller never records a partial set as done.
+    """
 
     names: list[str] = []
     async with GarageAdmin(settings=settings) as admin:

@@ -29,8 +29,8 @@ def _int_to_b64url(value: int) -> str:
     return base64.urlsafe_b64encode(value.to_bytes(length, "big")).rstrip(b"=").decode()
 
 
-@pytest.fixture(scope="module")
-def rsa_keypair() -> dict[str, Any]:
+def make_rsa_keypair() -> dict[str, Any]:
+    """A fresh fixture signing key and its JWK (shared with other token tests)."""
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_key = private_key.public_key()
     numbers = public_key.public_numbers()
@@ -50,6 +50,11 @@ def rsa_keypair() -> dict[str, Any]:
             "e": _int_to_b64url(numbers.e),
         },
     }
+
+
+@pytest.fixture(scope="module")
+def rsa_keypair() -> dict[str, Any]:
+    return make_rsa_keypair()
 
 
 def _token(private_pem: str, *, issuer: str = ISSUER) -> str:

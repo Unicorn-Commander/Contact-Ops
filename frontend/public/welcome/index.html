@@ -147,17 +147,6 @@
   .prov .meta{font-family:var(--mono);font-size:11px;color:var(--muted)}
   .prov .hd{font-family:var(--mono);font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--mint);margin-bottom:6px}
 
-  /* PRICING */
-  .price-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;align-items:stretch}
-  .price{display:flex;flex-direction:column;padding:26px;border:1px solid var(--line);border-radius:18px;background:var(--panel2)}
-  .price.hi{border-color:rgba(25,195,125,.5);background:linear-gradient(180deg,rgba(25,195,125,.1),var(--panel2));box-shadow:0 20px 60px -30px rgba(25,195,125,.7)}
-  .price .tier{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--mint)}
-  .price .who{color:var(--muted);font-size:13.5px;margin:6px 0 16px;min-height:38px}
-  .price ul{list-style:none;padding:0;margin:0 0 20px;flex:1}
-  .price li{display:flex;gap:9px;align-items:flex-start;font-size:14px;padding:6px 0;color:#cfe2d7}
-  .price li svg{width:16px;height:16px;stroke:var(--emerald);fill:none;stroke-width:2;flex:none;margin-top:3px}
-  .badge{align-self:flex-start;font-family:var(--mono);font-size:10.5px;color:var(--amber);border:1px solid rgba(255,180,84,.4);background:rgba(255,180,84,.1);padding:3px 9px;border-radius:999px;margin-bottom:12px}
-  @media(max-width:860px){.price-grid{grid-template-columns:1fr}}
 
   /* FINAL CTA */
   .final{text-align:center;border:1px solid var(--line);border-radius:24px;padding:60px 28px;background:
@@ -188,7 +177,7 @@
     <a href="#features">Features</a>
     <a href="#agents">Agent-first</a>
     <a href="#selfhost">Self-host</a>
-    <a href="#pricing">Pricing</a>
+    <a href="#plans">Plans</a>
   </div>
   <div class="nav-cta">
     <a class="signin" href="/people">Sign in</a>
@@ -348,47 +337,14 @@
     </div>
   </section>
 
-  <!-- PRICING -->
-  <section id="pricing">
+  <!-- PLANS -->
+  <section id="plans">
     <div class="sec-head center">
-      <div class="eyebrow">Pricing</div>
-      <h2>Free is genuinely useful. Pro is our GPUs, not a paywall on your own data.</h2>
-      <p style="margin-left:auto;margin-right:auto">The line is compute cost, not features. Everything that runs on your compute is free. You only pay when our agent fleet runs on ours.</p>
-    </div>
-    <div class="price-grid">
-      <div class="price">
-        <div class="tier">Free</div>
-        <div class="who">For individuals and teams who want a clean, owned address book with agentic access.</div>
-        <ul>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Unlimited import: CSV, vCard, Gmail, M365</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>CardDAV sync to iOS &amp; macOS</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Deterministic dedup + relationship graph</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Full MCP tool access for your agents</li>
-        </ul>
-        <a class="btn btn-ghost" href="/people">Get started</a>
-      </div>
-      <div class="price hi">
-        <span class="badge">Most popular</span>
-        <div class="tier">Pro</div>
-        <div class="who">For power users who want the autonomous agent fleet doing the work continuously.</div>
-        <ul>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Everything in Free</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>ML dedup + org/enrichment inference</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Voiceprint identity match</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Continuous calibration + agent fleet</li>
-        </ul>
-        <a class="btn btn-primary" href="/people">Start Pro</a>
-      </div>
-      <div class="price">
-        <div class="tier">Enterprise</div>
-        <div class="who">For organizations that need compliance, SSO, and federation, or full self-host.</div>
-        <ul>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Everything in Pro</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>SSO, GDPR/HIPAA compliance engine</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Cross-app federation (RFC 8693)</li>
-          <li><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg>Self-host support &amp; SLAs</li>
-        </ul>
-        <a class="btn btn-ghost" href="/people">Talk to us</a>
+      <div class="eyebrow">Plans</div>
+      <h2>Contact-Ops comes with your Unicorn Commander plan.</h2>
+      <p style="margin-left:auto;margin-right:auto">Contact-Ops has no plans of its own. It is part of the Unicorn Commander suite: one account, one plan, every app.</p>
+      <div class="cta-row" style="justify-content:center;display:flex;margin-top:24px">
+        <a class="btn btn-primary" data-suite-plans href="https://unicorncommander.ai">See Unicorn Commander plans</a>
       </div>
     </div>
   </section>
@@ -414,7 +370,7 @@
       <div class="foot-brand"><img src="assets/constellation.png" alt="" /> Contact-Ops</div>
       <p class="foot-note">Relationship intelligence you self-host. An agent-first, MCP-native canonical contact and organization registry.</p>
     </div>
-    <div><h4>Product</h4><a href="#features">Features</a><a href="#agents">Agent-first</a><a href="#pricing">Pricing</a><a href="/people">Sign in</a></div>
+    <div><h4>Product</h4><a href="#features">Features</a><a href="#agents">Agent-first</a><a href="#plans">Plans</a><a href="/people">Sign in</a></div>
     <div><h4>Self-host</h4><a href="#selfhost">Overview</a><a href="#features">Docs</a><a href="#agents">MCP endpoint</a></div>
     <div><h4>Legal</h4><a href="/legal/terms.html">Terms</a><a href="/legal/privacy.html">Privacy</a><a href="/legal/dpa.html">DPA</a></div>
   </div>

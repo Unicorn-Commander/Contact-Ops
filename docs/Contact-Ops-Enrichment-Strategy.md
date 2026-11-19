@@ -287,7 +287,7 @@ High-value, near-drop-in (all paths under `backend/app/services/`):
 - **`search_providers.py`** — clean provider-abstraction (SearXNG/Bright Data, round-robin+fallback) Contact-Ops can adopt wholesale.
 - **Schema patterns to copy, not the tables**: the per-field `{value, confidence, source_url, verified_at}` shape on `Contact`, plus `sources` JSON arrays and freshness-decay fields — this is the provenance model Contact-Ops wants for "people intelligence."
 
-**Datasets**: small reference exports exist (`data/exports/contacts.csv` ~24KB / `company_enrichments.csv` ~60KB / `schema.sql` ~28KB / `enrichment_data.sql` ~296KB) — useful as seed/test fixtures and to read the full DDL. The large files (Form 5500 CSVs ~245MB) are retirement-domain source data, **not** contact data — do not import. Sample contact row is real PII (e.g., `Gavin Fallon, SVP Solutions, REMOVED`, conf 60/70).
+**Datasets**: small reference exports exist (`data/exports/contacts.csv` ~24KB / `company_enrichments.csv` ~60KB / `schema.sql` ~28KB / `enrichment_data.sql` ~296KB) — useful as seed/test fixtures and to read the full DDL. The large files (Form 5500 CSVs ~245MB) are retirement-domain source data, **not** contact data — do not import. Sample contact rows are real PII (shape: `<name>, <title>, <work address>`, conf 60/70; e.g. the invented `Jordan Avery, SVP Solutions, REMOVED`).
 
 ## (4) Provenance + licensing/compliance flags
 

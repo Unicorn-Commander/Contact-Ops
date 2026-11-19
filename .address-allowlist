@@ -1,0 +1,30 @@
+# Address allow-list for scripts/check_fixture_addresses.py (CI: address-check).
+# Fixture data is invented only. Reserved documentation domains (example.com,
+# example.org, example.net, .example, .test, .invalid, .localhost, .local) are
+# always allowed and need no entry here. Free-mail domains can never be allowed
+# by domain; a test of provider-specific logic lists its exact invented address.
+
+# Our own company domains.
+domain magicunicorn.tech
+domain magicunicorn.dev
+domain unicorncommander.ai
+domain centerdeep.online
+
+# The checker's own tests must name free-mail forms to prove they fail.
+path backend/tests/test_fixture_address_check.py
+
+# Generated lockfile: package author metadata from the npm registry.
+path frontend/package-lock.json
+
+# Gmail normalisation rules only fire on the gmail domains, so these tests need
+# them. Every local part is invented (contains "fixture").
+address backend/tests/test_dedup_normalizers.py REMOVED
+address backend/tests/test_dedup_normalizers.py REMOVED
+address backend/tests/test_dedup_normalizers.py REMOVED
+address backend/tests/test_dedup_normalizers.py REMOVED
+address backend/tests/test_dedup_normalizers.py REMOVED
+address backend/tests/test_dedup_comparisons.py REMOVED
+address backend/tests/test_dedup_comparisons.py REMOVED
+# Free-webmail exclusion in dedup blocking key 4 needs a shared gmail domain.
+address backend/tests/test_dedup_blocking.py REMOVED
+address backend/tests/test_dedup_blocking.py REMOVED

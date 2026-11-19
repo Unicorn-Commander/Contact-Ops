@@ -110,6 +110,25 @@ class Settings(BaseSettings):
     SIGNUP_ENABLED: bool = False
     SIGNUP_MODE: Literal["suite", "standalone"] = "suite"
     SUITE_SIGNUP_URL: str = ""
+    # Org-scoped tenancy (F5). A user who signs in from an Ops-Center
+    # organization creates or joins the tenant that org owns, keyed ONLY on the
+    # org id (tenants.ops_center_org_id, migration 0054). DORMANT while the
+    # claim name is empty: onboarding then keeps the personal-workspace path.
+    # The claim must carry the Ops-Center org UUID; the name claim is display
+    # text for a newly created tenant and never selects one. The claim MUST be
+    # mapped from an attribute only admins (Ops-Center) can write: a user who
+    # could edit it could name another org's id and join that org's tenant.
+    # Same trust model as the tenant_id attribute switch-workspace writes.
+    OPS_CENTER_ORG_ID_CLAIM: str = ""
+    OPS_CENTER_ORG_NAME_CLAIM: str = ""
+    # Service read GET /api/service/ops-center-orgs/{org_id}/tenant (GATE-201).
+    # The caller presents a Keycloak access token whose aud contains
+    # ORG_LOOKUP_AUDIENCE and whose azp is ORG_LOOKUP_CLIENT_ID; signature, iss
+    # and exp are verified in full. The general JWT middleware REFUSES this
+    # audience and this client on every other path. DORMANT (503) while the
+    # client id is empty, i.e. until that Keycloak client exists.
+    ORG_LOOKUP_AUDIENCE: str = "contact-ops-org-lookup"
+    ORG_LOOKUP_CLIENT_ID: str = ""
 
     # Tenant resolution
     TENANT_GUC_NAME: str = "app.tenant_id"
@@ -216,6 +235,14 @@ class Settings(BaseSettings):
     )
     KEYCLOAK_CLIENT_ID: str = "contact-ops-mcp"
     KEYCLOAK_AUDIENCE: str | None = None
+    # Page clients (F15, ADR 0004): the SPA signs in as contact-ops-app and
+    # sends that access token straight to the API; it never does the RFC 8693
+    # exchange. A token is accepted on the page path only when typ == "Bearer"
+    # and azp is one of these clients (aud is not required: a standard realm
+    # does not name the client in its own access token's aud), and then only
+    # for a tenant the user is an ACTIVE member of (always, gate or no gate).
+    # Empty list = only KEYCLOAK_AUDIENCE is accepted, as before.
+    KEYCLOAK_PAGE_CLIENT_IDS: list[str] = ["contact-ops-app"]
     JWKS_CACHE_TTL_SECONDS: int = 300
     JWT_ALLOWED_ALGORITHMS: list[str] = ["RS256"]
 

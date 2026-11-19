@@ -59,8 +59,8 @@ IOS_CONTACT_WITH_CLIENTPIDMAP = """\
 BEGIN:VCARD
 VERSION:4.0
 PRODID:-//Apple Inc.//iOS 17.4//EN
-N:Khan;Hina;;Dr.;MD
-FN:Maya Hart, MD
+N:Lowell;Dana;;Dr.;MD
+FN:Dana Lowell, MD
 CLIENTPIDMAP:1;urn:uuid:device-iphone-12345
 CLIENTPIDMAP:2;urn:uuid:device-macbook-67890
 EMAIL;type=INTERNET;type=WORK;PID=1.1,2.1:REMOVED

@@ -100,8 +100,12 @@ class BillingProvider(Protocol):
         """Record one billable usage event for ``tenant_id`` under ``code``."""
         ...
 
-    async def ensure_customer(self, tenant_id: str, plan_tier: str) -> None:
-        """Best-effort: make sure a Lago customer exists for ``tenant_id``."""
+    async def ensure_customer(self, tenant_id: str, plan_tier: str) -> bool | None:
+        """Best-effort: make sure a Lago customer exists for ``tenant_id``.
+
+        True when the customer exists, False when the attempt failed, None when
+        the provider is dormant (nothing to provision in this deployment).
+        """
         ...
 
     async def get_plan_tier(self, tenant_id: str, db) -> str:
@@ -149,7 +153,7 @@ class ManualBillingProvider(_BaseBillingProvider):
             provider="manual",
         )
 
-    async def ensure_customer(self, tenant_id: str, plan_tier: str) -> None:
+    async def ensure_customer(self, tenant_id: str, plan_tier: str) -> bool | None:
         # Noop: there is no external system to provision against.
         logger.info(
             "billing_would_ensure_customer",
@@ -157,6 +161,7 @@ class ManualBillingProvider(_BaseBillingProvider):
             plan_tier=plan_tier,
             provider="manual",
         )
+        return None
 
 
 class LagoBillingProvider(_BaseBillingProvider):
@@ -250,14 +255,15 @@ class LagoBillingProvider(_BaseBillingProvider):
             status=resp.status_code,
         )
 
-    async def ensure_customer(self, tenant_id: str, plan_tier: str) -> None:
+    async def ensure_customer(self, tenant_id: str, plan_tier: str) -> bool | None:
         """Best-effort customer provisioning. Self-disables when unconfigured.
 
         POSTs ``/api/v1/customers`` so a tenant exists in Lago before its first
         metered event (otherwise emit_usage gets a benign 422). Subscribing the
         customer to a plan is left to the billing wiring that owns plan codes —
         this just guarantees the customer record. Never raises; the key is never
-        logged.
+        logged. True on a Lago success status, False on any failure, None when
+        unconfigured (dormant).
         """
         if not self._is_configured():
             logger.info(
@@ -267,7 +273,7 @@ class LagoBillingProvider(_BaseBillingProvider):
                 provider="lago",
                 reason="unconfigured",
             )
-            return
+            return None
 
         body = {
             "customer": {
@@ -294,17 +300,18 @@ class LagoBillingProvider(_BaseBillingProvider):
                 tenant_id=tenant_id,
                 error=type(exc).__name__,
             )
-            return
+            return False
 
         # Lago returns 200/201 on create-or-update; 422 = validation. None of
         # these should ever break the caller — log non-success and move on.
         if resp.status_code in _LAGO_OK_STATUSES:
-            return
+            return True
         logger.warning(
             "billing_ensure_customer_failed",
             tenant_id=tenant_id,
             status=resp.status_code,
         )
+        return False
 
 
 # --- Factory ----------------------------------------------------------------

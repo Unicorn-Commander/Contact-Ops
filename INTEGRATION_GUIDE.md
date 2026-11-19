@@ -184,6 +184,31 @@ The core read + write tools (people, orgs, employment, identifiers, emails, phon
 - **Pagination**: cursor-based. Default `limit` 25, max 100. Returns `items`, `count`, `next_cursor`, optional `total_count`.
 - **Errors**: `{isError: true, code, message, retryable, hint?, retry_after_ms?, details?}`. Common codes: `INSUFFICIENT_ROLE`, `INSUFFICIENT_SCOPE`, `ENTITLEMENT_REQUIRED`, `QUOTA_EXCEEDED`, `TENANT_MISMATCH`, `STALE_ETAG`, `VALIDATION_FAILED`, plus tool-specific codes (e.g. `PERSON_NOT_FOUND`). The authoritative catalog is `backend/contact_ops/mcp/errors.py`.
 
+### Mapping an Ops-Center org to its Contact-Ops tenant
+
+A user who signs in from an Ops-Center organization lands in the tenant that
+org owns (`tenants.ops_center_org_id`, migration 0054), never in a personal
+workspace. A service that needs the tenant for an org asks by the org id, and
+only by the org id:
+
+```
+GET /api/service/ops-center-orgs/{org_id}/tenant
+Authorization: Bearer <access token of the lookup client>
+
+200 {"ops_center_org_id": "...", "tenant_id": "...", "tenant_slug": "..."}
+404 the org owns no tenant (a personal tenant is never returned)
+401 any other token; 422 org_id is not a UUID; 503 not configured
+```
+
+The bearer is a Keycloak access token (`typ` "Bearer") from the lookup
+client's client-credentials grant, verified in full (signature, issuer,
+expiry). Its `aud` must contain `ORG_LOOKUP_AUDIENCE`
+(`contact-ops-org-lookup` by default) and its `azp` must be
+`ORG_LOOKUP_CLIENT_ID`. That audience and client are refused on every other
+Contact-Ops route. The route stays dormant (503) until the client id is set.
+
+Never map an org to a tenant by name, email or first match.
+
 ---
 
 ## 4. Common integration patterns

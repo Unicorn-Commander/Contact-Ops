@@ -1,9 +1,29 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 
-export default defineConfig({
-  plugins: [react()],
+import { applySuitePlansUrl } from "./src/lib/suitePlansLink";
+
+// public/ is copied verbatim, so the static welcome page's single plans link is
+// pointed at the suite plans page (VITE_SUITE_PLANS_URL) after the build.
+function suitePlansLink(plansUrl: string | undefined): Plugin {
+  let outDir = "dist";
+  return {
+    name: "contact-ops-suite-plans-link",
+    apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    closeBundle() {
+      const file = path.join(outDir, "welcome", "index.html");
+      writeFileSync(file, applySuitePlansUrl(readFileSync(file, "utf8"), plansUrl));
+    }
+  };
+}
+
+export default defineConfig(({ mode }) => ({
+  plugins: [react(), suitePlansLink(loadEnv(mode, process.cwd(), "VITE_").VITE_SUITE_PLANS_URL)],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src")
@@ -44,4 +64,4 @@ export default defineConfig({
       }
     }
   }
-});
+}));

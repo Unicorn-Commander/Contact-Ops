@@ -145,7 +145,9 @@ def _sample_contact() -> CanonicalContact:
         rev=datetime(2026, 5, 22, 18, 14, 2, tzinfo=timezone.utc),
         emails=[
             CanonicalEmail(address="REMOVED", type="work", is_primary=True),
-            CanonicalEmail(address="REMOVED", type="personal", label="Personal Gmail"),
+            CanonicalEmail(
+                address="REMOVED", type="personal", label="Personal Gmail"
+            ),
         ],
         phones=[
             CanonicalPhone(e164="+18435551234", type="mobile", is_sms_capable=True, is_primary=True),
