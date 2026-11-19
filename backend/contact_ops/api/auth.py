@@ -78,7 +78,7 @@ from contact_ops.core.database import (
     bind_session_context,
     get_audit_db_context,
 )
-from contact_ops.core.ops_center import ops_center_membership_role
+from contact_ops.core.ops_center import ops_center_membership_role, token_issued_at
 
 logger = structlog.get_logger(__name__)
 
@@ -611,13 +611,14 @@ async def _onboard_into_org(
 ) -> OnboardResponse:
     """Create or join the tenant owned by ``org_id`` and point the user at it.
 
-    ``provision_org_workspace`` (migrations 0054 + 0056, DEFINER, org advisory
-    lock) finds the tenant by org id only, adds an active membership for a new
-    member with the role Ops-Center gives (GATE-198 c: owner/admin -> admin,
-    anything else or no role claim -> member; never "first signer is admin"),
-    re-activates a membership the org-claim check ended ('ended_claim') with
-    that role, and refuses a suspended or revoked member or a deprecated org
-    tenant (NULL -> 403 here).
+    ``provision_org_workspace`` (migrations 0054 + 0056 + 0057, DEFINER, org
+    advisory lock) finds the tenant by org id only, adds an active membership
+    for a new member with the role Ops-Center gives (GATE-198 c: owner/admin ->
+    admin, anything else or no role claim -> member; never "first signer is
+    admin"), re-activates a membership the org-claim check ended
+    ('ended_claim') with that role only for a token issued after the end
+    (R4-1: an older token or one with no iat gets 403), and refuses a
+    suspended or revoked member or a deprecated org tenant (NULL -> 403 here).
 
     Resumable setup (DESK-241 3). The tenant and membership commit first, in a
     short transaction; no transaction is open across any external call. Then
@@ -638,6 +639,10 @@ async def _onboard_into_org(
         org_name = str(claims.get(settings.OPS_CENTER_ORG_NAME_CLAIM) or "")
     claimed_tenant = str(claims.get("tenant_id") or "")
     role = ops_center_membership_role(claims, settings) or "member"
+    # R4-1 (0057): the token's iat dates this authority. The DEFINER re-joins
+    # an ended_claim row only from a token issued after the end, so an
+    # unexpired older token (setup_check included) cannot undo it.
+    issued_at = token_issued_at(claims)
     # The page's session check never switches a token that names a workspace.
     switch_allowed = not (setup_check and claimed_tenant)
 
@@ -679,10 +684,16 @@ async def _onboard_into_org(
         row = (
             await session.execute(
                 text(
-                    "SELECT tenant_id, created FROM "
-                    "provision_org_workspace(:uc, CAST(:org AS uuid), :name, :role)"
+                    "SELECT tenant_id, created FROM provision_org_workspace("
+                    ":uc, CAST(:org AS uuid), :name, :role, CAST(:iat AS timestamptz))"
                 ),
-                {"uc": uc_uid, "org": str(org_id), "name": org_name, "role": role},
+                {
+                    "uc": uc_uid,
+                    "org": str(org_id),
+                    "name": org_name,
+                    "role": role,
+                    "iat": issued_at,
+                },
             )
         ).first()
         if row is None:

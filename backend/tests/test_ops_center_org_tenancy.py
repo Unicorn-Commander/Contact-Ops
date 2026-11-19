@@ -19,6 +19,7 @@ Every identity and org id here is invented.
 
 from __future__ import annotations
 
+import time
 import types
 import uuid
 from collections.abc import AsyncGenerator
@@ -236,6 +237,39 @@ def test_org_role_outside_admin_or_member_becomes_member(rt_engine, role):
             trans.rollback()
 
 
+def _org_role_at(c, uc_uid: str, org_id: str, role: str, iat: str | None) -> str | None:
+    """The 0057 form: the role and the token's iat (an ISO time or None)."""
+    row = c.execute(
+        text(
+            "SELECT tenant_id FROM provision_org_workspace("
+            ":u, CAST(:o AS uuid), '', :r, CAST(:i AS timestamptz))"
+        ),
+        {"u": uc_uid, "o": org_id, "r": role, "i": iat},
+    ).first()
+    return str(row[0]) if row is not None else None
+
+
+def _end_claim_at(c, uc_uid: str, tenant_id: str, ended_at: str) -> None:
+    c.execute(
+        text(
+            "UPDATE user_tenant_membership SET status = 'ended_claim', "
+            "claim_ended_at = CAST(:e AS timestamptz) "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id, "e": ended_at},
+    )
+
+
+def _membership(c, uc_uid: str, tenant_id: str) -> tuple[Any, ...]:
+    return tuple(c.execute(
+        text(
+            "SELECT status, role, role_changed_at FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id},
+    ).one())
+
+
 def test_org_rejoin_after_ended_claim_takes_the_role_from_the_claim(rt_engine):
     with rt_engine.connect() as c:
         trans = c.begin()
@@ -244,26 +278,75 @@ def test_org_rejoin_after_ended_claim_takes_the_role_from_the_claim(rt_engine):
             tenant_id = _org_role(c, UC_A, ORG_A, "admin")
             assert tenant_id
             c.execute(text("RESET ROLE"))
-            c.execute(
-                text(
-                    "UPDATE user_tenant_membership SET status = 'ended_claim' "
-                    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
-                ),
-                {"u": UC_A, "t": tenant_id},
-            )
+            _end_claim_at(c, UC_A, tenant_id, "2026-11-19T12:00:00Z")
             c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
-            assert _org_role(c, UC_A, ORG_A, "member") == tenant_id
+            assert _org_role_at(c, UC_A, ORG_A, "member", "2026-11-19T12:00:05Z") == tenant_id
             # An active member's role is never changed by a replayed join.
-            assert _org_role(c, UC_A, ORG_A, "admin") == tenant_id
+            assert _org_role_at(c, UC_A, ORG_A, "admin", "2026-11-19T12:00:09Z") == tenant_id
             c.execute(text("RESET ROLE"))
-            row = c.execute(
-                text(
-                    "SELECT status, role FROM user_tenant_membership "
-                    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
-                ),
-                {"u": UC_A, "t": tenant_id},
-            ).one()
-            assert tuple(row) == ("active", "member")
+            status, role, changed = _membership(c, UC_A, tenant_id)
+            assert (status, role) == ("active", "member")
+            assert changed.isoformat() == "2026-11-19T12:00:05+00:00"
+        finally:
+            trans.rollback()
+
+
+@pytest.mark.parametrize(
+    "iat", ["2026-11-19T11:59:00Z", "2026-11-19T12:00:00Z", None],
+    ids=["older", "same-instant", "no-iat"],
+)
+def test_org_rejoin_needs_a_token_issued_after_the_end(rt_engine, iat):
+    """R4-1: a token issued at or before claim_ended_at (or with no iat) never
+    re-activates the row it could not have known was ended."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "admin")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            _end_claim_at(c, UC_A, tenant_id, "2026-11-19T12:00:00Z")
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _org_role_at(c, UC_A, ORG_A, "admin", iat) is None
+            c.execute(text("RESET ROLE"))
+            assert _membership(c, UC_A, tenant_id)[:2] == ("ended_claim", "admin")
+        finally:
+            trans.rollback()
+
+
+def test_org_rejoin_is_refused_by_the_forms_without_an_iat(rt_engine):
+    """The 0054 (3-arg) and 0056 (4-arg) forms carry no token time: they can
+    still create or join, but never re-activate an ended_claim row."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "admin")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            _end_claim_at(c, UC_A, tenant_id, "2000-01-01T00:00:00Z")
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _org_role(c, UC_A, ORG_A, "admin") is None
+            assert _org(c, UC_A, ORG_A) == (None, None)
+            assert _org_role(c, UC_A2, ORG_A, "member") == tenant_id
+            c.execute(text("RESET ROLE"))
+            assert _membership(c, UC_A, tenant_id)[0] == "ended_claim"
+            assert _membership(c, UC_A2, tenant_id)[:3] == ("active", "member", None)
+        finally:
+            trans.rollback()
+
+
+def test_org_join_records_the_token_time_as_the_role_authority(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role_at(c, UC_A, ORG_A, "admin", "2026-11-19T12:00:00Z")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            status, role, changed = _membership(c, UC_A, tenant_id)
+            assert (status, role) == ("active", "admin")
+            assert changed.isoformat() == "2026-11-19T12:00:00+00:00"
         finally:
             trans.rollback()
 
@@ -418,6 +501,7 @@ def test_org_functions_are_security_definer(rt_engine):
 _ORG_FUNCTION_CALLS = (
     "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org')",
     "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org', 'admin')",
+    "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org', 'admin', now())",
     "SELECT * FROM tenant_for_ops_center_org(CAST(:o AS uuid))",
 )
 
@@ -428,7 +512,9 @@ _ORG_FUNCTION_CALLS = (
     ids=["contact_ops_ro", "fresh-login-role"],
 )
 @pytest.mark.parametrize(
-    "call", _ORG_FUNCTION_CALLS, ids=["provision", "provision-with-role", "lookup"]
+    "call",
+    _ORG_FUNCTION_CALLS,
+    ids=["provision", "provision-with-role", "provision-with-iat", "lookup"],
 )
 def test_org_functions_refuse_every_role_but_the_app(rt_engine, set_role, call):
     with rt_engine.connect() as c:
@@ -445,7 +531,9 @@ def test_org_functions_refuse_every_role_but_the_app(rt_engine, set_role, call):
 
 
 @pytest.mark.parametrize(
-    "call", _ORG_FUNCTION_CALLS, ids=["provision", "provision-with-role", "lookup"]
+    "call",
+    _ORG_FUNCTION_CALLS,
+    ids=["provision", "provision-with-role", "provision-with-iat", "lookup"],
 )
 def test_org_functions_run_for_the_app_role(rt_engine, call):
     with rt_engine.connect() as c:
@@ -466,9 +554,11 @@ def test_org_functions_grant_execute_to_the_app_only(rt_engine):
             "WHERE p.proname IN ('provision_org_workspace', 'tenant_for_ops_center_org') "
             "AND a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner"
         )).all()
-    # provision_org_workspace has two signatures since 0056 (with and without
-    # the Ops-Center role); each is granted to the app only.
+    # provision_org_workspace has three signatures since 0057 (0054's, 0056's
+    # with the Ops-Center role, 0057's with the token time); each is granted
+    # to the app only.
     assert sorted(tuple(r) for r in rows) == [
+        ("provision_org_workspace", "contact_ops_app"),
         ("provision_org_workspace", "contact_ops_app"),
         ("provision_org_workspace", "contact_ops_app"),
         ("tenant_for_ops_center_org", "contact_ops_app"),
@@ -569,7 +659,8 @@ async def test_onboard_second_org_user_joins_and_replay_is_idempotent(org_onboar
 async def _set_status(db: AsyncSession, uc_uid: str, tenant_id: Any, status: str) -> None:
     await db.execute(
         text(
-            "UPDATE user_tenant_membership SET status = :s "
+            "UPDATE user_tenant_membership SET status = :s, "
+            "claim_ended_at = CASE WHEN :s = 'ended_claim' THEN now() END "
             "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
         ),
         {"s": status, "u": uc_uid, "t": str(tenant_id)},
@@ -595,7 +686,10 @@ async def test_onboard_reactivates_a_membership_the_claim_check_ended(org_onboar
     await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
     await _set_status(ctx.db, UC_A2, first.tenant_id, "ended_claim")
 
-    back = await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    # R4-1: a token issued after the end (0057) is fresh Ops-Center authority.
+    back = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A2, ops_center_org_id=ORG_A, iat=int(time.time()) + 1)
+    ))
     assert back.tenant_id == first.tenant_id
     assert await _status(ctx.db, UC_A2, first.tenant_id) == "active"
 
@@ -667,7 +761,7 @@ async def test_onboard_rejoin_after_ended_claim_takes_the_claimed_role(org_onboa
     ))
     await _set_status(ctx.db, UC_A, first.tenant_id, "ended_claim")
     await ctx.auth.onboard(_fake_request(
-        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="member")
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="member", iat=int(time.time()) + 1)
     ))
     assert await _status(ctx.db, UC_A, first.tenant_id) == "active"
     assert await _role(ctx.db, UC_A, first.tenant_id) == "member"

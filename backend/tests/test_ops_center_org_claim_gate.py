@@ -247,15 +247,89 @@ async def test_absent_claim_warns_once_per_user_per_hour(gate, monkeypatch):
     assert absent[0]["uc_uid"] == UC_A and absent[0]["tenant_id"] == t
 
 
-async def test_ended_claim_member_rejoins_through_onboarding(gate):
+@pytest.fixture
+def onboard(gate, monkeypatch):
+    """The real POST /api/auth/onboard handler on the gate's session, with the
+    Keycloak write, storage/billing setup and the audit write replaced."""
+    from contact_ops.api import auth as auth_mod
+
+    monkeypatch.setattr(gate.settings, "KEYCLOAK_SWITCH_CLIENT_SECRET", "fixture-secret",
+                        raising=False)
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ORG_NAME_CLAIM", "", raising=False)
+    monkeypatch.setattr(auth_mod, "async_session_maker", _session_factory(gate.db))
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(auth_mod, "_set_keycloak_tenant_attributes", _noop)
+    monkeypatch.setattr(auth_mod, "_emit_onboard_audit_event", _noop)
+    monkeypatch.setattr(auth_mod, "_org_setup_storage", lambda *_a, **_k: _true())
+    monkeypatch.setattr(auth_mod, "_org_setup_billing", lambda *_a, **_k: _true())
+
+    async def call(sub: str, *, iat: Any, setup_check: bool = False, **extra: Any) -> int:
+        from fastapi import HTTPException
+
+        claims = {"sub": sub, "uc_uid": sub, "iss": ISSUER, "iat": iat, **extra}
+        claims = {k: v for k, v in claims.items() if v is not None}
+        req = types.SimpleNamespace(state=types.SimpleNamespace(jwt_claims=claims), headers={})
+        try:
+            await auth_mod.onboard(cast(Any, req), setup_check=setup_check)
+        except HTTPException as exc:
+            return exc.status_code
+        return 200
+
+    return call
+
+
+async def _true() -> bool:
+    return True
+
+
+async def test_ended_claim_member_rejoins_through_onboarding(gate, onboard):
+    """R4-1: a token issued AFTER the end re-joins through onboarding."""
     t = await _org(gate.db, UC_A, ORG_A)
     await _org(gate.db, UC_A2, ORG_A)
     assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
     assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
 
-    assert await _org(gate.db, UC_A2, ORG_A) == t
+    fresh = int(time.time()) + 1
+    assert await onboard(UC_A2, iat=fresh, tenant_id=t, **{CLAIM: ORG_A}) == 200
     assert (await _member(gate.db, UC_A2, t))[0] == "active"
-    assert (await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_A}))).status_code == 200
+    assert (await gate.call(gate.tok(UC_A2, t, iat=fresh, **{CLAIM: ORG_A}))).status_code == 200
+
+
+async def test_old_token_cannot_reactivate_through_onboarding(gate, onboard):
+    """R4-1 (codex 65cb48a1 P1): a newer B-claim token ended A; the OLD A token,
+    still unexpired, can neither re-join through the page's setup check nor
+    through a full onboard, and the row stays ended_claim. Only a token issued
+    after the end (fresh Ops-Center authority) re-joins."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    old_iat = int(time.time()) - 60
+    old_a = gate.tok(UC_A2, t, iat=old_iat, **{CLAIM: ORG_A})
+    assert (await gate.call(old_a)).status_code == 200
+
+    assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
+    ended = await _member(gate.db, UC_A2, t)
+    assert ended[0] == "ended_claim"
+
+    for setup_check in (True, False):
+        for claimed in (t, None):
+            assert await onboard(
+                UC_A2, iat=old_iat, setup_check=setup_check, tenant_id=claimed,
+                **{CLAIM: ORG_A, ROLE_CLAIM: "owner"},
+            ) == 403
+            assert await _member(gate.db, UC_A2, t) == ended
+    # No iat at all is no proof of fresh authority either.
+    assert await onboard(UC_A2, iat=None, tenant_id=t, **{CLAIM: ORG_A}) == 403
+    assert await _member(gate.db, UC_A2, t) == ended
+    assert _refused(await gate.call(old_a))
+
+    fresh = int(time.time()) + 1
+    assert await onboard(UC_A2, iat=fresh, setup_check=True, tenant_id=t,
+                         **{CLAIM: ORG_A}) == 200
+    assert (await _member(gate.db, UC_A2, t))[:2] == ("active", "member")
+    assert (await gate.call(gate.tok(UC_A2, t, iat=fresh, **{CLAIM: ORG_A}))).status_code == 200
 
 
 @pytest.mark.parametrize("admin_status", ["suspended", "revoked"])

@@ -228,6 +228,52 @@ def test_0056_downgrade_restores_0055_exactly(postgres_container):
         _run_migration("upgrade", cfg, "head")
 
 
+def test_0057_downgrade_restores_0056_exactly(postgres_container):
+    """R4-1: 0057 is additive and its downgrade puts 0056's functions back verbatim."""
+    os.environ["MIGRATION_DATABASE_URL"] = postgres_container
+    url = _sync_url(postgres_container)
+    cfg = _make_config(url)
+    eng = create_engine(url)
+
+    def snapshot() -> tuple[object, ...]:
+        with eng.connect() as conn:
+            return (
+                [tuple(r) for r in conn.execute(_ORG_FUNCTIONS_SQL)],
+                conn.scalar(_MEMBERSHIP_SHAPE_SQL),
+                conn.scalar(_STATUS_CHECK_SQL),
+            )
+
+    try:
+        _run_migration("downgrade", cfg, "0056")
+        at_0056 = snapshot()
+        assert [f[0] for f in at_0056[0]] == [
+            "provision_org_workspace(text,uuid,text)",
+            "provision_org_workspace(text,uuid,text,text)",
+        ]
+        assert "role_changed_at" not in str(at_0056[1])
+
+        _run_migration("upgrade", cfg, "0057")
+        at_0057 = snapshot()
+        assert [f[0] for f in at_0057[0]] == [
+            "provision_org_workspace(text,uuid,text)",
+            "provision_org_workspace(text,uuid,text,text)",
+            "provision_org_workspace(text,uuid,text,text,timestamp with time zone)",
+        ]
+        assert "role_changed_at" in str(at_0057[1])
+        assert at_0057[2] == at_0056[2]
+        # The older signatures keep their grants; the new one is the app's only.
+        assert [f[2] for f in at_0057[0][:2]] == [f[2] for f in at_0056[0]]
+        acl = str(at_0057[0][2][2]).strip("{}").split(",")
+        executors = {e.split("=")[0] for e in acl if "X" in e.split("=")[1].split("/")[0]}
+        assert executors == {"postgres", "contact_ops_app"}, "app only, never PUBLIC"
+
+        _run_migration("downgrade", cfg, "0056")
+        assert snapshot() == at_0056
+    finally:
+        eng.dispose()
+        _run_migration("upgrade", cfg, "head")
+
+
 def test_downgrade_base(postgres_container):
     """Downgrade to base drops everything cleanly."""
     import os as _os
