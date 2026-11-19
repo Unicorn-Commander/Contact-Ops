@@ -13,7 +13,8 @@
 #
 # Checks, in order:
 #   1. the /api/ location's proxy_pass carries NO URI part (hard fail);
-#   2. every header the block sets today is still present (hard fail);
+#   2. every header the block sets today is still present with its exact value
+#      (hard fail; a renamed value, e.g. Connection 'upgrade' -> close, fails);
 #   3. if an nginx binary is reachable (system `nginx` or a `docker` CLI with a
 #      pullable image), run `nginx -t` on the real config and hard-fail on any
 #      syntax error. When neither is available the step is SKIPPED (not a fail)
@@ -61,11 +62,14 @@ else
   echo "1. proxy_pass has no URI part: OK"
 fi
 
-# 2. Every header the block sets today must still be present.
-required_headers=(
+# 2. Every directive the block sets today must still be present with its
+#    EXACT value. A renamed value (e.g. the Connection header changing from
+#    'upgrade' to close) or a dropped directive fails; a directive that only
+#    appears in a comment never counts.
+required_directives=(
   'proxy_http_version 1.1'
   'proxy_set_header Upgrade $http_upgrade'
-  'proxy_set_header Connection'
+  "proxy_set_header Connection 'upgrade'"
   'proxy_set_header Host $host'
   'proxy_set_header X-Real-IP $remote_addr'
   'proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for'
@@ -76,13 +80,18 @@ required_headers=(
   'proxy_read_timeout 300s'
 )
 missing=0
-for h in "${required_headers[@]}"; do
-  if ! printf '%s\n' "$api_block" | grep -Fq -- "$h"; then
-    err "missing from the /api/ block: $h"
+for h in "${required_directives[@]}"; do
+  # Strip comments and blank lines first so a commented-out directive cannot
+  # satisfy the guard, then require the complete directive, whitespace-normalized.
+  if ! printf '%s\n' "$api_block" \
+       | sed 's/#.*//' | awk 'NF' \
+       | tr -s ' \t' ' ' | sed 's/^ //' \
+       | grep -Fq -- "$h"; then
+    err "missing (or changed) in the /api/ block: $h"
     missing=1
   fi
 done
-[ "$missing" -eq 0 ] && echo "2. all expected /api/ headers present: OK"
+[ "$missing" -eq 0 ] && echo "2. all expected /api/ directives intact: OK"
 
 # 3. nginx -t when an nginx binary is reachable. The real config is a bare
 #    server{} block; wrap it in a minimal http{} main (temp paths under a
