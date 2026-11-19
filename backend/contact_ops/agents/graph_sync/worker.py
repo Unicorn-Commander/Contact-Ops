@@ -8,7 +8,8 @@ from typing import Any
 from uuid import UUID
 
 import structlog
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from contact_ops.agents import AgentClass, AgentContext, AgentDef, AgentResult, BaseAgent, TrustTier
@@ -265,7 +266,9 @@ async def process_outbox_row(
                 await project_current(db, client, row)
             except Exception as exc:
                 # Avoid putting source names or graph query params into logs/DLQ.
-                raise RuntimeError("current graph projection failed: " + type(exc).__name__) from None
+                raise RuntimeError(
+                    "current graph projection failed: " + type(exc).__name__
+                ) from None
         else:
             write = build_write(row.entity_kind, row.op, row.payload)
             await client.query(tenant_graph, write.cypher, write.params)
@@ -340,7 +343,7 @@ async def promote_to_dlq(
                 last_error = EXCLUDED.last_error,
                 promoted_at = now()
             """
-        ),
+        ).bindparams(bindparam("payload", type_=JSONB)),
         {
             "outbox_id": row.id,
             "tenant_id": row.tenant_id,
