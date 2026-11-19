@@ -134,6 +134,12 @@ class Settings(BaseSettings):
     # TOGETHER with OPS_CENTER_ORG_ID_CLAIM or an org has no admin. Like the
     # org id, it MUST map from an attribute only Ops-Center admins can write.
     OPS_CENTER_ROLE_CLAIM: str = ""
+    # GATE-299: Keycloak clients whose session-less tokens are service calls,
+    # exempt from the org-claim check like a client-credentials token. A
+    # service account is told apart only by facts a person cannot choose
+    # (client_id claim, no sign-in session, azp == client_id, Keycloak's
+    # "service-account-<client>" username), never by a username prefix.
+    OPS_CENTER_SERVICE_CLIENT_IDS: list[str] = []
     # Service read GET /api/service/ops-center-orgs/{org_id}/tenant (GATE-201).
     # The caller presents a Keycloak access token whose aud contains
     # ORG_LOOKUP_AUDIENCE and whose azp is ORG_LOOKUP_CLIENT_ID; signature, iss

@@ -527,7 +527,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return False
         if claims.get("typ") != BEARER_TYP or "act" in claims:
             return False
-        if str(claims.get("preferred_username") or "").startswith("service-account-"):
+        if _is_service_account_token(claims, self.settings.OPS_CENTER_SERVICE_CLIENT_IDS):
             return False
         clients = set(self.settings.KEYCLOAK_PAGE_CLIENT_IDS) | set(
             self.settings.TENANT_CLAIM_ALLOWED_AZP
@@ -1072,6 +1072,33 @@ def _root_subject(claims: dict[str, Any]) -> str:
 
 
 BEARER_TYP = "Bearer"
+
+
+def _is_service_account_token(claims: dict[str, Any], service_clients: list[str]) -> bool:
+    """True only for a Keycloak service-account (client-credentials) token (GATE-299).
+
+    Decided by facts Keycloak sets and a person cannot choose, never by a
+    username shape (a person may self-register "service-account-x@..."):
+
+      * no sign-in session: neither ``sid`` nor ``session_state``; AND
+      * either the client-credentials facts all hold: a ``client_id`` (or the
+        older ``clientId``) claim, ``azp`` equal to it, and
+        ``preferred_username`` exactly "service-account-" + that client id;
+      * or ``azp`` is one of the configured ``service_clients``.
+    """
+    if claims.get("sid") or claims.get("session_state"):
+        return False
+    azp = claims.get("azp")
+    if not isinstance(azp, str) or not azp:
+        return False
+    if azp in service_clients:
+        return True
+    client_id = claims.get("client_id") or claims.get("clientId")
+    if not isinstance(client_id, str) or client_id != azp:
+        return False
+    username = claims.get("preferred_username")
+    # Keycloak stores usernames lower-cased, client ids keep their case.
+    return isinstance(username, str) and username == f"service-account-{client_id.lower()}"
 
 
 def _org_id_claim(raw: Any) -> uuid.UUID | None:

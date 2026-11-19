@@ -285,10 +285,65 @@ async def test_agent_token_is_not_checked(gate):
     assert (await gate.call(token)).status_code == 200
 
 
+def _service_token(gate: Any, tenant_id: str, **extra: Any) -> str:
+    """A Keycloak client-credentials token: the facts only Keycloak sets."""
+    claims: dict[str, Any] = {
+        "aud": "contact-ops-mcp",
+        "azp": "contact-ops-mcp",
+        "client_id": "contact-ops-mcp",
+        "preferred_username": "service-account-contact-ops-mcp",
+        **extra,
+    }
+    return gate.tok(UC_A, tenant_id, **claims)
+
+
 async def test_service_account_token_is_not_checked(gate):
     t = await _org(gate.db, UC_A, ORG_A)
-    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
-                     preferred_username="service-account-contact-ops-mcp")
+    assert (await gate.call(_service_token(gate, t))).status_code == 200
+    # Keycloak's older claim name for the same fact.
+    legacy = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                      clientId="contact-ops-mcp",
+                      preferred_username="service-account-contact-ops-mcp")
+    assert (await gate.call(legacy)).status_code == 200
+
+
+async def test_person_with_a_service_account_username_is_still_checked(gate):
+    """GATE-299: a person can self-register the e-mail "service-account-x@...".
+
+    The username is chosen by the person, so it identifies nothing: with an
+    org claim naming another org the request is refused and the row ended.
+    """
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    for azp in ("contact-ops-app", "contact-ops-mcp"):
+        token = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp=azp, sid="fixture-session",
+                         preferred_username="REMOVED",
+                         **{CLAIM: ORG_B})
+        assert _refused(await gate.call(token))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"sid": "fixture-session"},  # a sign-in session: not client credentials
+        {"session_state": "fixture-session"},
+        {"client_id": "contact-ops-app"},  # azp != client_id
+        {"preferred_username": "service-account-other"},  # username != client
+        {"preferred_username": "REMOVED"},
+    ],
+)
+async def test_service_account_facts_must_all_hold(gate, extra):
+    t = await _org(gate.db, UC_A, ORG_A)
+    assert _refused(await gate.call(_service_token(gate, t, **extra)))
+    assert (await _member(gate.db, UC_A, t))[0] == "active"
+
+
+async def test_configured_service_client_is_not_checked(gate, monkeypatch):
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_SERVICE_CLIENT_IDS",
+                        ["fixture-sync"], raising=False)
+    t = await _org(gate.db, UC_A, ORG_A)
+    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="fixture-sync")
     assert (await gate.call(token)).status_code == 200
 
 
