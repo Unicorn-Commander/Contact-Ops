@@ -209,6 +209,33 @@ Contact-Ops route. The route stays dormant (503) until the client id is set.
 
 Never map an org to a tenant by name, email or first match.
 
+### Ops-Center app provisioning (contract D)
+
+Ops-Center creates org tenants and removes members through
+`/api/v1/provisioning/workspaces`. Every call carries Ops-Center's HS256
+service token (`iss` "ops-center", `aud` "contact-ops", 60-second `exp`, unique
+`jti`, signed with `PROVISIONING_JWT_SECRET`, which Ops-Center holds as
+`PROVISIONING_CONTACT_OPS_JWT_SECRET`). No other token is accepted there, and
+that token is accepted nowhere else. A `jti` is accepted once.
+
+```
+POST   /workspaces                      {org_id, display_name|name, owner: {subject, email}, ...}
+         200 {workspace_id: <tenant id>, status, created}   create, or adopt the tenant
+         503 SETUP_PENDING (storage/billing unfinished; retry finishes it)
+GET    /workspaces?org_id=<uuid>        200 {workspace_id, status} | 404
+GET    /workspaces/{id}                 200 {workspace_id, status} | 404
+PATCH  /workspaces/{id} {state}         active | suspended | archived; 200 {workspace_id, status}
+DELETE /workspaces/{id}/members/{sub}   200 {workspace_id, subject, status, changed}
+         409 LAST_ADMIN (the tenant's last active admin is kept)
+```
+
+`PROVISIONING_ENABLED` off: every path is 404. On with the secret unset or
+under 32 bytes: 503. Suspended refuses every member request to the tenant
+(Keycloak service accounts still run); archived refuses every request.
+Members are admitted at sign-in from Ops-Center's entitlements answer
+(`OPS_CENTER_ENTITLEMENTS_URL`), read with the person's own token on the first
+request of each new token; an answer older than a removal never undoes it.
+
 ---
 
 ## 4. Common integration patterns
