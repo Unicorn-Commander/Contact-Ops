@@ -300,7 +300,7 @@ async def switch_workspace(
     response_model=OnboardResponse,
     summary="Provision the caller's personal workspace on first login (self-serve)",
 )
-async def onboard(request: Request) -> OnboardResponse:
+async def onboard(request: Request, setup_check: bool = False) -> OnboardResponse:
     """Materialize the caller's first personal workspace (idempotent).
 
     Reached by a Keycloak token that has passed FULL signature/issuer/audience
@@ -326,6 +326,13 @@ async def onboard(request: Request) -> OnboardResponse:
          so a subsequent signinSilent mints a tenant-bearing token. INERT-503 if
          the switch client secret is unset; any KC failure -> 502 (secret never
          leaks). Emit a `tenant.onboard` audit event. Return provisioned: true.
+
+    ``?setup_check=1`` is the page's once-per-session call for a user whose
+    token already carries a workspace. For an org user it creates or joins the
+    org tenant and finishes any setup step still missing, exactly as above, but
+    never writes the Keycloak tenant attributes: the user stays in the
+    workspace their token names. The personal path already writes nothing for
+    a token that carries a tenant.
     """
     settings = get_settings()
     claims = getattr(request.state, "jwt_claims", None)
@@ -355,6 +362,21 @@ async def onboard(request: Request) -> OnboardResponse:
 
     preferred_username = str(claims.get("preferred_username") or "")
     email = str(claims.get("email") or "")
+
+    # (2b) Org-scoped tenancy (F5): a user signing in from an Ops-Center org
+    # creates or joins the tenant THAT ORG owns, keyed on the org id only. The
+    # personal path below never runs for them. Dormant while the claim name is
+    # unset.
+    ops_center_org_id = _ops_center_org_id(claims, settings)
+    if ops_center_org_id is not None:
+        return await _onboard_into_org(
+            request,
+            claims=claims,
+            uc_uid=uc_uid,
+            org_id=ops_center_org_id,
+            settings=settings,
+            setup_check=setup_check,
+        )
 
     # (3) Idempotent fast path + (4) provisioning, in a single short-lived
     # session. We bind uc_uid for attribution but DELIBERATELY leave tenant
@@ -521,7 +543,7 @@ async def onboard(request: Request) -> OnboardResponse:
         from contact_ops.services.garage_lifecycle import provision_tenant_storage
 
         await provision_tenant_storage(tenant_slug=new_slug, hipaa_mode=False, settings=settings)
-    except Exception as exc:  # noqa: BLE001 — storage provisioning is best-effort
+    except Exception as exc:  # noqa: BLE001 (storage provisioning is best-effort)
         logger.warning(
             "onboard_garage_provision_failed",
             uc_uid=uc_uid,
@@ -547,6 +569,322 @@ async def onboard(request: Request) -> OnboardResponse:
         tenant_slug=new_slug,
         provisioned=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Org-scoped onboarding (F5): the Ops-Center org owns the tenant
+# ---------------------------------------------------------------------------
+
+
+def _ops_center_org_id(claims: dict[str, Any], settings: Settings) -> uuid.UUID | None:
+    """Return the verified token's Ops-Center org id, or None for a non-org user.
+
+    Only the configured claim is read, and only a UUID is accepted: a present
+    but malformed value is refused (400) rather than falling back to a personal
+    workspace, which is exactly the bug this path exists to fix.
+    """
+    claim_name = settings.OPS_CENTER_ORG_ID_CLAIM
+    if not claim_name:
+        return None
+    raw = claims.get(claim_name)
+    if raw is None or raw == "":
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError as exc:
+        logger.warning("onboard_org_claim_malformed", claim=claim_name)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="organization id claim is not valid",
+        ) from exc
+
+
+async def _onboard_into_org(
+    request: Request,
+    *,
+    claims: dict[str, Any],
+    uc_uid: str,
+    org_id: uuid.UUID,
+    settings: Settings,
+    setup_check: bool = False,
+) -> OnboardResponse:
+    """Create or join the tenant owned by ``org_id`` and point the user at it.
+
+    ``provision_org_workspace`` (migration 0054, DEFINER, org advisory lock)
+    finds the tenant by org id only, adds an active membership for a new member
+    (admin for the first, member after), and refuses a suspended or revoked
+    member or a deprecated org tenant (NULL -> 403 here).
+
+    Resumable setup (DESK-241 3). The tenant and membership commit first, in a
+    short transaction; no transaction is open across any external call. Then
+    every setup step still unstamped on the tenant (storage, billing; 0055) is
+    run and stamped only once it succeeded, whoever's onboard runs it: the
+    creator stays ``tenants.owner_user_id``. While a step is missing the answer
+    is 503 SETUP_PENDING and the Keycloak tenant attributes are NOT written, so
+    the user's token stays tenant-less and the page's retry comes back here.
+    Once setup is complete the Keycloak attributes are set exactly like the
+    personal path, so the next silent re-auth carries the org tenant.
+
+    ``setup_check`` with a token that already names a workspace runs everything
+    up to the Keycloak write and then stops: a member who chose another
+    workspace is never pulled back into the org by the page's session check.
+    """
+    org_name = ""
+    if settings.OPS_CENTER_ORG_NAME_CLAIM:
+        org_name = str(claims.get(settings.OPS_CENTER_ORG_NAME_CLAIM) or "")
+    claimed_tenant = str(claims.get("tenant_id") or "")
+    # The page's session check never switches a token that names a workspace.
+    switch_allowed = not (setup_check and claimed_tenant)
+
+    async with async_session_maker() as session:
+        await bind_session_context(session, "", uc_uid, settings)
+        existing = (
+            await session.execute(
+                text("SELECT tenant_id FROM tenant_for_ops_center_org(CAST(:org AS uuid))"),
+                {"org": str(org_id)},
+            )
+        ).scalar()
+        # Fail before creating anything when the workspace switch cannot run.
+        if (
+            switch_allowed
+            and not settings.KEYCLOAK_SWITCH_CLIENT_SECRET
+            and (existing is None or str(existing) != claimed_tenant)
+        ):
+            await session.rollback()
+            logger.warning("onboard_not_configured", uc_uid=uc_uid)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="onboarding not configured",
+            )
+        already_member = False
+        if existing is not None:
+            already_member = bool(
+                (
+                    await session.execute(
+                        text(
+                            "SELECT EXISTS (SELECT 1 FROM user_tenant_membership "
+                            "WHERE user_uc_uid = :uc AND tenant_id = CAST(:t AS uuid) "
+                            "AND status = 'active')"
+                        ),
+                        {"uc": uc_uid, "t": str(existing)},
+                    )
+                ).scalar()
+            )
+
+        row = (
+            await session.execute(
+                text(
+                    "SELECT tenant_id, created FROM "
+                    "provision_org_workspace(:uc, CAST(:org AS uuid), :name)"
+                ),
+                {"uc": uc_uid, "org": str(org_id), "name": org_name},
+            )
+        ).first()
+        if row is None:
+            await session.rollback()
+            logger.warning(
+                "onboard_org_refused", uc_uid=uc_uid, ops_center_org_id=str(org_id)
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=NOT_A_MEMBER,
+            )
+        tenant_id = uuid.UUID(str(row[0]))
+        created = bool(row[1])
+        tenant_id_str = str(tenant_id)
+        await bind_session_context(session, tenant_id_str, uc_uid, settings)
+        setup = (
+            await session.execute(
+                text(
+                    "SELECT slug, owner_user_id::text, "
+                    "org_storage_ready_at IS NOT NULL, org_billing_ready_at IS NOT NULL "
+                    "FROM tenants WHERE id = CAST(:t AS uuid) AND deprecated_at IS NULL"
+                ),
+                {"t": tenant_id_str},
+            )
+        ).first()
+        if setup is None or not setup[0]:
+            await session.rollback()
+            logger.error("onboard_org_slug_unreadable", uc_uid=uc_uid, tenant_id=tenant_id_str)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="workspace provisioning failed",
+            )
+        slug = str(setup[0])
+        creator = str(setup[1])
+        storage_ready = bool(setup[2])
+        billing_ready = bool(setup[3])
+        await session.commit()
+
+    # Membership audit, once per real change: the creator's create, a new
+    # member's join. A replay (creator or member) changes nothing and is not
+    # recorded as a join.
+    if created or not already_member:
+        await _emit_onboard_audit_event(
+            request,
+            claims=claims,
+            uc_uid=uc_uid,
+            tenant_id=tenant_id_str,
+            tenant_slug=slug,
+            mechanism="ops-center-org-create" if created else "ops-center-org-join",
+            ops_center_org_id=str(org_id),
+        )
+
+    pending: list[str] = []
+    if not storage_ready and not await _org_setup_storage(
+        settings, uc_uid=uc_uid, tenant_id=tenant_id_str, tenant_slug=slug, creator=creator
+    ):
+        pending.append("storage")
+    if not billing_ready and not await _org_setup_billing(
+        settings, uc_uid=uc_uid, tenant_id=tenant_id_str, creator=creator
+    ):
+        pending.append("billing")
+    if pending:
+        logger.warning(
+            "onboard_org_setup_pending",
+            uc_uid=uc_uid,
+            tenant_id=tenant_id_str,
+            creator_uc_uid=creator,
+            pending_steps=pending,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "SETUP_PENDING",
+                "message": "workspace setup is not finished yet",
+                "retryable": True,
+                "pending_steps": pending,
+                "retry_after_ms": _SETUP_RETRY_AFTER_SECONDS * 1000,
+            },
+            headers={"Retry-After": str(_SETUP_RETRY_AFTER_SECONDS)},
+        )
+
+    # Steady state: the token already points at the org tenant, or this is the
+    # page's session check for a token that names another workspace. No KC write.
+    if claimed_tenant == tenant_id_str or not switch_allowed:
+        return OnboardResponse(tenant_id=tenant_id, tenant_slug=slug, provisioned=False)
+
+    if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
+        logger.warning("onboard_not_configured", uc_uid=uc_uid)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="onboarding not configured",
+        )
+    try:
+        await _set_keycloak_tenant_attributes(
+            settings, uc_uid=uc_uid, tenant_id=tenant_id_str, tenant_slug=slug
+        )
+    except _KeycloakError as exc:
+        # Nothing to undo: tenant, membership and setup stand, and the retry
+        # comes straight back to this write.
+        logger.warning(
+            "onboard_keycloak_failed",
+            uc_uid=uc_uid,
+            tenant_id=tenant_id_str,
+            stage=exc.stage,
+            detail=exc.detail,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="identity provider update failed",
+        ) from exc
+
+    logger.info(
+        "onboard_org_member",
+        uc_uid=uc_uid,
+        tenant_id=tenant_id_str,
+        ops_center_org_id=str(org_id),
+        created=created,
+    )
+    return OnboardResponse(tenant_id=tenant_id, tenant_slug=slug, provisioned=True)
+
+
+# How long the page should wait before retrying an unfinished org setup.
+_SETUP_RETRY_AFTER_SECONDS = 5
+
+
+async def _org_setup_storage(
+    settings: Settings, *, uc_uid: str, tenant_id: str, tenant_slug: str, creator: str
+) -> bool:
+    """Run the org's Garage step; True when done or dormant (nothing to do).
+
+    Stamps ``org_storage_ready_at`` only when Garage confirmed every bucket; a
+    bucket it cannot find after the create raises, so the step stays open and
+    the next onboard retries it. With GARAGE_AUTO_PROVISION off (production
+    today) the step is deliberately not run, so it is not required for setup:
+    True without a Garage call or a stamp, and the step runs for real once
+    storage is switched on. Any other dormant guard (provision returns []) is
+    treated the same way.
+    """
+    from contact_ops.services.garage_lifecycle import provision_tenant_storage
+
+    if not settings.GARAGE_AUTO_PROVISION:
+        return True
+    try:
+        buckets = await provision_tenant_storage(
+            tenant_slug=tenant_slug, hipaa_mode=False, settings=settings
+        )
+    except Exception as exc:  # noqa: BLE001 (retried by the next onboard)
+        logger.warning(
+            "onboard_garage_provision_failed",
+            uc_uid=uc_uid,
+            tenant_id=tenant_id,
+            creator_uc_uid=creator,
+            error=str(exc),
+        )
+        return False
+    if buckets:
+        await _stamp_org_setup_step(settings, uc_uid=uc_uid, tenant_id=tenant_id, step="storage")
+    return True
+
+
+async def _org_setup_billing(
+    settings: Settings, *, uc_uid: str, tenant_id: str, creator: str
+) -> bool:
+    """Run the org's billing-customer step; True when done or dormant."""
+    from contact_ops.billing.plan_admin import provision_lago_customer
+
+    result = await provision_lago_customer(tenant_id=tenant_id, plan_tier="free", settings=settings)
+    if result is False:
+        logger.warning(
+            "onboard_billing_customer_failed",
+            uc_uid=uc_uid,
+            tenant_id=tenant_id,
+            creator_uc_uid=creator,
+        )
+        return False
+    if result is True:
+        await _stamp_org_setup_step(settings, uc_uid=uc_uid, tenant_id=tenant_id, step="billing")
+    return True
+
+
+_STAMP_ORG_SETUP_SQL = {
+    "storage": (
+        "UPDATE tenants SET org_storage_ready_at = now() "
+        "WHERE id = CAST(:t AS uuid) AND ops_center_org_id IS NOT NULL "
+        "AND org_storage_ready_at IS NULL"
+    ),
+    "billing": (
+        "UPDATE tenants SET org_billing_ready_at = now() "
+        "WHERE id = CAST(:t AS uuid) AND ops_center_org_id IS NOT NULL "
+        "AND org_billing_ready_at IS NULL"
+    ),
+}
+
+
+async def _stamp_org_setup_step(
+    settings: Settings, *, uc_uid: str, tenant_id: str, step: str
+) -> None:
+    """Record one finished setup step in its own short transaction.
+
+    Write-once (``IS NULL``), so a concurrent duplicate run keeps the first
+    stamp. Runs tenant-bound under the tenants_modify policy, like every other
+    write to the caller's own tenant row.
+    """
+    async with async_session_maker() as session:
+        await bind_session_context(session, tenant_id, uc_uid, settings)
+        await session.execute(text(_STAMP_ORG_SETUP_SQL[step]), {"t": tenant_id})
+        await session.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -936,6 +1274,8 @@ async def _emit_onboard_audit_event(
     uc_uid: str,
     tenant_id: str,
     tenant_slug: str,
+    mechanism: str = "self-serve-onboard",
+    ops_center_org_id: str | None = None,
 ) -> None:
     """Write a `tenant.onboard` action_event via the audit role.
 
@@ -960,8 +1300,10 @@ async def _emit_onboard_audit_event(
         payload: dict[str, Any] = {
             "tenant_id": tenant_id,
             "tenant_slug": tenant_slug,
-            "mechanism": "self-serve-onboard",
+            "mechanism": mechanism,
         }
+        if ops_center_org_id is not None:
+            payload["ops_center_org_id"] = ops_center_org_id
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         content_hash = hashlib.sha256(payload_json.encode("utf-8")).digest()
 

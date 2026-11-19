@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 import uuid
 from datetime import UTC, datetime
@@ -45,6 +46,11 @@ logger = structlog.get_logger(__name__)
 # tenant_id. Kept as a module constant so the route and the allowance can never
 # drift; the endpoint in api/auth.py is mounted at this exact path.
 ONBOARD_PATH = "/api/auth/onboard"
+
+# Switch-workspace authorizes from the TARGET workspace's membership itself
+# (api/auth.py), so a member removed from the workspace their token still
+# names can move to one they belong to. Only POST, only this exact path.
+SWITCH_WORKSPACE_PATH = "/api/auth/switch-workspace"
 
 _HUMAN_ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
@@ -154,6 +160,8 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         "/api/connectors/m365/oauth/callback",
         "/api/connectors/gmail/oauth/callback",
         "/api/webhooks/lago",
+        # Service-token route; authenticates its own bearer (api/org_tenancy.py).
+        "/api/service/ops-center-orgs",
     )
 
     def __init__(self, app: Any, settings: Settings) -> None:
@@ -223,6 +231,24 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 request=request,
                 token_present=True,
             )
+
+        # A page-client token (F15) binds a workspace only through an ACTIVE
+        # membership, regardless of MEMBERSHIP_GATE_ENFORCED: the page reaches
+        # its own tenant and nothing else. Onboarding and switch-workspace
+        # authorize from membership themselves, so they are exempt here.
+        authorizes_itself = allow_missing_tenant or (
+            request.method == "POST" and request.url.path == SWITCH_WORKSPACE_PATH
+        )
+        if (
+            self._is_page_client_token(claims)
+            and claims.get("tenant_id")
+            and not authorizes_itself
+        ):
+            member = await self._page_member(claims)
+            if member is None:
+                return _membership_unavailable()
+            if not member:
+                return _forbidden("not a member of this workspace")
 
         request.state.jwt_claims = claims
         request.state.actor_chain = _build_actor_chain(claims)
@@ -296,32 +322,77 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning("jwt_kid_not_in_jwks", kid=kid)
             return None
 
-        # 3. Decode + verify signature, issuer, audience, exp/nbf
-        try:
-            claims = jwt.decode(
-                token,
-                key,
-                algorithms=self.settings.JWT_ALLOWED_ALGORITHMS,
-                audience=self.settings.KEYCLOAK_AUDIENCE,
-                issuer=self.settings.KEYCLOAK_ISSUER,
-                options={
-                    "verify_signature": True,
-                    "verify_exp": True,
-                    "verify_nbf": True,
-                    "verify_iat": True,
-                    "verify_aud": True,
-                    "verify_iss": True,
-                    "verify_at_hash": False,
-                    "require_exp": True,
-                    "require_iss": True,
-                    "require_aud": True,
-                },
+        # 3. Decode + verify signature, issuer, exp/nbf/iat. Two shapes pass:
+        #   * the MCP audience (KEYCLOAK_AUDIENCE), verified as before;
+        #   * the page path (F15, DESK-241 decided rule): an ACCESS token
+        #     (typ == "Bearer") whose azp is a configured page client. A real
+        #     contact-ops-app access token names the client as azp but not as
+        #     aud, so aud is not required here; signature, issuer and expiry
+        #     still are, and dispatch() always checks membership for it.
+        mcp_audience = self.settings.KEYCLOAK_AUDIENCE
+        base_options = {
+            "verify_signature": True,
+            "verify_exp": True,
+            "verify_nbf": True,
+            "verify_iat": True,
+            "verify_iss": True,
+            "verify_at_hash": False,
+            "require_exp": True,
+            "require_iss": True,
+        }
+        claims = None
+        candidates: list[tuple[str | None, dict[str, bool]]] = []
+        if mcp_audience:
+            candidates.append(
+                (mcp_audience, {**base_options, "verify_aud": True, "require_aud": True})
             )
-        except ExpiredSignatureError:
-            logger.info("jwt_expired")
+        if self.settings.KEYCLOAK_PAGE_CLIENT_IDS:
+            candidates.append((None, {**base_options, "verify_aud": False}))
+        on_page_path = False
+        for audience, options in candidates:
+            try:
+                claims = jwt.decode(
+                    token,
+                    key,
+                    algorithms=self.settings.JWT_ALLOWED_ALGORITHMS,
+                    audience=audience,
+                    issuer=self.settings.KEYCLOAK_ISSUER,
+                    options=options,
+                )
+            except ExpiredSignatureError:
+                logger.info("jwt_expired")
+                return None
+            except JWTError as exc:
+                # A wrong or missing aud only rules out the MCP shape; the page
+                # path below still runs every other check.
+                if audience is not None and _is_audience_error(exc):
+                    continue
+                logger.warning("jwt_invalid", error=str(exc))
+                return None
+            on_page_path = audience is None
+            break
+        if claims is None:
+            logger.warning("jwt_invalid", error="Invalid audience")
             return None
-        except JWTError as exc:
-            logger.warning("jwt_invalid", error=str(exc))
+        # 3a. The org-lookup audience and client (GATE-201) are good for the
+        # service read alone, which authenticates itself outside this
+        # middleware. Here they are refused on every path, onboard included.
+        if self._is_org_lookup_token(claims):
+            logger.warning("jwt_org_lookup_token_refused", azp=claims.get("azp"))
+            return None
+        # 3b. Only an access token is an API credential. Keycloak stamps every
+        # token with its type; an ID token ("ID") names the page client as both
+        # aud and azp, so without this check it would pass as a page token.
+        if not _is_access_token_type(claims):
+            logger.warning("jwt_not_access_token", typ=claims.get("typ"))
+            return None
+        if on_page_path and (
+            claims.get("typ") != BEARER_TYP
+            or claims.get("azp") not in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
+        ):
+            logger.warning(
+                "jwt_page_token_refused", typ=claims.get("typ"), azp=claims.get("azp")
+            )
             return None
 
         # 4. Required custom claim: tenant_id. FAIL-CLOSED by default — the ONLY
@@ -402,6 +473,47 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 _append_effective_human_role(claims, membership_role)
 
         return claims
+
+    def _is_org_lookup_token(self, claims: dict[str, Any]) -> bool:
+        lookup_audience = self.settings.ORG_LOOKUP_AUDIENCE
+        lookup_client = self.settings.ORG_LOOKUP_CLIENT_ID
+        if lookup_audience and lookup_audience in _audiences(claims):
+            return True
+        return bool(lookup_client) and lookup_client in (
+            claims.get("azp"),
+            claims.get("client_id"),
+        )
+
+    def _is_page_client_token(self, claims: dict[str, Any]) -> bool:
+        """True for any Keycloak token a page client was issued, whatever its aud.
+
+        Membership is checked for every one of them, including a page token
+        that also carries the MCP audience through a realm mapper.
+        """
+        return (
+            claims.get("iss") == self.settings.KEYCLOAK_ISSUER
+            and claims.get("azp") in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
+        )
+
+    async def _page_member(self, claims: dict[str, Any]) -> bool | None:
+        """Active-membership check for a page-client token.
+
+        True or False is the answer; None means the lookup itself failed (the
+        caller answers 503, still refusing, but never claims "not a member").
+        """
+        uc_uid = str(claims.get("uc_uid") or "")
+        tenant_id = str(claims.get("tenant_id") or "")
+        try:
+            uuid.UUID(tenant_id)
+        except ValueError:
+            return False
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, tenant_id, uc_uid, self.settings)
+                return bool(await _user_is_active_member(db, uc_uid, tenant_id))
+        except Exception as exc:  # noqa: BLE001 (membership failures fail closed)
+            logger.warning("page_token_membership_lookup_failed", error_type=type(exc).__name__)
+            return None
 
     async def _lookup_human_membership_role(
         self, uc_uid: str, tenant_id: str
@@ -755,6 +867,34 @@ def _root_subject(claims: dict[str, Any]) -> str:
     return ""
 
 
+BEARER_TYP = "Bearer"
+
+
+def _audiences(claims: dict[str, Any]) -> set[str]:
+    aud = claims.get("aud")
+    if isinstance(aud, str):
+        return {aud}
+    if isinstance(aud, list):
+        return {str(a) for a in aud}
+    return set()
+
+
+def _is_audience_error(exc: Exception) -> bool:
+    """python-jose's wrong-aud (JWTClaimsError) or missing-aud (JWTError) failure."""
+    message = str(exc)
+    return "audience" in message.lower() or 'missing required key "aud"' in message
+
+
+def _is_access_token_type(claims: dict[str, Any]) -> bool:
+    """False for any token Keycloak typed as something other than an access token.
+
+    ID, Refresh and Logout tokens carry their own ``typ``. A token without a
+    ``typ`` passes here (non-Keycloak issuers on the MCP audience); the page
+    path additionally requires ``typ == "Bearer"``.
+    """
+    return "typ" not in claims or claims["typ"] == BEARER_TYP
+
+
 def _role_from_scopes(scopes: list[Any]) -> str:
     normalized = {str(scope) for scope in scopes}
     if "admin:debug" in normalized or "admin:*" in normalized:
@@ -764,6 +904,26 @@ def _role_from_scopes(scopes: list[Any]) -> str:
     if any(scope.startswith("write:") or scope.endswith(":write") for scope in normalized):
         return "STAFF"
     return "CLIENT"
+
+
+def _forbidden(reason: str) -> Response:
+    return Response(
+        content=json.dumps({"error": "forbidden", "detail": reason}).encode(),
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
+
+
+def _membership_unavailable() -> Response:
+    """503 when the membership lookup failed: refused, and retryable."""
+    return Response(
+        content=json.dumps(
+            {"error": "unavailable", "detail": "membership check unavailable"}
+        ).encode(),
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        media_type="application/json",
+        headers={"Retry-After": "5"},
+    )
 
 
 def _unauthorized(

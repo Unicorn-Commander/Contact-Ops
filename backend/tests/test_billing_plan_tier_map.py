@@ -13,6 +13,7 @@ in ``test_billing_plan_lifecycle.py`` which needs the Postgres testcontainer.
 
 from __future__ import annotations
 
+import types
 import uuid
 
 import pytest
@@ -404,12 +405,14 @@ async def test_provision_lago_customer_delegates_to_provider(monkeypatch):
         async def ensure_customer(self, tenant_id, plan_tier):
             seen["tenant_id"] = tenant_id
             seen["plan_tier"] = plan_tier
+            return True
 
     monkeypatch.setattr(provider_mod, "get_billing_provider", lambda s: _Provider())
 
     tid = uuid.UUID("22222222-2222-2222-2222-222222222222")
-    await provision_lago_customer(tenant_id=tid, plan_tier="free", settings=object())
+    ok = await provision_lago_customer(tenant_id=tid, plan_tier="free", settings=object())
     assert seen == {"tenant_id": str(tid), "plan_tier": "free"}
+    assert ok is True, "a resumable caller learns the step is done"
 
 
 @pytest.mark.asyncio
@@ -422,9 +425,76 @@ async def test_provision_lago_customer_swallows_errors(monkeypatch):
 
     monkeypatch.setattr(provider_mod, "get_billing_provider", lambda s: _Boom())
 
-    # Must NOT raise — provisioning a customer is best-effort.
-    await provision_lago_customer(
+    # Must NOT raise — provisioning a customer is best-effort — but it reports
+    # the failure so the org onboard retries the step (DESK-241 3).
+    ok = await provision_lago_customer(
         tenant_id="22222222-2222-2222-2222-222222222222",
         plan_tier="free",
         settings=object(),
     )
+    assert ok is False
+
+
+@pytest.mark.asyncio
+async def test_dormant_billing_reports_nothing_to_do():
+    from contact_ops.billing.provider import ManualBillingProvider
+
+    result = await ManualBillingProvider().ensure_customer(
+        "22222222-2222-2222-2222-222222222222", "free"
+    )
+    assert result is None, "dormant is neither done nor failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [(201, True), (200, True), (422, False), (503, False)],
+)
+async def test_lago_ensure_customer_reports_the_outcome(status_code, expected):
+    import httpx
+    import respx
+
+    from contact_ops.billing.provider import LagoBillingProvider
+
+    settings = types.SimpleNamespace(
+        LAGO_API_URL="https://lago.example.com", LAGO_API_KEY="fixture-key"
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("https://lago.example.com/api/v1/customers").mock(
+            return_value=httpx.Response(status_code, json={})
+        )
+        result = await LagoBillingProvider(settings).ensure_customer(  # type: ignore[arg-type]
+            "22222222-2222-2222-2222-222222222222", "free"
+        )
+    assert result is expected
+
+
+@pytest.mark.asyncio
+async def test_lago_ensure_customer_transport_error_is_a_failure():
+    import httpx
+    import respx
+
+    from contact_ops.billing.provider import LagoBillingProvider
+
+    settings = types.SimpleNamespace(
+        LAGO_API_URL="https://lago.example.com", LAGO_API_KEY="fixture-key"
+    )
+    with respx.mock() as mock:
+        mock.post("https://lago.example.com/api/v1/customers").mock(
+            side_effect=httpx.ConnectError("fixture outage")
+        )
+        result = await LagoBillingProvider(settings).ensure_customer(  # type: ignore[arg-type]
+            "22222222-2222-2222-2222-222222222222", "free"
+        )
+    assert result is False
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_lago_is_dormant():
+    from contact_ops.billing.provider import LagoBillingProvider
+
+    settings = types.SimpleNamespace(LAGO_API_URL="", LAGO_API_KEY="")
+    result = await LagoBillingProvider(settings).ensure_customer(  # type: ignore[arg-type]
+        "22222222-2222-2222-2222-222222222222", "free"
+    )
+    assert result is None

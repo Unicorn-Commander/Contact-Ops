@@ -89,6 +89,8 @@ class TenantKind(str, enum.Enum):
     magic_unicorn_internal = "magic_unicorn_internal"
     brand = "brand"
     white_label_customer = "white_label_customer"
+    # Owned by an Ops-Center organization (tenants.ops_center_org_id, 0054).
+    organization = "organization"
 
 
 class ConsentBasis(str, enum.Enum):

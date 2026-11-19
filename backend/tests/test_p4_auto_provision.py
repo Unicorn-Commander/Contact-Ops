@@ -530,18 +530,26 @@ async def test_onboard_rejects_non_keycloak_issuer(db_session, monkeypatch):
 
 async def test_onboard_has_no_request_body_channel():
     """Structural proof that a caller cannot NAME a uc_uid to provision for: the
-    handler's ONLY parameter is ``request``. There is no body model, so unlike
-    switch-workspace (which takes ``SwitchWorkspaceRequest``) onboard has no
-    caller-supplied field that could redirect ownership. Identity is therefore
-    100% the verified claims the middleware placed on request.state."""
+    handler takes ``request`` and one boolean query flag (``setup_check``, the
+    page's setup-only session check), nothing else. There is no body model, so
+    unlike switch-workspace (which takes ``SwitchWorkspaceRequest``) onboard has
+    no caller-supplied field that could redirect ownership: a bool cannot name
+    a uc_uid. Identity is therefore 100% the verified claims the middleware
+    placed on request.state."""
     import inspect
 
     from contact_ops.api import auth as auth_mod
+    from contact_ops.main import app
 
     sig = inspect.signature(auth_mod.onboard)
-    assert list(sig.parameters) == ["request"], (
-        "onboard must take ONLY request (no body param that could name a uc_uid)"
+    assert list(sig.parameters) == ["request", "setup_check"], (
+        "onboard must take ONLY request + the setup_check flag (no body param "
+        "that could name a uc_uid)"
     )
+    assert sig.parameters["setup_check"].annotation in (bool, "bool")
+    assert sig.parameters["setup_check"].default is False
+    op = app.openapi()["paths"]["/api/auth/onboard"]["post"]
+    assert "requestBody" not in op, "onboard has no request body"
 
 
 async def test_onboard_uc_uid_comes_from_token_not_body(db_session, monkeypatch):
