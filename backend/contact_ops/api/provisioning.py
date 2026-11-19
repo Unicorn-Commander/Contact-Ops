@@ -271,11 +271,44 @@ async def _parse_body(request: Request, model: type[_Model]) -> _Model:
         ) from exc
 
 
-def _workspace_body(tenant_id: str, *, created: bool | None = None) -> dict[str, Any]:
-    body: dict[str, Any] = {"workspace_id": tenant_id, "status": "active"}
+def _workspace_body(
+    tenant_id: str, *, state: str = "active", created: bool | None = None
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"workspace_id": tenant_id, "status": state}
     if created is not None:
         body["created"] = created
     return body
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")
+
+
+async def _load_workspace(session: Any, workspace_id: str) -> tuple[str, str]:
+    """``(tenant_id, state)`` of an ORG tenant, or 404.
+
+    Binds the session to that tenant (RLS then admits exactly this row). A
+    personal tenant, a tenant no org owns, or an id that is not a UUID is not
+    a workspace. A retired (deprecated) org tenant reads as ``archived``.
+    """
+    try:
+        tenant_id = str(uuid.UUID(workspace_id))
+    except ValueError:
+        raise _not_found() from None
+    await bind_session_context(session, tenant_id, "service:ops-center-provisioning")
+    row = (
+        await session.execute(
+            text(
+                "SELECT deprecated_at IS NOT NULL FROM tenants "
+                "WHERE id = CAST(:t AS uuid) AND ops_center_org_id IS NOT NULL "
+                "AND kind <> 'personal'"
+            ),
+            {"t": tenant_id},
+        )
+    ).first()
+    if row is None:
+        raise _not_found()
+    return tenant_id, "archived" if row[0] else "active"
 
 
 @router.post("/workspaces")
@@ -439,3 +472,44 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
         created=created,
     )
     return _workspace_body(tenant_id, created=created)
+
+
+@router.get("/workspaces")
+async def find_workspace(request: Request, caller: Caller) -> dict[str, Any]:
+    """Find the workspace (org tenant) Ops-Center's ``org_id`` owns; 404 when none.
+
+    The answer comes from ``tenant_for_ops_center_org`` (migration 0054): the
+    org id only, never a deprecated or personal tenant.
+    """
+    raw = request.query_params.get("org_id", "")
+    try:
+        org_id = str(uuid.UUID(raw))
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="org_id must be a UUID"
+        ) from None
+    async with async_session_maker() as session:
+        try:
+            tenant = (
+                await session.execute(
+                    text("SELECT tenant_id FROM tenant_for_ops_center_org(CAST(:o AS uuid))"),
+                    {"o": org_id},
+                )
+            ).scalar()
+            if tenant is None:
+                raise _not_found()
+            _, state = await _load_workspace(session, str(tenant))
+        finally:
+            await session.rollback()
+    return _workspace_body(str(tenant), state=state)
+
+
+@router.get("/workspaces/{workspace_id}")
+async def check_workspace(workspace_id: str, caller: Caller) -> dict[str, Any]:
+    """Whether the workspace exists and its state; 404 when it is not an org tenant."""
+    async with async_session_maker() as session:
+        try:
+            tenant_id, state = await _load_workspace(session, workspace_id)
+        finally:
+            await session.rollback()
+    return _workspace_body(tenant_id, state=state)

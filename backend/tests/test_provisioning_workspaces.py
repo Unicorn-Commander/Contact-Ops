@@ -407,3 +407,95 @@ async def test_post_runs_under_rls_as_the_app_role(prov, monkeypatch):
         )
     ).scalar()
     assert stamped is True
+
+
+# ===========================================================================
+# P3: GET /workspaces?org_id= (find) and GET /workspaces/{id} (check)
+# ===========================================================================
+
+
+async def _personal_tenant(db: AsyncSession) -> str:
+    tenant = str(
+        (
+            await db.execute(
+                text("SELECT provision_personal_workspace(:u, :n, :e)"),
+                {"u": UC_C, "n": "fixture", "e": "REMOVED"},
+            )
+        ).scalar()
+    )
+    await db.commit()
+    return tenant
+
+
+async def test_find_by_org_id_returns_the_org_tenant(prov):
+    await _prestamp(prov.db)
+    resp = await prov.request("GET", params={"org_id": ORG})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"workspace_id": PRESTAMPED, "status": "active"}
+
+
+async def test_find_for_an_org_without_a_tenant_is_404(prov):
+    await _prestamp(prov.db)
+    resp = await prov.request("GET", params={"org_id": ORG_2})
+    assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("params", [{}, {"org_id": "not-a-uuid"}])
+async def test_find_needs_a_uuid_org_id(prov, params):
+    resp = await prov.request("GET", params=params)
+    assert resp.status_code == 422
+
+
+async def test_check_returns_the_workspace_and_its_state(prov):
+    created = await prov.request("POST", json=body())
+    tenant = created.json()["workspace_id"]
+    resp = await prov.request("GET", f"{BASE}/{tenant}")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"workspace_id": tenant, "status": "active"}
+
+
+@pytest.mark.parametrize("workspace_id", [str(uuid.uuid4()), "not-a-uuid"])
+async def test_check_of_an_unknown_workspace_is_404(prov, workspace_id):
+    resp = await prov.request("GET", f"{BASE}/{workspace_id}")
+    assert resp.status_code == 404
+
+
+async def test_a_personal_tenant_is_never_a_workspace(prov):
+    personal = await _personal_tenant(prov.db)
+    assert (await prov.request("GET", f"{BASE}/{personal}")).status_code == 404
+
+
+async def test_a_tenant_without_an_org_is_never_a_workspace(prov):
+    await _prestamp(prov.db)
+    await prov.db.execute(
+        text("UPDATE tenants SET ops_center_org_id = NULL WHERE id = CAST(:t AS uuid)"),
+        {"t": PRESTAMPED},
+    )
+    await prov.db.commit()
+    assert (await prov.request("GET", f"{BASE}/{PRESTAMPED}")).status_code == 404
+    assert (await prov.request("GET", params={"org_id": ORG})).status_code == 404
+
+
+async def test_a_retired_org_tenant_checks_as_archived_and_is_not_found(prov):
+    await _prestamp(prov.db)
+    await prov.db.execute(
+        text("UPDATE tenants SET deprecated_at = now() WHERE id = CAST(:t AS uuid)"),
+        {"t": PRESTAMPED},
+    )
+    await prov.db.commit()
+    check = await prov.request("GET", f"{BASE}/{PRESTAMPED}")
+    assert check.status_code == 200
+    assert check.json() == {"workspace_id": PRESTAMPED, "status": "archived"}
+    assert (await prov.request("GET", params={"org_id": ORG})).status_code == 404
+
+
+@pytest.mark.parametrize("path", [BASE, f"{BASE}/{PRESTAMPED}"])
+async def test_reads_are_404_with_the_flag_off_and_401_without_the_token(
+    prov, monkeypatch, path
+):
+    await _prestamp(prov.db)
+    params = {"org_id": ORG} if path == BASE else None
+    bad = await prov.request("GET", path, params=params, token="not-a-jwt")  # noqa: S106
+    assert bad.status_code == 401
+    monkeypatch.setattr(get_settings(), "PROVISIONING_ENABLED", False, raising=False)
+    assert (await prov.request("GET", path, params=params)).status_code == 404
