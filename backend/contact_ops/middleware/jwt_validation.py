@@ -540,11 +540,24 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # platform-admin override is off the org tenant: a token naming a
         # personal or other non-org tenant keeps max(realm, membership), so
         # realm ADMIN's cross-tenant tools run from there, as today.
+        #
+        # R6: an org person is served only from an ACTIVE row read here, after
+        # the check: an end that landed since (ended_claim, an admin's suspend
+        # or revoke) is 403, never CLIENT, and a failed read is 503.
         if claims.get("tenant_id"):
             membership_role = await self._lookup_human_membership_role(
-                str(claims["uc_uid"]), str(claims["tenant_id"])
+                str(claims["uc_uid"]), str(claims["tenant_id"]),
+                fail_closed=org_tenant_person,
             )
             if org_tenant_person:
+                if membership_role is None:
+                    logger.warning(
+                        "ops_center_org_member_not_active",
+                        uc_uid=claims["uc_uid"],
+                        tenant_id=claims["tenant_id"],
+                        membership_status=None,
+                    )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
                 _set_membership_role_only(claims, membership_role)
             elif membership_role is not None:
                 _append_effective_human_role(claims, membership_role)
@@ -802,6 +815,31 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                             )
                         ).first()
                         if changed is None:
+                            # R6: the UPDATE matched no row. A newer authority
+                            # stamped it, or an end (ended_claim, an admin's
+                            # suspend/revoke) landed after the read above;
+                            # re-read, and serve only a row still ACTIVE.
+                            status = (
+                                await db.execute(
+                                    text(
+                                        """
+                                        SELECT status FROM user_tenant_membership
+                                        WHERE user_uc_uid = :u
+                                          AND tenant_id = CAST(:t AS uuid)
+                                        """
+                                    ),
+                                    {"u": uc_uid, "t": tenant_id},
+                                )
+                            ).scalar_one_or_none()
+                            await db.commit()
+                            if status != "active":
+                                logger.warning(
+                                    "ops_center_org_member_not_active",
+                                    uc_uid=uc_uid,
+                                    tenant_id=tenant_id,
+                                    membership_status=status,
+                                )
+                                raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
                             if role != row[2]:
                                 logger.warning(
                                     "ops_center_role_claim_stale",
@@ -833,6 +871,8 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                                 role=role,
                             )
                         await db.commit()
+                    except _RequestRefusedError:
+                        raise
                     except Exception:
                         await db.rollback()
                         raise
@@ -890,9 +930,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return None
 
     async def _lookup_human_membership_role(
-        self, uc_uid: str, tenant_id: str
+        self, uc_uid: str, tenant_id: str, *, fail_closed: bool = False
     ) -> str | None:
         """Return the caller's active role for this tenant, or ``None``.
+
+        With ``fail_closed`` (an org-tenant person, R6) a failed read refuses
+        with 503 instead of answering ``None``.
 
         The boolean membership predicate is the same SECURITY DEFINER gate used
         by the request paths. The role read then runs through the normal app
@@ -918,6 +961,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 )
                 return result.scalar_one_or_none()
         except Exception as exc:
+            if fail_closed:
+                logger.warning(
+                    "human_membership_role_lookup_failed",
+                    uc_uid=uc_uid,
+                    tenant_id=tenant_id,
+                    error_type=type(exc).__name__,
+                )
+                raise _RequestRefusedError(_membership_unavailable()) from exc
             # Preserve the pre-existing human-token behavior when the optional
             # role enrichment cannot be read. If membership enforcement is on,
             # its existing downstream predicate remains the fail-closed gate.

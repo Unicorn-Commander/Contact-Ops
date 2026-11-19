@@ -1184,3 +1184,79 @@ async def test_realm_admin_kept_while_dormant(gate, monkeypatch):
     t = await _org_as(gate.db, UC_A, ORG_A, "member")
     assert (await gate.call(gate.tok(UC_A, t, **REALM_ADMIN))).status_code == 200
     assert _effective_role(gate) == "ADMIN"
+
+
+# ---------------------------------------------------------------------------
+# R6 (codex 448ef9a5 P2): an end landing mid-check never reaches a handler
+# ---------------------------------------------------------------------------
+
+_LANDING = {
+    "revoked": "UPDATE user_tenant_membership SET status = 'revoked' "
+    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)",
+    "ended_claim": "UPDATE user_tenant_membership SET status = 'ended_claim', "
+    "claim_ended_at = now(), claim_ended_reason = 'fixture' "
+    "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)",
+}
+
+
+@pytest.mark.parametrize("status", sorted(_LANDING))
+async def test_end_landing_before_the_role_update_is_refused(gate, monkeypatch, status):
+    """An admin revocation or a concurrent ended_claim lands between the
+    check's first read (row active) and its role UPDATE: the UPDATE matches no
+    row, and the request is refused 403 at once; MCP list_people never runs."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    real_execute = gate.db.execute
+    landed: list[str] = []
+
+    async def execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if "SET role = :role" in str(statement) and not landed:
+            landed.append(status)
+            await real_execute(text(_LANDING[status]), {"u": UC_A2, "t": t})
+        return await real_execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(gate.db, "execute", execute)
+    token = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                     **{CLAIM: ORG_A, ROLE_CLAIM: "owner"})
+    assert _refused(await gate.call(token, path="/mcp", method="POST", body=LIST_PEOPLE))
+    assert landed == [status]
+    assert gate.seen == []
+    assert (await _member(gate.db, UC_A2, t))[:2] == (status, "member")
+    assert await gate.events() == []
+
+
+@pytest.mark.parametrize("status", sorted(_LANDING))
+@pytest.mark.parametrize("role_claim", [{}, {ROLE_CLAIM: "member"}], ids=["no-role", "role"])
+async def test_end_landing_before_the_role_read_is_refused_not_client(
+    gate, monkeypatch, status, role_claim
+):
+    """The end lands after the check passed, before the role read in
+    _validate: an org person with no active role is refused 403, never CLIENT,
+    whatever MEMBERSHIP_GATE_ENFORCED says (off here)."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    real_member = jwt_validation._user_is_active_member
+
+    async def member(db: AsyncSession, uc_uid: str, tenant_id: str) -> Any:
+        await db.execute(text(_LANDING[status]), {"u": UC_A2, "t": t})
+        return await real_member(db, uc_uid, tenant_id)
+
+    monkeypatch.setattr(jwt_validation, "_user_is_active_member", member)
+    token = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                     **{CLAIM: ORG_A}, **role_claim)
+    assert _refused(await gate.call(token, path="/mcp", method="POST", body=LIST_PEOPLE))
+    assert gate.seen == []
+    assert (await _member(gate.db, UC_A2, t))[0] == status
+
+
+async def test_org_person_role_lookup_failure_refuses_with_503(gate, monkeypatch):
+    t = await _org(gate.db, UC_A, ORG_A)
+
+    async def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("fixture: role read failed")
+
+    monkeypatch.setattr(jwt_validation, "_user_is_active_member", broken)
+    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp", **{CLAIM: ORG_A})
+    resp = await gate.call(token, path="/mcp", method="POST", body=LIST_PEOPLE)
+    assert resp.status_code == 503
+    assert gate.seen == []
