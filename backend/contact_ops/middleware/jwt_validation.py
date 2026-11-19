@@ -32,7 +32,6 @@ from contact_ops.core.database import (
     _user_is_active_member,
     async_session_maker,
     bind_session_context,
-    get_audit_db_context,
 )
 from contact_ops.core.ops_center import ops_center_membership_role
 from contact_ops.oauth_discovery import mcp_unauthorized_response
@@ -610,82 +609,104 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 if claimed != org_id:
                     ended = False
                     if row[1] == "active":
-                        result = await db.execute(
-                            text(
-                                """
-                                UPDATE user_tenant_membership
-                                SET status = 'ended_claim',
-                                    claim_ended_at = now(),
-                                    claim_ended_reason = :reason,
-                                    updated_at = now()
-                                WHERE user_uc_uid = :u
-                                  AND tenant_id = CAST(:t AS uuid)
-                                  AND status = 'active'
-                                """
-                            ),
-                            {"u": uc_uid, "t": tenant_id, "reason": ORG_CLAIM_MISMATCH_REASON},
-                        )
-                        await db.commit()
-                        ended = bool(getattr(result, "rowcount", 0))
+                        # R2-5: the ended row and its event commit in ONE
+                        # transaction. If the event cannot be written, nothing
+                        # is: the row stays active, the request is refused all
+                        # the same, and the next mismatched request retries.
+                        try:
+                            result = await db.execute(
+                                text(
+                                    """
+                                    UPDATE user_tenant_membership
+                                    SET status = 'ended_claim',
+                                        claim_ended_at = now(),
+                                        claim_ended_reason = :reason,
+                                        updated_at = now()
+                                    WHERE user_uc_uid = :u
+                                      AND tenant_id = CAST(:t AS uuid)
+                                      AND status = 'active'
+                                    """
+                                ),
+                                {"u": uc_uid, "t": tenant_id, "reason": ORG_CLAIM_MISMATCH_REASON},
+                            )
+                            ended = bool(getattr(result, "rowcount", 0))
+                            if ended:
+                                await _insert_membership_event(
+                                    db,
+                                    claims=claims,
+                                    uc_uid=uc_uid,
+                                    tenant_id=tenant_id,
+                                    event_type="tenant.membership_ended",
+                                    payload={
+                                        "user_uc_uid": uc_uid,
+                                        "status": "ended_claim",
+                                        "reason": ORG_CLAIM_MISMATCH_REASON,
+                                        "ops_center_org_id": str(org_id),
+                                    },
+                                )
+                            await db.commit()
+                        except Exception as exc:  # noqa: BLE001 (refused either way)
+                            await db.rollback()
+                            ended = False
+                            logger.error(
+                                "ops_center_membership_end_failed",
+                                uc_uid=uc_uid,
+                                tenant_id=tenant_id,
+                                error_type=type(exc).__name__,
+                            )
                     logger.warning(
                         "ops_center_org_claim_mismatch",
                         uc_uid=uc_uid,
                         tenant_id=tenant_id,
                         membership_ended=ended,
                     )
-                    if ended:
-                        await _emit_membership_event(
-                            claims=claims,
-                            uc_uid=uc_uid,
-                            tenant_id=tenant_id,
-                            event_type="tenant.membership_ended",
-                            payload={
-                                "user_uc_uid": uc_uid,
-                                "status": "ended_claim",
-                                "reason": ORG_CLAIM_MISMATCH_REASON,
-                                "ops_center_org_id": str(org_id),
-                            },
-                        )
                     raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
                 # GATE-198 (c): an ACTIVE row follows the Ops-Center role. The
                 # role claim never touches membership itself, and no answer
-                # (claim unset or missing) keeps the role as it is.
+                # (claim unset or missing) keeps the role as it is. The role
+                # and its event commit together; a failure rolls both back and
+                # refuses with 503 below rather than run on the stale role.
                 role = ops_center_membership_role(claims, self.settings)
                 if row[1] == "active" and role is not None and role != row[2]:
-                    result = await db.execute(
-                        text(
-                            """
-                            UPDATE user_tenant_membership
-                            SET role = :role, updated_at = now()
-                            WHERE user_uc_uid = :u
-                              AND tenant_id = CAST(:t AS uuid)
-                              AND status = 'active'
-                              AND role <> :role
-                            """
-                        ),
-                        {"u": uc_uid, "t": tenant_id, "role": role},
-                    )
-                    await db.commit()
-                    if getattr(result, "rowcount", 0):
-                        logger.info(
-                            "ops_center_role_synced",
-                            uc_uid=uc_uid,
-                            tenant_id=tenant_id,
-                            previous_role=row[2],
-                            role=role,
+                    try:
+                        result = await db.execute(
+                            text(
+                                """
+                                UPDATE user_tenant_membership
+                                SET role = :role, updated_at = now()
+                                WHERE user_uc_uid = :u
+                                  AND tenant_id = CAST(:t AS uuid)
+                                  AND status = 'active'
+                                  AND role <> :role
+                                """
+                            ),
+                            {"u": uc_uid, "t": tenant_id, "role": role},
                         )
-                        await _emit_membership_event(
-                            claims=claims,
-                            uc_uid=uc_uid,
-                            tenant_id=tenant_id,
-                            event_type="tenant.membership_role_changed",
-                            payload={
-                                "user_uc_uid": uc_uid,
-                                "role": role,
-                                "previous_role": row[2],
-                                "source": "ops_center_role_claim",
-                            },
-                        )
+                        if getattr(result, "rowcount", 0):
+                            await _insert_membership_event(
+                                db,
+                                claims=claims,
+                                uc_uid=uc_uid,
+                                tenant_id=tenant_id,
+                                event_type="tenant.membership_role_changed",
+                                payload={
+                                    "user_uc_uid": uc_uid,
+                                    "role": role,
+                                    "previous_role": row[2],
+                                    "source": "ops_center_role_claim",
+                                },
+                            )
+                            logger.info(
+                                "ops_center_role_synced",
+                                uc_uid=uc_uid,
+                                tenant_id=tenant_id,
+                                previous_role=row[2],
+                                role=role,
+                            )
+                        await db.commit()
+                    except Exception:
+                        await db.rollback()
+                        raise
         except _RequestRefusedError:
             raise
         except Exception as exc:  # noqa: BLE001 (the org-claim check fails closed)
@@ -1120,6 +1141,13 @@ def _is_service_account_token(claims: dict[str, Any], service_clients: list[str]
     return isinstance(username, str) and username == f"service-account-{client_id.lower()}"
 
 
+def _uuid_or_none(value: str) -> str | None:
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return None
+
+
 def _org_id_claim(raw: Any) -> uuid.UUID | None:
     """The token's Ops-Center org id, or None when absent, empty or not a UUID."""
     if raw is None or raw == "":
@@ -1151,7 +1179,8 @@ def _warn_org_claim_absent(uc_uid: str, tenant_id: str) -> None:
     )
 
 
-async def _emit_membership_event(
+async def _insert_membership_event(
+    db: Any,
     *,
     claims: dict[str, Any],
     uc_uid: str,
@@ -1159,58 +1188,53 @@ async def _emit_membership_event(
     event_type: str,
     payload: dict[str, Any],
 ) -> None:
-    """Write a membership-change ``action_event`` via the audit role (best-effort).
+    """Insert a membership-change ``action_event`` on the caller's session.
 
-    Mirrors ``api.auth._emit_onboard_audit_event``: tenant-bound audit session,
-    aggregate is the tenant. A failure is logged and never changes the answer.
+    Runs in the SAME transaction as the membership write it records (R2-5), as
+    the app role (INSERT is granted on action_event; UPDATE/DELETE are not),
+    tenant-bound by RLS. It never commits and never swallows an error: the
+    caller commits both or rolls both back. Aggregate is the tenant.
     """
-    try:
-        payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        async with get_audit_db_context(tenant_id=tenant_id, uc_uid=uc_uid) as db:
-            await db.execute(
-                text(
-                    """
-                    INSERT INTO action_event (
-                        event_type, event_version,
-                        tenant_id, aggregate_type, aggregate_id,
-                        payload, actor, actor_type,
-                        human_authority,
-                        evidence, status,
-                        content_hash
-                    ) VALUES (
-                        :event_type, 1,
-                        CAST(:tenant_id AS uuid), 'tenant'::entity_kind,
-                        CAST(:tenant_id AS uuid),
-                        CAST(:payload AS jsonb), CAST(:actor AS jsonb), 'human'::actor_type,
-                        CAST(:human_authority AS uuid),
-                        CAST(:evidence AS jsonb), 'applied'::event_status,
-                        :content_hash
-                    )
-                    """
-                ),
-                {
-                    "event_type": event_type,
-                    "tenant_id": tenant_id,
-                    "payload": payload_json,
-                    "actor": json.dumps(
-                        _build_actor_chain(claims), sort_keys=True, separators=(",", ":")
-                    ),
-                    "human_authority": _root_subject(claims) or None,
-                    "evidence": json.dumps(
-                        {"source": "ops-center-org-claim", "client_id": claims.get("azp")},
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
-                    "content_hash": hashlib.sha256(payload_json.encode("utf-8")).digest(),
-                },
+    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    await db.execute(
+        text(
+            """
+            INSERT INTO action_event (
+                event_type, event_version,
+                tenant_id, aggregate_type, aggregate_id,
+                payload, actor, actor_type,
+                human_authority,
+                evidence, status,
+                content_hash
+            ) VALUES (
+                :event_type, 1,
+                CAST(:tenant_id AS uuid), 'tenant'::entity_kind,
+                CAST(:tenant_id AS uuid),
+                CAST(:payload AS jsonb), CAST(:actor AS jsonb), 'human'::actor_type,
+                CAST(:human_authority AS uuid),
+                CAST(:evidence AS jsonb), 'applied'::event_status,
+                :content_hash
             )
-    except Exception as exc:  # noqa: BLE001 (audit must not change the answer)
-        logger.error(
-            "membership_audit_failed",
-            event_type=event_type,
-            tenant_id=tenant_id,
-            error_type=type(exc).__name__,
-        )
+            """
+        ),
+        {
+            "event_type": event_type,
+            "tenant_id": tenant_id,
+            "payload": payload_json,
+            "actor": json.dumps(
+                _build_actor_chain(claims), sort_keys=True, separators=(",", ":")
+            ),
+            # The person whose membership changed; never an agent id from an
+            # act chain (the column is a uuid).
+            "human_authority": _uuid_or_none(uc_uid),
+            "evidence": json.dumps(
+                {"source": "ops-center-org-claim", "client_id": claims.get("azp")},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            "content_hash": hashlib.sha256(payload_json.encode("utf-8")).digest(),
+        },
+    )
 
 
 def _audiences(claims: dict[str, Any]) -> set[str]:

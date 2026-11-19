@@ -83,6 +83,9 @@ def _token(private_pem: str, sub: str, tenant_id: str, **extra: Any) -> str:
 def _session_factory(session: AsyncSession) -> Any:
     @asynccontextmanager
     async def _ctx() -> AsyncGenerator[AsyncSession, None]:
+        # Each middleware session starts on what the test already wrote, like a
+        # fresh request after a commit; its own rollback undoes only its work.
+        await session.commit()
         yield session
 
     return cast(Any, _ctx)
@@ -102,12 +105,14 @@ def gate(db_session, monkeypatch, rsa_keypair):
     monkeypatch.setattr(jwt_validation, "verify_brigade_jwt", lambda _token: None)
     getattr(jwt_validation, "_ORG_CLAIM_ABSENT_LOGGED", {}).clear()
 
-    audits: list[dict[str, Any]] = []
-
-    async def _audit(**kwargs: Any) -> None:
-        audits.append(kwargs)
-
-    monkeypatch.setattr(jwt_validation, "_emit_membership_event", _audit, raising=False)
+    async def events() -> list[dict[str, Any]]:
+        """The real membership action_event rows this test wrote (rolled back after)."""
+        rows = (await db_session.execute(text(
+            "SELECT event_type, payload, actor, aggregate_id::text AS tenant "
+            "FROM action_event WHERE event_type LIKE 'tenant.membership_%' "
+            "ORDER BY event_type"
+        ))).mappings().all()
+        return [dict(r) for r in rows]
 
     async def _refresh(mw: jwt_validation.JWTValidationMiddleware) -> None:
         mw._jwks = {"keys": [rsa_keypair["jwk"]]}
@@ -134,7 +139,7 @@ def gate(db_session, monkeypatch, rsa_keypair):
     def tok(sub: str, tenant_id: str, **extra: Any) -> str:
         return _token(rsa_keypair["private_pem"], sub, tenant_id, **extra)
 
-    return types.SimpleNamespace(db=db_session, call=call, tok=tok, audits=audits, settings=s)
+    return types.SimpleNamespace(db=db_session, call=call, tok=tok, events=events, settings=s)
 
 
 async def _org(db: AsyncSession, uc_uid: str, org_id: str) -> str:
@@ -181,7 +186,10 @@ async def test_claim_naming_another_org_is_refused_and_ends_the_membership(gate)
     status, role, ended, reason = await _member(gate.db, UC_A2, t)
     assert (status, role, ended) == ("ended_claim", "member", True)
     assert reason == "ops_center_org_claim_mismatch"
-    assert [a["event_type"] for a in gate.audits] == ["tenant.membership_ended"]
+    [event] = await gate.events()
+    assert (event["event_type"], event["tenant"]) == ("tenant.membership_ended", t)
+    assert event["payload"]["status"] == "ended_claim"
+    assert event["actor"]["sub"] == UC_A2
     # The other member is untouched.
     assert (await _member(gate.db, UC_A, t))[0] == "active"
 
@@ -192,7 +200,7 @@ async def test_absent_claim_is_refused_and_the_row_is_unchanged(gate):
     resp = await gate.call(gate.tok(UC_A, t))
     assert _refused(resp)
     assert await _member(gate.db, UC_A, t) == before
-    assert gate.audits == []
+    assert await gate.events() == []
 
 
 async def test_malformed_claim_is_treated_as_absent(gate):
@@ -461,6 +469,46 @@ async def test_ended_claim_write_is_scoped_by_rls_as_the_app_role(gate):
     assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
 
 
+# ---------------------------------------------------------------------------
+# R2-5: the ended row and its event commit together, or neither does
+# ---------------------------------------------------------------------------
+
+
+async def _failing_event(db: AsyncSession, **_kwargs: Any) -> None:
+    """Make the event insert fail inside the real transaction."""
+    await db.execute(text("SELECT 1 / 0"))
+
+
+async def test_event_failure_leaves_the_membership_active_and_a_retry_repairs(
+    gate, monkeypatch
+):
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    token = gate.tok(UC_A2, t, **{CLAIM: ORG_B})
+
+    real = jwt_validation._insert_membership_event
+    monkeypatch.setattr(jwt_validation, "_insert_membership_event", _failing_event)
+    assert _refused(await gate.call(token)), "the request is refused all the same"
+    assert (await _member(gate.db, UC_A2, t))[:3] == ("active", "member", False)
+    assert await gate.events() == []
+
+    monkeypatch.setattr(jwt_validation, "_insert_membership_event", real)
+    assert _refused(await gate.call(token))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+    assert [e["event_type"] for e in await gate.events()] == ["tenant.membership_ended"]
+
+
+async def test_role_event_failure_keeps_the_old_role_and_refuses(gate, monkeypatch):
+    """A demotion that cannot be recorded is not applied, and the request does
+    not run on the stale role either (503, fail closed)."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    monkeypatch.setattr(jwt_validation, "_insert_membership_event", _failing_event)
+    resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "member"}))
+    assert resp.status_code == 503
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    assert await gate.events() == []
+
+
 # ===========================================================================
 # GATE-198 (c): the tenant role follows the Ops-Center role on every request
 # ===========================================================================
@@ -480,22 +528,21 @@ async def test_role_change_in_the_claim_is_reflected_on_the_next_request(gate):
     up = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
     assert up.status_code == 200
     assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    assert [e["payload"]["role"] for e in await gate.events()] == ["admin"]
 
     down = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "member"}))
     assert down.status_code == 200
     assert (await _member(gate.db, UC_A, t))[:2] == ("active", "member")
-    assert [a["event_type"] for a in gate.audits] == [
-        "tenant.membership_role_changed",
-        "tenant.membership_role_changed",
-    ]
-    assert [a["payload"]["role"] for a in gate.audits] == ["admin", "member"]
+    events = await gate.events()
+    assert [e["event_type"] for e in events] == ["tenant.membership_role_changed"] * 2
+    assert sorted(e["payload"]["role"] for e in events) == ["admin", "member"]
 
 
 async def test_unchanged_role_writes_nothing(gate):
     t = await _org_as(gate.db, UC_A, ORG_A, "admin")
     resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "admin"}))
     assert resp.status_code == 200
-    assert gate.audits == []
+    assert await gate.events() == []
 
 
 @pytest.mark.parametrize("held", ["admin", "member"])
@@ -505,7 +552,7 @@ async def test_missing_role_claim_neither_promotes_nor_demotes(gate, held):
         resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, **extra}))
         assert resp.status_code == 200
         assert (await _member(gate.db, UC_A, t))[:2] == ("active", held)
-    assert gate.audits == []
+    assert await gate.events() == []
 
 
 async def test_role_sync_is_dormant_while_the_role_claim_is_unset(gate, monkeypatch):
@@ -531,7 +578,7 @@ async def test_role_claim_never_changes_membership_itself(gate):
         resp = await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
         assert resp.status_code == 403
         assert (await _member(gate.db, UC_A2, t))[:2] == (status, "member")
-    assert gate.audits == []
+    assert await gate.events() == []
 
 
 async def test_role_claim_is_ignored_on_a_personal_tenant(gate):
