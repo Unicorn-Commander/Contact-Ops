@@ -162,6 +162,16 @@ class Settings(BaseSettings):
     # iss "ops-center", aud "contact-ops").
     PROVISIONING_ENABLED: bool = False
     PROVISIONING_JWT_SECRET: str = ""
+    # Member admission at sign-in (contract D P5): with PROVISIONING_ENABLED on
+    # and this URL set (Ops-Center's GET /api/v1/entitlements, internal
+    # address), the first request of each new person token reads that
+    # person's answer with their own token, once per org tenant here, and
+    # admits them to every org whose answer lists contact_ops_access. Empty:
+    # no read, no admission (removal still works through the DELETE route).
+    OPS_CENTER_ENTITLEMENTS_URL: str = ""
+    OPS_CENTER_ENTITLEMENTS_TIMEOUT_SECONDS: float = 3.0
+    # Upper bound on org tenants asked about per token (one read each).
+    PROVISIONING_ADMISSION_MAX_ORGS: int = 25
 
     # Tenant resolution
     TENANT_GUC_NAME: str = "app.tenant_id"

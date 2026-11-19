@@ -36,6 +36,7 @@ from contact_ops.core.database import (
 from contact_ops.core.ops_center import ops_center_membership_role, token_issued_at
 from contact_ops.oauth_discovery import mcp_unauthorized_response
 from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt
+from contact_ops.services.control_plane_admission import admit_from_control_plane
 
 logger = structlog.get_logger(__name__)
 
@@ -542,6 +543,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 "jwt_missing_uc_uid", tenant_id=claims.get("tenant_id"), iss=claims.get("iss")
             )
             return None
+
+        # Contract D P5: the first request of each new person token admits the
+        # person to the org tenants Ops-Center names (their own token reads the
+        # answer), before any membership read below, so this very request runs
+        # on the refreshed row. Never raises; dormant while provisioning is off.
+        if (
+            self.settings.PROVISIONING_ENABLED
+            and self.settings.OPS_CENTER_ENTITLEMENTS_URL
+            and self._org_claim_token_kind(claims) == "person"
+        ):
+            await admit_from_control_plane(token, claims, self.settings)
 
         # GATE-198 (b): an org tenant needs the token's org claim on EVERY
         # request, before the role read below and before any route or tool.

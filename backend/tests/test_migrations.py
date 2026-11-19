@@ -325,6 +325,36 @@ def test_0059_downgrade_restores_0058_exactly(postgres_container):
         _run_migration("upgrade", cfg, "head")
 
 
+def test_0060_downgrade_drops_only_the_admission_objects(postgres_container):
+    """Contract D P5: 0060 adds the admission table and the org-tenant list, nothing else."""
+    os.environ["MIGRATION_DATABASE_URL"] = postgres_container
+    url = _sync_url(postgres_container)
+    cfg = _make_config(url)
+    eng = create_engine(url)
+    objects = text(
+        "SELECT to_regclass('provisioning_admission') IS NOT NULL, "
+        "to_regprocedure('ops_center_org_tenants()') IS NOT NULL"
+    )
+    try:
+        with eng.connect() as conn:
+            assert tuple(conn.execute(objects).one()) == (True, True)
+            acl = str(conn.scalar(text(
+                "SELECT proacl FROM pg_proc WHERE proname = 'ops_center_org_tenants'"
+            )))
+            entries = acl.strip("{}").split(",")
+            assert any(e.startswith("contact_ops_app=X") for e in entries)
+            assert not any(e.startswith("=") for e in entries), "never PUBLIC"
+        _run_migration("downgrade", cfg, "0059")
+        with eng.connect() as conn:
+            assert tuple(conn.execute(objects).one()) == (False, False)
+            assert conn.scalar(_TENANT_SHAPE_SQL) and "provisioning_state" in str(
+                conn.scalar(_TENANT_SHAPE_SQL)
+            )
+    finally:
+        eng.dispose()
+        _run_migration("upgrade", cfg, "head")
+
+
 def test_downgrade_base(postgres_container):
     """Downgrade to base drops everything cleanly."""
     import os as _os
