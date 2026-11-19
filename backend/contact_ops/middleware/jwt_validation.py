@@ -33,7 +33,7 @@ from contact_ops.core.database import (
     async_session_maker,
     bind_session_context,
 )
-from contact_ops.core.ops_center import ops_center_membership_role
+from contact_ops.core.ops_center import ops_center_membership_role, token_issued_at
 from contact_ops.oauth_discovery import mcp_unauthorized_response
 from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt
 
@@ -594,9 +594,11 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             never revoke a whole org. Logged once per user per hour.
 
         With the claim matching, an active row's role follows the Ops-Center
-        role claim (GATE-198 c) when one is configured and present; the update
-        commits before the role read in :meth:`_validate`, so this very request
-        already runs with it. A lookup failure refuses with 503, never passes.
+        role claim (GATE-198 c) when one is configured and present, and only
+        from a token issued after the row's last role change (R4-2, 0057); the
+        update commits before the role read in :meth:`_validate`, so this very
+        request already runs with it. An older or undated token runs on the
+        row's current role and changes nothing. A lookup failure refuses with 503, never passes.
 
         Returns True when a person token passed the check on an ORG tenant (its
         role then comes from the membership alone, R2-4), False otherwise.
@@ -719,23 +721,48 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 # (claim unset or missing) keeps the role as it is. The role
                 # and its event commit together; a failure rolls both back and
                 # refuses with 503 below rather than run on the stale role.
+                #
+                # R4-2 (0057): only a token issued AFTER the row's last role
+                # change (role_changed_at) may change it, and the change is
+                # dated by that token's iat. An older token, or one with no
+                # numeric iat, neither promotes nor demotes: the request runs
+                # on the row's CURRENT role, read after this check.
                 role = ops_center_membership_role(claims, self.settings)
-                if role is not None and role != row[2]:
+                issued_at = token_issued_at(claims)
+                if role is None or role == row[2]:
+                    pass
+                elif issued_at is None:
+                    logger.warning(
+                        "ops_center_role_claim_undated",
+                        uc_uid=uc_uid,
+                        tenant_id=tenant_id,
+                        role=row[2],
+                    )
+                else:
                     try:
                         result = await db.execute(
                             text(
                                 """
                                 UPDATE user_tenant_membership
-                                SET role = :role, updated_at = now()
+                                SET role = :role, role_changed_at = :iat, updated_at = now()
                                 WHERE user_uc_uid = :u
                                   AND tenant_id = CAST(:t AS uuid)
                                   AND status = 'active'
                                   AND role <> :role
+                                  AND (role_changed_at IS NULL OR role_changed_at < :iat)
                                 """
                             ),
-                            {"u": uc_uid, "t": tenant_id, "role": role},
+                            {"u": uc_uid, "t": tenant_id, "role": role, "iat": issued_at},
                         )
-                        if getattr(result, "rowcount", 0):
+                        if not getattr(result, "rowcount", 0):
+                            logger.warning(
+                                "ops_center_role_claim_stale",
+                                uc_uid=uc_uid,
+                                tenant_id=tenant_id,
+                                role=row[2],
+                                claimed_role=role,
+                            )
+                        else:
                             await _insert_membership_event(
                                 db,
                                 claims=claims,
@@ -747,6 +774,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                                     "role": role,
                                     "previous_role": row[2],
                                     "source": "ops_center_role_claim",
+                                    "token_issued_at": issued_at.isoformat(),
                                 },
                             )
                             logger.info(

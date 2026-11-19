@@ -658,19 +658,97 @@ async def _org_as(db: AsyncSession, uc_uid: str, org_id: str, role: str) -> str:
     return str(row[0])
 
 
+async def _role_changed_at(db: AsyncSession, uc_uid: str, tenant_id: str) -> Any:
+    return (await db.execute(
+        text(
+            "SELECT extract(epoch FROM role_changed_at)::bigint FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id},
+    )).scalar()
+
+
 async def test_role_change_in_the_claim_is_reflected_on_the_next_request(gate):
     t = await _org_as(gate.db, UC_A, ORG_A, "member")
-    up = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
+    now = int(time.time())
+    up = await gate.call(gate.tok(UC_A, t, iat=now - 20, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
     assert up.status_code == 200
     assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    assert await _role_changed_at(gate.db, UC_A, t) == now - 20
     assert [e["payload"]["role"] for e in await gate.events()] == ["admin"]
 
-    down = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "member"}))
+    down = await gate.call(gate.tok(UC_A, t, iat=now - 10,
+                                    **{CLAIM: ORG_A, ROLE_CLAIM: "member"}))
     assert down.status_code == 200
     assert (await _member(gate.db, UC_A, t))[:2] == ("active", "member")
+    assert await _role_changed_at(gate.db, UC_A, t) == now - 10
     events = await gate.events()
     assert [e["event_type"] for e in events] == ["tenant.membership_role_changed"] * 2
     assert sorted(e["payload"]["role"] for e in events) == ["admin", "member"]
+
+
+async def test_replayed_older_owner_token_cannot_reverse_a_demotion(gate):
+    """R4-2 (codex 65cb48a1 P2): owner token, then a NEWER member token demotes,
+    then the OLD owner token is replayed: the row stays member and the request
+    runs as STAFF (the row's current role), never ADMIN. Nothing is written."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    now = int(time.time())
+    owner = gate.tok(UC_A, t, iat=now - 20, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"})
+    member = gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "member"})
+    assert (await gate.call(owner)).status_code == 200
+    assert _effective_role(gate) == "ADMIN"
+    assert (await gate.call(member)).status_code == 200
+    assert _effective_role(gate) == "STAFF"
+    after_demotion = await _member(gate.db, UC_A, t)
+    assert after_demotion[:2] == ("active", "member")
+    events = await gate.events()
+
+    for _ in range(2):
+        assert (await gate.call(owner)).status_code == 200
+        assert _effective_role(gate) == "STAFF"
+        assert (await gate.call(owner, path="/mcp", method="POST", body=LIST_PEOPLE)
+                ).status_code == 200
+        assert _effective_role(gate) == "STAFF"
+    assert await _member(gate.db, UC_A, t) == after_demotion
+    assert await _role_changed_at(gate.db, UC_A, t) == now - 10
+    assert await gate.events() == events
+
+
+async def test_older_member_token_cannot_reverse_a_promotion(gate):
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    now = int(time.time())
+    old_member = gate.tok(UC_A, t, iat=now - 20, **{CLAIM: ORG_A, ROLE_CLAIM: "member"})
+    assert (await gate.call(
+        gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"})
+    )).status_code == 200
+    assert (await gate.call(old_member)).status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    assert _effective_role(gate) == "ADMIN"
+
+
+@pytest.mark.parametrize("iat", [None, "1700000000", True], ids=["absent", "string", "bool"])
+async def test_role_claim_without_a_numeric_iat_changes_nothing(gate, iat):
+    """No iat is no proof of when Ops-Center said so: the row keeps its role."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    resp = await gate.call(gate.tok(UC_A, t, iat=iat, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"}))
+    assert resp.status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "member")
+    assert _effective_role(gate) == "STAFF"
+    assert await gate.events() == []
+
+
+async def test_role_applies_from_a_token_at_the_same_instant_never(gate):
+    """Strictly later only: a token issued in the same second as the last
+    change does not override it (Keycloak iat is whole seconds)."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    now = int(time.time())
+    assert (await gate.call(
+        gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"})
+    )).status_code == 200
+    assert (await gate.call(
+        gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "member"})
+    )).status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
 
 
 async def test_unchanged_role_writes_nothing(gate):
