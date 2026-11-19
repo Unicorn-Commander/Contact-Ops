@@ -152,6 +152,16 @@ class Settings(BaseSettings):
     # client id is empty, i.e. until that Keycloak client exists.
     ORG_LOOKUP_AUDIENCE: str = "contact-ops-org-lookup"
     ORG_LOOKUP_CLIENT_ID: str = ""
+    # Ops-Center app provisioning (contract D): Ops-Center creates org tenants
+    # and removes members through /api/v1/provisioning/workspaces, and members
+    # are admitted at sign-in from Ops-Center's entitlements answer. DORMANT
+    # while PROVISIONING_ENABLED is off: every provisioning path answers 404
+    # and nothing reads Ops-Center. With the flag on and the secret unset or
+    # under 32 bytes, the routes answer 503. PROVISIONING_JWT_SECRET is the
+    # value Ops-Center holds as PROVISIONING_CONTACT_OPS_JWT_SECRET (HS256,
+    # iss "ops-center", aud "contact-ops").
+    PROVISIONING_ENABLED: bool = False
+    PROVISIONING_JWT_SECRET: str = ""
 
     # Tenant resolution
     TENANT_GUC_NAME: str = "app.tenant_id"

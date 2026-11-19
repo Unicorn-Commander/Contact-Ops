@@ -33,6 +33,7 @@ from contact_ops.api.import_csv import router as import_csv_router
 from contact_ops.api.import_vcard import router as import_vcard_router
 from contact_ops.api.org_tenancy import router as org_tenancy_router
 from contact_ops.api.people import router as people_router
+from contact_ops.api.provisioning import router as provisioning_router
 from contact_ops.api.test_brigade_jwt import router as test_brigade_jwt_router
 from contact_ops.api.webhooks import router as webhooks_router
 from contact_ops.api.well_known import router as well_known_router
@@ -412,6 +413,10 @@ def create_application() -> FastAPI:
     # signature can be verified.
     app.include_router(webhooks_router)
     app.include_router(org_tenancy_router)
+    # Ops-Center app provisioning (contract D). Authenticates its own HS256
+    # service token (api/provisioning.py); the JWT middleware skips the prefix.
+    # 404 on every path while PROVISIONING_ENABLED is off.
+    app.include_router(provisioning_router)
     app.include_router(import_vcard_router)
     app.include_router(import_csv_router)
     app.include_router(well_known_router)

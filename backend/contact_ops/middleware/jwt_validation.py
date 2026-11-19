@@ -206,6 +206,8 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         "/api/webhooks/lago",
         # Service-token route; authenticates its own bearer (api/org_tenancy.py).
         "/api/service/ops-center-orgs",
+        # Ops-Center provisioning; verifies its own service token (api/provisioning.py).
+        "/api/v1/provisioning",
     )
 
     def __init__(self, app: Any, settings: Settings) -> None:
