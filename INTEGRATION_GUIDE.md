@@ -235,6 +235,26 @@ under 32 bytes: 503. Suspended refuses every member request to the tenant
 Members are admitted at sign-in from Ops-Center's entitlements answer
 (`OPS_CENTER_ENTITLEMENTS_URL`), read with the person's own token on the first
 request of each new token; an answer older than a removal never undoes it.
+That token is sent only to a host named in `OPS_CENTER_ALLOWED_HOSTS` (https,
+or plain http to a single-label internal service name such as
+`ops-center-backend`). With the list empty, or the URL off it, admission is
+off: nothing is read, nothing is admitted, and Contact-Ops logs
+`control_plane_admission_url_refused` once.
+
+Admission fails closed. If Ops-Center is down, slow (past
+`OPS_CENTER_ENTITLEMENTS_TIMEOUT_SECONDS`, 3 s by default) or answers with an
+error while a token is admitted, that token admits nobody new and keeps every
+current role; nothing is removed. The read is not retried for the same token:
+the person's next token retries it, about 300 s later on `contact-ops-app`. A
+new member who signs in during an outage therefore waits up to one token
+lifetime after Ops-Center recovers, and a demotion made in Ops-Center during
+the outage reaches Contact-Ops on the first token read after it recovers.
+
+Known limit: each token asks about at most `PROVISIONING_ADMISSION_MAX_ORGS`
+org tenants (25 by default), oldest tenant first, one Ops-Center read each.
+Past that cap the newer org tenants are not asked for that token
+(`control_plane_admission_capped` is logged), so a person whose org owns one
+of them is not admitted or refreshed there until the cap is raised.
 
 ---
 
