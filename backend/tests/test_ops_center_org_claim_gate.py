@@ -438,12 +438,58 @@ async def test_service_account_facts_must_all_hold(gate, extra):
     assert (await _member(gate.db, UC_A, t))[0] == "active"
 
 
-async def test_configured_service_client_is_not_checked(gate, monkeypatch):
+SYNC_SERVICE = {
+    "aud": "contact-ops-mcp",
+    "azp": "fixture-sync",
+    "client_id": "fixture-sync",
+    "preferred_username": "service-account-fixture-sync",
+}
+
+
+async def test_service_client_list_only_narrows(gate, monkeypatch):
+    """R3-2: the list never exempts by azp alone. A listed client's token is
+    exempt only with every service fact; an unlisted client's service token
+    is checked once the list is set."""
     monkeypatch.setattr(gate.settings, "OPS_CENTER_SERVICE_CLIENT_IDS",
                         ["fixture-sync"], raising=False)
     t = await _org(gate.db, UC_A, ORG_A)
-    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="fixture-sync")
-    assert (await gate.call(token)).status_code == 200
+    assert (await gate.call(gate.tok(UC_A, t, **SYNC_SERVICE))).status_code == 200
+    assert _refused(await gate.call(_service_token(gate, t)))
+    assert (await _member(gate.db, UC_A, t))[0] == "active"
+
+
+async def test_sessionless_person_token_from_a_listed_client_is_checked(gate, monkeypatch):
+    """R3-2: a session-less token from a listed azp with no service facts is a
+    person's: with a claim naming another org it is refused and ends the row."""
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_SERVICE_CLIENT_IDS",
+                        ["fixture-sync"], raising=False)
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    assert _refused(await gate.call(gate.tok(UC_A, t, aud="contact-ops-mcp",
+                                             azp="fixture-sync")))
+    assert (await _member(gate.db, UC_A, t))[0] == "active"
+    gone = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="fixture-sync", **{CLAIM: ORG_B})
+    assert _refused(await gate.call(gone))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+
+
+@pytest.mark.parametrize("session", [{}, {"sid": "fixture-session"}])
+async def test_delegated_person_token_through_a_listed_client_is_checked(
+    gate, monkeypatch, session
+):
+    """R3-2: a token exchanged through a listed service client to act for a
+    person (sub = the person, ``act`` = the agent) has no service facts, so
+    it is the person's and is checked in full."""
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_SERVICE_CLIENT_IDS",
+                        ["fixture-sync"], raising=False)
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    via = {"aud": "contact-ops-mcp", "azp": "fixture-sync",
+           "act": {"sub": "service-account-fixture-sync"}, **session}
+    assert _refused(await gate.call(gate.tok(UC_A, t, **via)))
+    assert (await gate.call(gate.tok(UC_A, t, **via, **{CLAIM: ORG_A}))).status_code == 200
+    assert _refused(await gate.call(gate.tok(UC_A2, t, **via, **{CLAIM: ORG_B})))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
 
 
 async def test_mcp_client_human_token_is_checked(gate):

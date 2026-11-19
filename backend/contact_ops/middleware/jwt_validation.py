@@ -1184,27 +1184,29 @@ def _is_service_account_token(claims: dict[str, Any], service_clients: list[str]
     """True only for a Keycloak service-account (client-credentials) token (GATE-299).
 
     Decided by facts Keycloak sets and a person cannot choose, never by a
-    username shape (a person may self-register "service-account-x@..."):
+    username shape (a person may self-register "service-account-x@...") and
+    never by azp alone. ALL must hold:
 
-      * no sign-in session: neither ``sid`` nor ``session_state``; AND
-      * either the client-credentials facts all hold: a ``client_id`` (or the
-        older ``clientId``) claim, ``azp`` equal to it, and
-        ``preferred_username`` exactly "service-account-" + that client id;
-      * or ``azp`` is one of the configured ``service_clients``.
+      * no sign-in session: neither ``sid`` nor ``session_state``;
+      * a ``client_id`` (or the older ``clientId``) claim, ``azp`` equal to it,
+        and ``preferred_username`` exactly "service-account-" + that client id;
+      * when ``service_clients`` is non-empty, ``azp`` is one of them (the list
+        only narrows which service clients are exempt, R3-2).
     """
     if claims.get("sid") or claims.get("session_state"):
         return False
     azp = claims.get("azp")
     if not isinstance(azp, str) or not azp:
         return False
-    if azp in service_clients:
-        return True
     client_id = claims.get("client_id") or claims.get("clientId")
     if not isinstance(client_id, str) or client_id != azp:
         return False
     username = claims.get("preferred_username")
     # Keycloak stores usernames lower-cased, client ids keep their case.
-    return isinstance(username, str) and username == f"service-account-{client_id.lower()}"
+    if not (isinstance(username, str) and username == f"service-account-{client_id.lower()}"):
+        return False
+    # R3-2: the list only NARROWS which service clients are exempt.
+    return not service_clients or azp in service_clients
 
 
 async def _is_org_tenant(db: Any, tenant_id: str, uc_uid: str, settings: Any) -> bool:
