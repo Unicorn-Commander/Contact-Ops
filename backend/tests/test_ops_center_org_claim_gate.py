@@ -590,3 +590,123 @@ async def test_role_claim_is_ignored_on_a_personal_tenant(gate):
     resp = await gate.call(gate.tok(UC_P, personal, **{ROLE_CLAIM: "member"}))
     assert resp.status_code == 200
     assert await _member(gate.db, UC_P, personal) == before
+
+
+# ===========================================================================
+# R2-2: ending the membership ends every credential tied to it
+# ===========================================================================
+
+
+async def _pat(db: AsyncSession, uc_uid: str, tenant_id: str) -> str:
+    import hashlib
+    import secrets
+
+    token = "co_pat_" + secrets.token_urlsafe(24)
+    await db.execute(
+        text(
+            "INSERT INTO personal_access_tokens "
+            "(tenant_id, user_uc_uid, display_name, token_hash, last_4) "
+            "VALUES (CAST(:t AS uuid), :u, 'fixture laptop', :h, :l)"
+        ),
+        {"t": tenant_id, "u": uc_uid, "h": hashlib.sha256(token.encode()).digest(),
+         "l": token[-4:]},
+    )
+    return token
+
+
+@pytest.fixture
+def pat_gate(gate, monkeypatch):
+    async def _no_mark(_self: Any, _pat_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(jwt_validation.JWTValidationMiddleware, "_mark_pat_used", _no_mark)
+    return gate
+
+
+async def test_pat_stops_when_the_org_membership_is_ended(pat_gate):
+    gate = pat_gate
+    assert gate.settings.MEMBERSHIP_GATE_ENFORCED is False
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    pat = await _pat(gate.db, UC_A2, t)
+    assert (await gate.call(pat)).status_code == 200
+
+    assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+    assert (await gate.call(pat)).status_code == 401
+
+
+async def test_pat_org_check_runs_as_the_app_role(pat_gate):
+    """The org-tenant read behind the PAT gate passes tenants RLS as the app role."""
+    gate = pat_gate
+    t = await _org(gate.db, UC_A, ORG_A)
+    pat = await _pat(gate.db, UC_A, t)
+    await gate.db.execute(text("SET LOCAL ROLE contact_ops_app"))
+    try:
+        assert (await gate.call(pat)).status_code == 200
+        await gate.db.execute(text("RESET ROLE"))
+        await gate.db.execute(text(
+            "UPDATE user_tenant_membership SET status = 'ended_claim' "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ), {"u": UC_A, "t": t})
+        await gate.db.execute(text("SET LOCAL ROLE contact_ops_app"))
+        assert (await gate.call(pat)).status_code == 401
+    finally:
+        await gate.db.execute(text("RESET ROLE"))
+
+
+@pytest.mark.parametrize("status", ["suspended", "revoked"])
+async def test_pat_on_an_org_tenant_needs_an_active_membership(pat_gate, status):
+    gate = pat_gate
+    t = await _org(gate.db, UC_A, ORG_A)
+    pat = await _pat(gate.db, UC_A, t)
+    await gate.db.execute(
+        text("UPDATE user_tenant_membership SET status = :s "
+             "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"),
+        {"s": status, "u": UC_A, "t": t},
+    )
+    assert (await gate.call(pat)).status_code == 401
+
+
+async def test_pat_is_dormant_and_personal_tenants_unchanged(pat_gate, monkeypatch):
+    """Off the org path the PAT keeps today's behaviour (gate flag decides)."""
+    gate = pat_gate
+    t = await _org(gate.db, UC_A, ORG_A)
+    personal = str((await gate.db.execute(
+        text("SELECT provision_personal_workspace(:u, 'fixture', 'REMOVED')"),
+        {"u": UC_P},
+    )).scalar())
+    org_pat = await _pat(gate.db, UC_A, t)
+    personal_pat = await _pat(gate.db, UC_P, personal)
+    await gate.db.execute(text(
+        "UPDATE user_tenant_membership SET status = 'suspended' "
+        "WHERE tenant_id IN (CAST(:t AS uuid), CAST(:p AS uuid))"
+    ), {"t": t, "p": personal})
+    assert (await gate.call(personal_pat)).status_code == 200
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
+    assert (await gate.call(org_pat)).status_code == 200
+
+
+async def test_carddav_app_password_stops_when_the_org_membership_is_ended(gate):
+    """lookup_carddav_app_passwords returns only ACTIVE memberships, so an
+    ended_claim row ends every app password for that org tenant."""
+    from contact_ops.carddav.auth import _verify_password_any_tenant, hash_app_password
+
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    secret = "fixture-app-password-0001"
+    await gate.db.execute(
+        text(
+            "INSERT INTO carddav_app_passwords "
+            "(tenant_id, user_id, device_label, password_hash, last_4_chars) "
+            "VALUES (CAST(:t AS uuid), :u, 'Fixture phone', :h, :l)"
+        ),
+        {"t": t, "u": UC_A2, "h": hash_app_password(secret), "l": secret[-4:]},
+    )
+    row, tenant = await _verify_password_any_tenant(gate.db, username=UC_A2, password=secret)
+    assert row is not None and str(tenant.id) == t
+
+    assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+    row, tenant = await _verify_password_any_tenant(gate.db, username=UC_A2, password=secret)
+    assert (row, tenant) == (None, None)

@@ -123,7 +123,10 @@ class Settings(BaseSettings):
     # While OPS_CENTER_ORG_ID_CLAIM is set, every human request to an org tenant
     # must also carry that tenant's org id in the claim (GATE-198 b, JWT
     # middleware): another org ends the membership ('ended_claim', migration
-    # 0056), an absent claim refuses the request only.
+    # 0056), an absent claim refuses the request only. Credentials that carry
+    # no claim follow the membership row: a PAT for an org tenant then needs an
+    # active membership whatever MEMBERSHIP_GATE_ENFORCED says, and CardDAV app
+    # passwords already resolve only through an active one.
     OPS_CENTER_ORG_ID_CLAIM: str = ""
     OPS_CENTER_ORG_NAME_CLAIM: str = ""
     # GATE-198 (c): the claim carrying the person's Ops-Center org role. owner

@@ -941,7 +941,19 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 # must immediately disable their PATs for this tenant. Reuse the
                 # already-open session; check only when the flag is on (no
                 # behavior change otherwise). Fail-closed.
-                if self.settings.MEMBERSHIP_GATE_ENFORCED and not await _user_is_active_member(
+                #
+                # GATE-198 R2-2: while OPS_CENTER_ORG_ID_CLAIM is set, a PAT for
+                # an ORG tenant always needs an active membership, whatever the
+                # flag, so an org removal ('ended_claim') or an admin's suspend
+                # or revoke ends the PAT with it. A PAT carries no org claim to
+                # check, so its membership row is the authority.
+                requires_member = self.settings.MEMBERSHIP_GATE_ENFORCED or (
+                    bool(self.settings.OPS_CENTER_ORG_ID_CLAIM)
+                    and await _is_org_tenant(
+                        db, str(data["tenant_id"]), str(data["user_uc_uid"]), self.settings
+                    )
+                )
+                if requires_member and not await _user_is_active_member(
                     db, str(data["user_uc_uid"]), str(data["tenant_id"])
                 ):
                     logger.warning(
@@ -1139,6 +1151,22 @@ def _is_service_account_token(claims: dict[str, Any], service_clients: list[str]
     username = claims.get("preferred_username")
     # Keycloak stores usernames lower-cased, client ids keep their case.
     return isinstance(username, str) and username == f"service-account-{client_id.lower()}"
+
+
+async def _is_org_tenant(db: Any, tenant_id: str, uc_uid: str, settings: Any) -> bool:
+    """True when the tenant is owned by an Ops-Center org (one indexed read).
+
+    Binds the tenant GUC on ``db`` (transaction-local) so the tenants RLS
+    policy admits the read; an unknown tenant reads as not an org tenant.
+    """
+    await bind_session_context(db, tenant_id, uc_uid, settings)
+    org_id = (
+        await db.execute(
+            text("SELECT ops_center_org_id FROM tenants WHERE id = CAST(:t AS uuid)"),
+            {"t": tenant_id},
+        )
+    ).scalar_one_or_none()
+    return org_id is not None
 
 
 def _uuid_or_none(value: str) -> str | None:
