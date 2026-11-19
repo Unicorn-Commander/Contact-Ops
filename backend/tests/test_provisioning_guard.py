@@ -216,8 +216,9 @@ def test_the_app_mounts_the_prefix_behind_the_guard(monkeypatch):
 
     monkeypatch.setattr(get_settings(), "PROVISIONING_ENABLED", False, raising=False)
     client = TestClient(app, raise_server_exceptions=False)
-    resp = client.get(
+    resp = client.post(
         "/api/v1/provisioning/workspaces",
+        json={"org_id": "not-checked-while-dormant"},
         headers={"Authorization": f"Bearer {service_token()}"},
     )
     assert resp.status_code == 404

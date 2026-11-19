@@ -31,21 +31,31 @@ guard passed, so an unauthenticated caller learns nothing from validation.
 from __future__ import annotations
 
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Annotated, Any, TypeVar
 
 import structlog
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import text
 
 from contact_ops.core.config import get_settings
-from contact_ops.core.database import async_session_maker
+from contact_ops.core.database import async_session_maker, bind_session_context
+from contact_ops.services.org_membership import (
+    OPS_CENTER_ACTOR,
+    admit_member,
+    insert_membership_event,
+)
 
 logger = structlog.get_logger(__name__)
 
 PREFIX = "/api/v1/provisioning"
+# Ops-Center's key for this app: the token audience and the Idempotency-Key suffix.
+APP_KEY = "contact-ops"
 ISSUER = "ops-center"
-AUDIENCE = "contact-ops"
+AUDIENCE = APP_KEY
 MIN_SECRET_BYTES = 32
 # Ops-Center mints 60-second tokens; anything much longer is not one of them.
 MAX_TOKEN_LIFETIME_SECONDS = 300
@@ -195,3 +205,237 @@ async def require_control_plane(request: Request) -> ControlPlaneCaller:
     if not fresh:
         raise _unauthorized("jti replayed")
     return ControlPlaneCaller(jti=jti, issued_at=issued_at)
+
+
+Caller = Annotated[ControlPlaneCaller, Depends(require_control_plane)]
+
+# Recorded on every membership event these routes write.
+_SOURCE = "ops-center-provisioning"
+_ADDED_BY = "provisioning:ops-center"
+# How long Ops-Center should wait before retrying an unfinished org setup.
+_SETUP_RETRY_AFTER_SECONDS = 30
+
+
+class _Owner(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    subject: str = Field(min_length=1, max_length=255)
+    # Accepted and dropped: never stored, never logged.
+    email: str | None = Field(default=None, repr=False, exclude=True)
+
+    @field_validator("subject")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("subject is empty")
+        return value
+
+
+class WorkspaceCreate(BaseModel):
+    """Ops-Center's upsert body; unknown fields are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+    org_id: uuid.UUID
+    display_name: str | None = Field(default=None, max_length=255)
+    name: str | None = Field(default=None, max_length=255)
+    slug: str | None = Field(default=None, max_length=255)
+    plan_tier: str | None = Field(default=None, max_length=64)
+    entitlements: list[str] = Field(default_factory=list)
+    owner: _Owner
+
+    @property
+    def tenant_name(self) -> str:
+        return (self.display_name or self.name or "").strip()
+
+
+_Model = TypeVar("_Model", bound=BaseModel)
+
+
+async def _parse_body(request: Request, model: type[_Model]) -> _Model:
+    """Read and validate a JSON body, only after the guard passed."""
+    try:
+        raw = await request.json()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="body must be JSON"
+        ) from exc
+    try:
+        return model.model_validate(raw)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[
+                {"loc": list(err["loc"]), "msg": err["msg"]}
+                for err in exc.errors(include_url=False, include_input=False)
+            ],
+        ) from exc
+
+
+def _workspace_body(tenant_id: str, *, created: bool | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"workspace_id": tenant_id, "status": "active"}
+    if created is not None:
+        body["created"] = created
+    return body
+
+
+@router.post("/workspaces")
+async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
+    """Create or adopt the tenant owned by ``org_id``; the owner is an active admin.
+
+    The org id is the only key (``tenants.ops_center_org_id``): an existing
+    tenant that carries it, created by sign-in onboarding or stamped by hand,
+    is ADOPTED with its people and roles. The whole decision runs under the
+    same per-org advisory lock ``provision_org_workspace`` takes, so concurrent
+    POSTs for one org see one tenant. Membership writes follow
+    :func:`contact_ops.services.org_membership.admit_member`, dated by the
+    token's ``iat``. The storage and billing setup then runs exactly as org
+    onboarding runs it, stamped only once each step succeeded; an unfinished
+    step answers 503 SETUP_PENDING (retryable) and a replay finishes it.
+    """
+    payload = await _parse_body(request, WorkspaceCreate)
+    org_id = str(payload.org_id)
+    idempotency_key = request.headers.get("idempotency-key")
+    if idempotency_key is not None and idempotency_key != f"{org_id}:{APP_KEY}":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key does not match org_id",
+        )
+    owner = payload.owner.subject
+    settings = get_settings()
+    evidence = {"ops_center_org_id": org_id, "token_issued_at": caller.issued_at.isoformat()}
+
+    async with async_session_maker() as session:
+        try:
+            await bind_session_context(session, "", owner, settings)
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('contactops:provision-org:' || :o))"),
+                {"o": org_id},
+            )
+            existing = (
+                await session.execute(
+                    text("SELECT tenant_id FROM tenant_for_ops_center_org(CAST(:o AS uuid))"),
+                    {"o": org_id},
+                )
+            ).scalar()
+            created = existing is None
+            if created:
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT tenant_id FROM provision_org_workspace("
+                            ":u, CAST(:o AS uuid), :n, 'admin', CAST(:iat AS timestamptz))"
+                        ),
+                        {
+                            "u": owner,
+                            "o": org_id,
+                            "n": payload.tenant_name,
+                            "iat": caller.issued_at,
+                        },
+                    )
+                ).first()
+                if row is None:
+                    await session.rollback()
+                    try:
+                        uuid.UUID(owner)
+                    except ValueError:
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="owner.subject must be the owner's sign-in subject",
+                        ) from None
+                    logger.warning("provisioning_org_tenant_retired", ops_center_org_id=org_id)
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="the organization's tenant is retired",
+                    )
+                tenant_id = str(row[0])
+                await bind_session_context(session, tenant_id, owner, settings)
+                await insert_membership_event(
+                    session,
+                    tenant_id=tenant_id,
+                    uc_uid=owner,
+                    event_type="tenant.membership_added",
+                    payload={
+                        "user_uc_uid": owner,
+                        "status": "active",
+                        "role": "admin",
+                        "authority_at": caller.issued_at.isoformat(),
+                        "tenant_created": True,
+                        **evidence,
+                    },
+                    actor=OPS_CENTER_ACTOR,
+                    actor_type="external_system",
+                    source=_SOURCE,
+                )
+            else:
+                tenant_id = str(existing)
+                await bind_session_context(session, tenant_id, owner, settings)
+                change = await admit_member(
+                    session,
+                    tenant_id=tenant_id,
+                    uc_uid=owner,
+                    role="admin",
+                    at=caller.issued_at,
+                    added_by=_ADDED_BY,
+                    actor=OPS_CENTER_ACTOR,
+                    actor_type="external_system",
+                    source=_SOURCE,
+                    evidence=evidence,
+                )
+                if change is None:
+                    logger.info(
+                        "provisioning_owner_unchanged",
+                        tenant_id=tenant_id,
+                        ops_center_org_id=org_id,
+                    )
+            setup = (
+                await session.execute(
+                    text(
+                        "SELECT slug, owner_user_id::text, "
+                        "org_storage_ready_at IS NOT NULL, org_billing_ready_at IS NOT NULL "
+                        "FROM tenants WHERE id = CAST(:t AS uuid)"
+                    ),
+                    {"t": tenant_id},
+                )
+            ).one()
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+
+    from contact_ops.api.auth import _org_setup_billing, _org_setup_storage
+
+    slug, creator, storage_ready, billing_ready = (
+        str(setup[0]), str(setup[1]), bool(setup[2]), bool(setup[3])
+    )
+    pending: list[str] = []
+    if not storage_ready and not await _org_setup_storage(
+        settings, uc_uid=owner, tenant_id=tenant_id, tenant_slug=slug, creator=creator
+    ):
+        pending.append("storage")
+    if not billing_ready and not await _org_setup_billing(
+        settings, uc_uid=owner, tenant_id=tenant_id, creator=creator
+    ):
+        pending.append("billing")
+    if pending:
+        logger.warning(
+            "provisioning_setup_pending", tenant_id=tenant_id, pending_steps=pending
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "SETUP_PENDING",
+                "message": "workspace setup is not finished yet",
+                "retryable": True,
+                "workspace_id": tenant_id,
+                "pending_steps": pending,
+                "retry_after_ms": _SETUP_RETRY_AFTER_SECONDS * 1000,
+            },
+            headers={"Retry-After": str(_SETUP_RETRY_AFTER_SECONDS)},
+        )
+    logger.info(
+        "provisioning_workspace_ready",
+        tenant_id=tenant_id,
+        ops_center_org_id=org_id,
+        created=created,
+    )
+    return _workspace_body(tenant_id, created=created)
