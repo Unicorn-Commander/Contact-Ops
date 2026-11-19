@@ -274,6 +274,57 @@ def test_0057_downgrade_restores_0056_exactly(postgres_container):
         _run_migration("upgrade", cfg, "head")
 
 
+_PREDICATE_SQL = text(
+    "SELECT pg_get_functiondef(p.oid), coalesce(p.proacl::text, '') FROM pg_proc p "
+    "WHERE p.proname = 'user_is_active_member'"
+)
+_TENANT_SHAPE_SQL = text(
+    "SELECT string_agg(column_name, ',' ORDER BY column_name) FROM information_schema.columns "
+    "WHERE table_name = 'tenants'"
+)
+
+
+def test_0059_downgrade_restores_0058_exactly(postgres_container):
+    """Contract D P4: 0059 is additive; downgrade puts 0037's predicate and 0056's CHECK back."""
+    os.environ["MIGRATION_DATABASE_URL"] = postgres_container
+    url = _sync_url(postgres_container)
+    cfg = _make_config(url)
+    eng = create_engine(url)
+
+    def snapshot() -> tuple[object, ...]:
+        with eng.connect() as conn:
+            return (
+                tuple(conn.execute(_PREDICATE_SQL).one()),
+                conn.scalar(_TENANT_SHAPE_SQL),
+                conn.scalar(_STATUS_CHECK_SQL),
+                conn.scalar(text("SELECT to_regclass('provisioning_jti') IS NOT NULL")),
+            )
+
+    try:
+        _run_migration("downgrade", cfg, "0058")
+        at_0058 = snapshot()
+        assert "provisioning_state" not in str(at_0058[1])
+        assert "removed" not in str(at_0058[2])
+        assert at_0058[3] is True
+
+        _run_migration("upgrade", cfg, "0059")
+        at_0059 = snapshot()
+        assert "provisioning_state" in str(at_0059[1])
+        assert "'removed'" in str(at_0059[2])
+        assert "provisioning_state" in str(at_0059[0][0])
+        # Same grants: the predicate is replaced, never re-granted.
+        assert at_0059[0][1] == at_0058[0][1]
+
+        _run_migration("downgrade", cfg, "0058")
+        assert snapshot() == at_0058
+        _run_migration("downgrade", cfg, "0057")
+        with eng.connect() as conn:
+            assert conn.scalar(text("SELECT to_regclass('provisioning_jti')")) is None
+    finally:
+        eng.dispose()
+        _run_migration("upgrade", cfg, "head")
+
+
 def test_downgrade_base(postgres_container):
     """Downgrade to base drops everything cleanly."""
     import os as _os

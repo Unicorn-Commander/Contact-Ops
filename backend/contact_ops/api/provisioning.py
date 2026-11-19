@@ -34,7 +34,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -284,31 +284,35 @@ def _not_found() -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")
 
 
-async def _load_workspace(session: Any, workspace_id: str) -> tuple[str, str]:
+_WORKSPACE_SQL = (
+    "SELECT deprecated_at IS NOT NULL, provisioning_state FROM tenants "
+    "WHERE id = CAST(:t AS uuid) AND ops_center_org_id IS NOT NULL AND kind <> 'personal'"
+)
+_WORKSPACE_FOR_UPDATE_SQL = _WORKSPACE_SQL + " FOR UPDATE"
+
+
+async def _load_workspace(
+    session: Any, workspace_id: str, *, for_update: bool = False
+) -> tuple[str, str]:
     """``(tenant_id, state)`` of an ORG tenant, or 404.
 
     Binds the session to that tenant (RLS then admits exactly this row). A
     personal tenant, a tenant no org owns, or an id that is not a UUID is not
-    a workspace. A retired (deprecated) org tenant reads as ``archived``.
+    a workspace. The state is Ops-Center's (``provisioning_state``, NULL reads
+    as active); a retired (deprecated) org tenant reads as ``archived``.
     """
     try:
         tenant_id = str(uuid.UUID(workspace_id))
     except ValueError:
         raise _not_found() from None
     await bind_session_context(session, tenant_id, "service:ops-center-provisioning")
-    row = (
-        await session.execute(
-            text(
-                "SELECT deprecated_at IS NOT NULL FROM tenants "
-                "WHERE id = CAST(:t AS uuid) AND ops_center_org_id IS NOT NULL "
-                "AND kind <> 'personal'"
-            ),
-            {"t": tenant_id},
-        )
-    ).first()
+    query = _WORKSPACE_FOR_UPDATE_SQL if for_update else _WORKSPACE_SQL
+    row = (await session.execute(text(query), {"t": tenant_id})).first()
     if row is None:
         raise _not_found()
-    return tenant_id, "archived" if row[0] else "active"
+    if row[0]:
+        return tenant_id, "archived"
+    return tenant_id, str(row[1] or "active")
 
 
 @router.post("/workspaces")
@@ -513,3 +517,241 @@ async def check_workspace(workspace_id: str, caller: Caller) -> dict[str, Any]:
         finally:
             await session.rollback()
     return _workspace_body(tenant_id, state=state)
+
+
+class WorkspaceState(BaseModel):
+    """Ops-Center's PATCH body. Plan fields are accepted and not applied here."""
+
+    model_config = ConfigDict(extra="ignore")
+    state: Literal["active", "suspended", "archived"] | None = None
+
+
+@router.patch("/workspaces/{workspace_id}")
+async def patch_workspace(
+    workspace_id: str, request: Request, caller: Caller
+) -> dict[str, Any]:
+    """Record Ops-Center's state on the org tenant; answer the current state.
+
+    ``suspended`` refuses every member request to the tenant and ``archived``
+    every request (the JWT middleware and ``user_is_active_member``, 0059);
+    ``active`` restores. The change is dated by the token's ``iat``
+    (``provisioning_state_at``): an older PATCH arriving late changes nothing
+    and is answered with the current state. A retired tenant is not reopened
+    (409). The change and its event commit together.
+    """
+    payload = await _parse_body(request, WorkspaceState)
+    async with async_session_maker() as session:
+        try:
+            tenant_id, current = await _load_workspace(session, workspace_id, for_update=True)
+            wanted = payload.state
+            if wanted is None or wanted == current:
+                await session.rollback()
+                return _workspace_body(tenant_id, state=current)
+            if current == "archived" and wanted != "archived":
+                retired = (
+                    await session.execute(
+                        text(
+                            "SELECT deprecated_at IS NOT NULL FROM tenants "
+                            "WHERE id = CAST(:t AS uuid)"
+                        ),
+                        {"t": tenant_id},
+                    )
+                ).scalar()
+                if retired:
+                    await session.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="the organization's tenant is retired",
+                    )
+            changed = (
+                await session.execute(
+                    text(
+                        """
+                        UPDATE tenants
+                        SET provisioning_state = :s, provisioning_state_at = :iat
+                        WHERE id = CAST(:t AS uuid)
+                          AND (provisioning_state_at IS NULL OR provisioning_state_at < :iat)
+                        RETURNING 1
+                        """
+                    ),
+                    {"s": wanted, "iat": caller.issued_at, "t": tenant_id},
+                )
+            ).first()
+            if changed is None:
+                await session.rollback()
+                logger.info(
+                    "provisioning_state_superseded", tenant_id=tenant_id, state=current
+                )
+                return _workspace_body(tenant_id, state=current)
+            await insert_membership_event(
+                session,
+                tenant_id=tenant_id,
+                uc_uid="",
+                event_type="tenant.provisioning_state_changed",
+                payload={
+                    "state": wanted,
+                    "previous_state": current,
+                    "token_issued_at": caller.issued_at.isoformat(),
+                },
+                actor=OPS_CENTER_ACTOR,
+                actor_type="external_system",
+                source=_SOURCE,
+            )
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+    logger.info("provisioning_state_changed", tenant_id=tenant_id, state=wanted, previous=current)
+    return _workspace_body(tenant_id, state=wanted)
+
+
+def _member_body(
+    tenant_id: str, subject: str, member_status: str | None, *, changed: bool
+) -> dict[str, Any]:
+    return {
+        "workspace_id": tenant_id,
+        "subject": subject,
+        "status": member_status,
+        "changed": changed,
+    }
+
+
+@router.delete("/workspaces/{workspace_id}/members/{subject}")
+async def remove_member(workspace_id: str, subject: str, caller: Caller) -> dict[str, Any]:
+    """End ``subject``'s membership of THIS org tenant (Ops-Center removed them).
+
+    One transaction (GATE-327 C): the row is locked, set to ``removed`` with
+    ``authority_at`` = the token's ``iat``, and its ``action_event`` written;
+    if the event cannot be written nothing is (503, retryable). The session is
+    bound to the path's tenant, so RLS refuses any other tenant's row.
+
+      * an ACTIVE row: removed, unless it is the tenant's last active admin
+        (409 LAST_ADMIN: Ops-Center names a replacement first), or a newer
+        authority already acted on it (``authority_at >= iat``: unchanged);
+      * an ``ended_claim`` row: becomes ``removed`` and dated the same way;
+      * a ``removed`` row: unchanged; a later retry moves the watermark up;
+      * ``suspended`` / ``revoked`` (a Contact-Ops admin's decision) and no
+        row at all: unchanged.
+
+    Every outcome is 200 with the row's status, so a retry is harmless.
+    """
+    subject = subject.strip()
+    if not subject or len(subject) > 255:
+        raise _not_found()
+    iat = caller.issued_at
+    async with async_session_maker() as session:
+        try:
+            tenant_id, _state = await _load_workspace(session, workspace_id)
+            await bind_session_context(session, tenant_id, subject)
+            row = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT status, role, authority_at, claim_ended_at
+                        FROM user_tenant_membership
+                        WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)
+                        FOR UPDATE
+                        """
+                    ),
+                    {"u": subject, "t": tenant_id},
+                )
+            ).first()
+            if row is None:
+                await session.rollback()
+                return _member_body(tenant_id, subject, None, changed=False)
+            member_status, role, authority_at, ended_at = row[0], row[1], row[2], row[3]
+            watermark = authority_at if authority_at is not None else ended_at
+            newer = watermark is None or iat > watermark
+            if member_status == "removed":
+                if newer:
+                    await session.execute(
+                        text(
+                            "UPDATE user_tenant_membership SET authority_at = :iat "
+                            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+                        ),
+                        {"iat": iat, "u": subject, "t": tenant_id},
+                    )
+                    await session.commit()
+                else:
+                    await session.rollback()
+                return _member_body(tenant_id, subject, "removed", changed=False)
+            if member_status not in ("active", "ended_claim") or not newer:
+                await session.rollback()
+                if not newer:
+                    logger.info(
+                        "provisioning_member_removal_superseded",
+                        tenant_id=tenant_id,
+                        membership_status=member_status,
+                    )
+                return _member_body(tenant_id, subject, member_status, changed=False)
+            if member_status == "active" and role == "admin":
+                others = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT count(*) FROM (
+                                SELECT 1 FROM user_tenant_membership
+                                WHERE tenant_id = CAST(:t AS uuid) AND role = 'admin'
+                                  AND status = 'active' AND user_uc_uid <> :u
+                                FOR UPDATE
+                            ) admins
+                            """
+                        ),
+                        {"t": tenant_id, "u": subject},
+                    )
+                ).scalar_one()
+                if int(others) == 0:
+                    await session.rollback()
+                    logger.warning("provisioning_last_admin_kept", tenant_id=tenant_id)
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "LAST_ADMIN",
+                            "message": "this person is the tenant's last admin and is not "
+                            "removed without a replacement: make another member an admin "
+                            "in Ops-Center first",
+                            "retryable": False,
+                        },
+                    )
+            await session.execute(
+                text(
+                    """
+                    UPDATE user_tenant_membership
+                    SET status = 'removed', authority_at = :iat, updated_at = now()
+                    WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)
+                    """
+                ),
+                {"iat": iat, "u": subject, "t": tenant_id},
+            )
+            await insert_membership_event(
+                session,
+                tenant_id=tenant_id,
+                uc_uid=subject,
+                event_type="tenant.membership_ended",
+                payload={
+                    "user_uc_uid": subject,
+                    "status": "removed",
+                    "previous_status": member_status,
+                    "role": role,
+                    "reason": "ops_center_member_removed",
+                    "token_issued_at": iat.isoformat(),
+                },
+                actor=OPS_CENTER_ACTOR,
+                actor_type="external_system",
+                source=_SOURCE,
+            )
+            await session.commit()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            await session.rollback()
+            logger.warning(
+                "provisioning_member_removal_failed", error_type=type(exc).__name__
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="member removal temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from exc
+    logger.info("provisioning_member_removed", tenant_id=tenant_id)
+    return _member_body(tenant_id, subject, "removed", changed=True)

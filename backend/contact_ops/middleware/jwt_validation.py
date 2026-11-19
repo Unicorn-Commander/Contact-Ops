@@ -57,6 +57,9 @@ SWITCH_WORKSPACE_PATH = "/api/auth/switch-workspace"
 NOT_A_MEMBER = "NOT_A_MEMBER"
 # Recorded on user_tenant_membership.claim_ended_reason (migration 0056).
 ORG_CLAIM_MISMATCH_REASON = "ops_center_org_claim_mismatch"
+# Contract D P4: refusals for a tenant Ops-Center suspended or archived.
+WORKSPACE_SUSPENDED = "WORKSPACE_SUSPENDED"
+WORKSPACE_ARCHIVED = "WORKSPACE_ARCHIVED"
 # An absent org claim is logged once per user per hour: loud, never a flood.
 _ORG_CLAIM_ABSENT_LOG_INTERVAL = 3600.0
 _ORG_CLAIM_ABSENT_LOG_MAX_USERS = 10_000
@@ -290,6 +293,21 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 request=request,
                 token_present=True,
             )
+
+        # Contract D P4: Ops-Center's workspace state (tenants.provisioning_state,
+        # 0059) reaches every credential bound to the tenant. Suspended refuses
+        # every member request (Keycloak service accounts still run); archived
+        # refuses everything. Onboarding and switch-workspace authorize
+        # themselves, so a member can still move to another workspace. Read
+        # only while PROVISIONING_ENABLED is on; a failed read is 503.
+        if (
+            self.settings.PROVISIONING_ENABLED
+            and claims.get("tenant_id")
+            and not authorizes_itself
+        ):
+            refusal = await self._provisioning_state_refusal(claims)
+            if refusal is not None:
+                return refusal
 
         # A page-client token (F15) binds a workspace only through an ACTIVE
         # membership, regardless of MEMBERSHIP_GATE_ENFORCED: the page reaches
@@ -911,6 +929,44 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             and claims.get("azp") in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
         )
 
+    async def _provisioning_state_refusal(self, claims: dict[str, Any]) -> Response | None:
+        """403 / 503 for a tenant Ops-Center suspended or archived, else None."""
+        tenant_id = str(claims.get("tenant_id") or "")
+        try:
+            uuid.UUID(tenant_id)
+        except ValueError:
+            return None  # not a workspace id; every downstream set-point refuses it
+        uc_uid = str(claims.get("uc_uid") or claims.get("sub") or "")
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, tenant_id, uc_uid, self.settings)
+                state = (
+                    await db.execute(
+                        text(
+                            "SELECT provisioning_state FROM tenants "
+                            "WHERE id = CAST(:t AS uuid)"
+                        ),
+                        {"t": tenant_id},
+                    )
+                ).scalar_one_or_none()
+                await db.rollback()
+        except Exception as exc:  # noqa: BLE001 (the state check fails closed)
+            logger.warning(
+                "provisioning_state_lookup_failed",
+                tenant_id=tenant_id,
+                error_type=type(exc).__name__,
+            )
+            return _membership_unavailable()
+        if state == "archived":
+            logger.info("provisioning_state_refused", tenant_id=tenant_id, state=state)
+            return _forbidden(WORKSPACE_ARCHIVED)
+        if state == "suspended" and not _is_service_account_token(
+            claims, self.settings.OPS_CENTER_SERVICE_CLIENT_IDS
+        ):
+            logger.info("provisioning_state_refused", tenant_id=tenant_id, state=state)
+            return _forbidden(WORKSPACE_SUSPENDED)
+        return None
+
     async def _page_member(self, claims: dict[str, Any]) -> bool | None:
         """Active-membership check for a page-client token.
 
@@ -1130,8 +1186,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 # flag, so an org removal ('ended_claim') or an admin's suspend
                 # or revoke ends the PAT with it. A PAT carries no org claim to
                 # check, so its membership row is the authority.
+                #
+                # Contract D P4: the same holds while PROVISIONING_ENABLED is on,
+                # so Ops-Center's member removal ('removed') ends the PAT too.
                 requires_member = self.settings.MEMBERSHIP_GATE_ENFORCED or (
-                    bool(self.settings.OPS_CENTER_ORG_ID_CLAIM)
+                    bool(
+                        self.settings.OPS_CENTER_ORG_ID_CLAIM
+                        or self.settings.PROVISIONING_ENABLED
+                    )
                     and await _is_org_tenant(
                         db, str(data["tenant_id"]), str(data["user_uc_uid"]), self.settings
                     )

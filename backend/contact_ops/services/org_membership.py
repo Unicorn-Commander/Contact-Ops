@@ -12,7 +12,8 @@ admission. The rules (GATE-327 A, #46's authority_at watermark, migration
     active admin is skipped;
   * a ``suspended`` or ``revoked`` row is a Contact-Ops admin's decision and is
     never lifted here;
-  * a row the org-claim check ended (``ended_claim``) is re-activated only when
+  * a row the org-claim check ended (``ended_claim``) or Ops-Center's member
+    removal ended (``removed``, migration 0059) is re-activated only when
     ``at`` is later than its ``authority_at`` (or, for a row ended before 0057,
     its ``claim_ended_at``), so an answer read before the end cannot undo it.
 
@@ -214,7 +215,7 @@ async def admit_member(
                         {"u": uc_uid, "t": tenant_id, "role": role, "at": at},
                     )
                     change = "role_changed"
-        elif status == "ended_claim":
+        elif status in ("ended_claim", "removed"):
             # No known end time is no proof the answer is newer: refuse.
             watermark = authority_at if authority_at is not None else ended_at
             if watermark is not None and at > watermark:
