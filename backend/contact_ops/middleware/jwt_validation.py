@@ -516,32 +516,39 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
 
         return claims
 
-    def _is_human_app_token(self, claims: dict[str, Any]) -> bool:
-        """True for a person's own Keycloak access token from the page or app clients.
+    def _org_claim_token_kind(self, claims: dict[str, Any]) -> str:
+        """Classify an accepted Keycloak token for the org-claim check (R2-3).
 
-        Agent tokens (an ``act`` chain) and service-account tokens are not a
-        person's sign-in and carry no Ops-Center org claim; PAT and Brigade
-        claims never carry the Keycloak issuer. None of them is checked.
+        ``"service"``: a service account by token facts alone (GATE-299,
+        :func:`_is_service_account_token`), an agent's own client-credentials
+        token included; not checked. ``"person"``: every other typed access
+        token, whatever its azp (an unlisted azp is only warned about while
+        ``TENANT_CLAIM_AZP_ENFORCE`` is off) and with or without an ``act``
+        chain (a token exchanged to act for a person is that person's).
+        ``"unclassifiable"``: no Keycloak issuer, no ``typ == "Bearer"``, or a
+        client-credentials marker (``client_id`` / ``clientId``) whose facts
+        fail; on an org tenant it is refused and never ends a membership.
         """
-        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
-            return False
-        if claims.get("typ") != BEARER_TYP or "act" in claims:
-            return False
         if _is_service_account_token(claims, self.settings.OPS_CENTER_SERVICE_CLIENT_IDS):
-            return False
-        clients = set(self.settings.KEYCLOAK_PAGE_CLIENT_IDS) | set(
-            self.settings.TENANT_CLAIM_ALLOWED_AZP
-        )
-        return claims.get("azp") in clients
+            return "service"
+        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
+            return "unclassifiable"
+        if claims.get("typ") != BEARER_TYP:
+            return "unclassifiable"
+        if "client_id" in claims or "clientId" in claims:
+            return "unclassifiable"
+        return "person"
 
     async def _check_ops_center_org(self, claims: dict[str, Any]) -> None:
         """GATE-198 (b): an org tenant answers only to a token naming its org.
 
-        DORMANT while ``OPS_CENTER_ORG_ID_CLAIM`` is unset, and only for
-        :meth:`_is_human_app_token` tokens. One indexed read of the tenant's
-        ``ops_center_org_id`` and the caller's membership row; a tenant with no
-        org id (personal, legacy) passes untouched. For an org tenant:
+        DORMANT while ``OPS_CENTER_ORG_ID_CLAIM`` is unset. Service tokens
+        (:meth:`_org_claim_token_kind`) are not checked; every person token is.
+        One indexed read of the tenant's ``ops_center_org_id`` and the caller's
+        membership row; a tenant with no org id (personal, legacy) passes
+        untouched. For an org tenant:
 
+          * a token that cannot be classified safely: refuse only (fail closed);
           * claim equals the org id: pass;
           * claim names ANOTHER org: refuse (403) and end an active membership
             (``ended_claim``, with time and reason). Onboarding re-activates it
@@ -556,7 +563,10 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         already runs with it. A lookup failure refuses with 503, never passes.
         """
         claim_name = self.settings.OPS_CENTER_ORG_ID_CLAIM
-        if not claim_name or not self._is_human_app_token(claims):
+        if not claim_name:
+            return
+        kind = self._org_claim_token_kind(claims)
+        if kind == "service":
             return
         uc_uid = str(claims.get("uc_uid") or "")
         tenant_id = str(claims.get("tenant_id") or "")
@@ -584,6 +594,15 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 if row is None or row[0] is None:
                     return
                 org_id = uuid.UUID(str(row[0]))
+                if kind != "person":
+                    logger.warning(
+                        "ops_center_org_claim_token_unclassifiable",
+                        uc_uid=uc_uid,
+                        tenant_id=tenant_id,
+                        azp=claims.get("azp"),
+                        typ=claims.get("typ"),
+                    )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
                 claimed = _org_id_claim(claims.get(claim_name))
                 if claimed is None:
                     _warn_org_claim_absent(uc_uid, tenant_id)

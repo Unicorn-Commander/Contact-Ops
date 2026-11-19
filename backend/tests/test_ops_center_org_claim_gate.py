@@ -15,8 +15,11 @@ must carry that claim with exactly the tenant's org id:
   * an ``ended_claim`` member with a valid claim re-joins through onboarding
     (migration 0056), while an admin's ``suspended`` / ``revoked`` stands.
 
-Personal tenants, agent (``act``) and service-account tokens, the onboard and
-switch paths, and every request while the claim name is unset are unchanged.
+Every person token is checked, whatever its azp and with or without an
+``act`` chain; a token shape that cannot be classified fails closed. Personal
+tenants, service-account tokens (told apart by token facts only, GATE-299),
+the onboard and switch paths, and every request while the claim name is unset
+are unchanged.
 
 The real middleware runs against the real schema (scratch DB, rolled back);
 only the JWKS fetch and the audit write are replaced. Every identity and org
@@ -274,15 +277,88 @@ async def test_personal_tenant_token_is_unaffected(gate):
 
 
 # ---------------------------------------------------------------------------
-# which tokens are checked: human access tokens of the page / app clients only
+# which tokens are checked: every person token; service accounts by facts only
 # ---------------------------------------------------------------------------
 
 
-async def test_agent_token_is_not_checked(gate):
+async def test_agent_service_token_is_not_checked(gate):
+    """An agent's own client-credentials token (R2-1's facts) stays exempt."""
     t = await _org(gate.db, UC_A, ORG_A)
-    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
-                     act={"sub": "agent:fixture"})
+    token = _service_token(gate, t, act={"sub": "agent:fixture"})
     assert (await gate.call(token)).status_code == 200
+
+
+async def test_token_acting_for_a_person_is_checked(gate):
+    """R2-3: an exchanged token (sub = the person, act = the agent) is the person's."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    ok = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp", sid="s1",
+                  act={"sub": "agent:fixture"}, **{CLAIM: ORG_A})
+    assert (await gate.call(ok)).status_code == 200
+    gone = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="contact-ops-mcp", sid="s2",
+                    act={"sub": "agent:fixture"}, **{CLAIM: ORG_B})
+    assert _refused(await gate.call(gone))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+
+
+async def test_unlisted_client_human_token_is_checked(gate, monkeypatch):
+    """R2-3: azp outside the allow-list is only warned about while not enforced,
+    so the org check must still run for it."""
+    monkeypatch.setattr(gate.settings, "TENANT_CLAIM_AZP_ENFORCE", False, raising=False)
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    ok = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="fixture-unlisted", **{CLAIM: ORG_A})
+    assert (await gate.call(ok)).status_code == 200
+    assert _refused(await gate.call(
+        gate.tok(UC_A, t, aud="contact-ops-mcp", azp="fixture-unlisted")
+    ))
+    gone = gate.tok(UC_A2, t, aud="contact-ops-mcp", azp="fixture-unlisted", **{CLAIM: ORG_B})
+    assert _refused(await gate.call(gone))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+
+
+async def test_person_session_through_a_service_client_is_checked(gate, monkeypatch):
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_SERVICE_CLIENT_IDS",
+                        ["fixture-sync"], raising=False)
+    t = await _org(gate.db, UC_A, ORG_A)
+    person = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="fixture-sync",
+                      sid="fixture-session")
+    assert _refused(await gate.call(person))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"typ": None},  # untyped: cannot tell an access token from anything else
+        {"client_id": "contact-ops-mcp"},  # client-credentials marker, facts fail
+        {"clientId": "fixture-other"},
+    ],
+)
+async def test_unclassifiable_token_fails_closed_without_touching_rows(gate, extra):
+    """R2-3: a shape that is neither a person's nor a service account's refuses,
+    even with the right org claim, and never ends a membership."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    before = await _member(gate.db, UC_A, t)
+    for org in (ORG_A, ORG_B):
+        token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                         **{CLAIM: org, **extra})
+        assert _refused(await gate.call(token))
+    assert await _member(gate.db, UC_A, t) == before
+
+
+async def test_every_token_shape_is_dormant_while_the_claim_name_is_unset(gate, monkeypatch):
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
+    t = await _org(gate.db, UC_A, ORG_A)
+    for extra in (
+        {"azp": "fixture-unlisted"},
+        {"act": {"sub": "agent:fixture"}},
+        {"typ": None},
+        {"client_id": "contact-ops-mcp"},
+    ):
+        token = gate.tok(UC_A, t, **{"aud": "contact-ops-mcp", "azp": "contact-ops-mcp",
+                                     CLAIM: ORG_B, **extra})
+        assert (await gate.call(token)).status_code == 200
+    assert (await _member(gate.db, UC_A, t))[0] == "active"
 
 
 def _service_token(gate: Any, tenant_id: str, **extra: Any) -> str:
