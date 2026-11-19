@@ -597,10 +597,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
 
         With the claim matching, an active row's role follows the Ops-Center
         role claim (GATE-198 c) when one is configured and present, and only
-        from a token issued after the row's ``authority_at`` (R4-2, 0057); the
-        update commits before the role read in :meth:`_validate`, so this very
-        request already runs with it. An older or undated token runs on the
-        row's current role and changes nothing. A lookup failure refuses with 503, never passes.
+        from a token issued after the row's ``authority_at`` (R4-2, 0057),
+        which such a token stamps even when it only confirms the current role
+        (R5-2); the update commits before the role read in :meth:`_validate`,
+        so this very request already runs with it. An older or undated token
+        runs on the row's current role and changes nothing. A lookup failure
+        refuses with 503, never passes.
 
         Returns True when a person token passed the check on an ORG tenant (its
         role then comes from the membership alone, R2-4), False otherwise.
@@ -741,46 +743,74 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 # and its event commit together; a failure rolls both back and
                 # refuses with 503 below rather than run on the stale role.
                 #
-                # R4-2 (0057): only a token issued AFTER the row's last
-                # authority (authority_at) may change the role, and the change
-                # is dated by that token's iat. An older token, or one with no
-                # numeric iat, neither promotes nor demotes: the request runs
-                # on the row's CURRENT role, read after this check.
+                # R4-2 / R5-2 (0057): only a token issued AFTER the row's
+                # authority_at may act on the role, and acting stamps
+                # authority_at = iat, whether the role changes or is only
+                # CONFIRMED: a newer same-role token is newer authority, so an
+                # older token replayed after it can no longer reverse it. A
+                # token that loses (older, same second, or no numeric iat)
+                # neither promotes nor demotes: the request runs on the row's
+                # CURRENT role, read after this check. The read above skips
+                # the write for a token already stamped, so this is one
+                # conditional UPDATE per newer token, not one per request.
                 role = ops_center_membership_role(claims, self.settings)
-                if role is None or role == row[2]:
+                if role is None:
                     pass
                 elif issued_at is None:
-                    logger.warning(
-                        "ops_center_role_claim_undated",
-                        uc_uid=uc_uid,
-                        tenant_id=tenant_id,
-                        role=row[2],
-                    )
+                    if role != row[2]:
+                        logger.warning(
+                            "ops_center_role_claim_undated",
+                            uc_uid=uc_uid,
+                            tenant_id=tenant_id,
+                            role=row[2],
+                        )
+                elif row[3] is not None and row[3] >= issued_at:
+                    if role != row[2]:
+                        logger.warning(
+                            "ops_center_role_claim_stale",
+                            uc_uid=uc_uid,
+                            tenant_id=tenant_id,
+                            role=row[2],
+                            claimed_role=role,
+                        )
                 else:
                     try:
-                        result = await db.execute(
-                            text(
-                                """
-                                UPDATE user_tenant_membership
-                                SET role = :role, authority_at = :iat, updated_at = now()
-                                WHERE user_uc_uid = :u
-                                  AND tenant_id = CAST(:t AS uuid)
-                                  AND status = 'active'
-                                  AND role <> :role
-                                  AND (authority_at IS NULL OR authority_at < :iat)
-                                """
-                            ),
-                            {"u": uc_uid, "t": tenant_id, "role": role, "iat": issued_at},
-                        )
-                        if not getattr(result, "rowcount", 0):
-                            logger.warning(
-                                "ops_center_role_claim_stale",
-                                uc_uid=uc_uid,
-                                tenant_id=tenant_id,
-                                role=row[2],
-                                claimed_role=role,
+                        # The subquery locks the row and reads the role it replaces,
+                        # so the event names the true previous role even when
+                        # another request changed it since the read above.
+                        changed = (
+                            await db.execute(
+                                text(
+                                    """
+                                    UPDATE user_tenant_membership m
+                                    SET role = :role, authority_at = :iat, updated_at = now()
+                                    FROM (
+                                        SELECT user_uc_uid, tenant_id, role
+                                        FROM user_tenant_membership
+                                        WHERE user_uc_uid = :u
+                                          AND tenant_id = CAST(:t AS uuid)
+                                        FOR UPDATE
+                                    ) prev
+                                    WHERE m.user_uc_uid = prev.user_uc_uid
+                                      AND m.tenant_id = prev.tenant_id
+                                      AND m.status = 'active'
+                                      AND (m.authority_at IS NULL OR m.authority_at < :iat)
+                                    RETURNING prev.role
+                                    """
+                                ),
+                                {"u": uc_uid, "t": tenant_id, "role": role, "iat": issued_at},
                             )
-                        else:
+                        ).first()
+                        if changed is None:
+                            if role != row[2]:
+                                logger.warning(
+                                    "ops_center_role_claim_stale",
+                                    uc_uid=uc_uid,
+                                    tenant_id=tenant_id,
+                                    role=row[2],
+                                    claimed_role=role,
+                                )
+                        elif changed[0] != role:
                             await _insert_membership_event(
                                 db,
                                 claims=claims,
@@ -790,7 +820,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                                 payload={
                                     "user_uc_uid": uc_uid,
                                     "role": role,
-                                    "previous_role": row[2],
+                                    "previous_role": changed[0],
                                     "source": "ops_center_role_claim",
                                     "token_issued_at": issued_at.isoformat(),
                                 },
@@ -799,7 +829,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                                 "ops_center_role_synced",
                                 uc_uid=uc_uid,
                                 tenant_id=tenant_id,
-                                previous_role=row[2],
+                                previous_role=changed[0],
                                 role=role,
                             )
                         await db.commit()

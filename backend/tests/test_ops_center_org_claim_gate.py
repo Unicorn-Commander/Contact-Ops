@@ -758,6 +758,87 @@ async def test_replayed_older_owner_token_cannot_reverse_a_demotion(gate):
     assert await gate.events() == events
 
 
+async def test_same_role_confirmation_stamps_authority_so_an_older_demotion_loses(gate):
+    """R5-2 (codex 36690208 P2): owner t1, member t2, owner t3. t3 names the
+    row's current role, yet it is newer authority: it stamps authority_at = t3
+    (no role change, no event). Replaying t2 then does NOT demote."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "member")
+    now = int(time.time())
+    owner_t1 = gate.tok(UC_A, t, iat=now - 30, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"})
+    member_t2 = gate.tok(UC_A, t, iat=now - 20, **{CLAIM: ORG_A, ROLE_CLAIM: "member"})
+    owner_t3 = gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "owner"})
+    assert (await gate.call(owner_t1)).status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    events = await gate.events()
+
+    assert (await gate.call(owner_t3)).status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    assert await _authority_at(gate.db, UC_A, t) == now - 10
+    assert await gate.events() == events
+
+    for path, body in (("/api/persons", None), ("/mcp", LIST_PEOPLE)):
+        resp = await gate.call(member_t2, path=path, method="POST" if body else "GET",
+                               body=body)
+        assert resp.status_code == 200
+        assert _effective_role(gate) == "ADMIN"
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    assert await _authority_at(gate.db, UC_A, t) == now - 10
+    assert await gate.events() == events
+
+
+async def test_unstamped_0056_row_is_stamped_by_a_confirmation(gate):
+    """R5-2: a row joined before 0057 (the 4-arg DEFINER) has NULL
+    authority_at. The first dated token acts on it; a same-role token stamps
+    it, after which an older demoting token loses."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    assert await _authority_at(gate.db, UC_A, t) is None
+    now = int(time.time())
+    assert (await gate.call(
+        gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "admin"})
+    )).status_code == 200
+    assert await _authority_at(gate.db, UC_A, t) == now - 10
+    assert (await gate.call(
+        gate.tok(UC_A, t, iat=now - 20, **{CLAIM: ORG_A, ROLE_CLAIM: "member"})
+    )).status_code == 200
+    assert (await _member(gate.db, UC_A, t))[:2] == ("active", "admin")
+    assert _effective_role(gate) == "ADMIN"
+    assert await gate.events() == []
+
+
+async def test_confirmation_writes_once_per_newer_token_not_per_request(gate):
+    """The same-role stamp is one conditional UPDATE per NEWER token: the row
+    version (xmin) moves on the first request with t2 and never again for t2,
+    nor for an older, same-second, undated or role-less token."""
+    t = await _org_as(gate.db, UC_A, ORG_A, "admin")
+    now = int(time.time())
+
+    async def version() -> str:
+        return str((await gate.db.execute(
+            text(
+                "SELECT xmin::text FROM user_tenant_membership "
+                "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+            ),
+            {"u": UC_A, "t": t},
+        )).scalar())
+
+    start = await version()
+    t2 = gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "admin"})
+    assert (await gate.call(t2)).status_code == 200
+    stamped = await version()
+    assert stamped != start
+    for token in (
+        t2,
+        t2,
+        gate.tok(UC_A, t, iat=now - 10, **{CLAIM: ORG_A, ROLE_CLAIM: "admin"}),
+        gate.tok(UC_A, t, iat=now - 20, **{CLAIM: ORG_A, ROLE_CLAIM: "admin"}),
+        gate.tok(UC_A, t, iat=None, **{CLAIM: ORG_A, ROLE_CLAIM: "admin"}),
+        gate.tok(UC_A, t, iat=now - 5, **{CLAIM: ORG_A}),
+    ):
+        assert (await gate.call(token)).status_code == 200
+        assert await version() == stamped
+    assert await _authority_at(gate.db, UC_A, t) == now - 10
+
+
 async def test_older_member_token_cannot_reverse_a_promotion(gate):
     t = await _org_as(gate.db, UC_A, ORG_A, "member")
     now = int(time.time())
