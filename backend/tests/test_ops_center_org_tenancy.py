@@ -473,6 +473,55 @@ async def test_onboard_second_org_user_joins_and_replay_is_idempotent(org_onboar
     assert len(ctx.kc_calls) == 2, "the steady-state replay makes no Keycloak write"
 
 
+async def _set_status(db: AsyncSession, uc_uid: str, tenant_id: Any, status: str) -> None:
+    await db.execute(
+        text(
+            "UPDATE user_tenant_membership SET status = :s "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"s": status, "u": uc_uid, "t": str(tenant_id)},
+    )
+    # Release the savepoint: onboard's own rollback must not undo the fixture.
+    await db.commit()
+
+
+async def _status(db: AsyncSession, uc_uid: str, tenant_id: Any) -> str | None:
+    return (await db.execute(
+        text(
+            "SELECT status FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": str(tenant_id)},
+    )).scalar()
+
+
+async def test_onboard_reactivates_a_membership_the_claim_check_ended(org_onboarding):
+    """GATE-198 (b): 'ended_claim' (0056) re-joins once the claim names the org again."""
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    await _set_status(ctx.db, UC_A2, first.tenant_id, "ended_claim")
+
+    back = await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert back.tenant_id == first.tenant_id
+    assert await _status(ctx.db, UC_A2, first.tenant_id) == "active"
+
+
+@pytest.mark.parametrize("admin_status", ["suspended", "revoked"])
+async def test_onboard_keeps_refusing_an_admin_ended_membership(org_onboarding, admin_status):
+    from fastapi import HTTPException
+
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    await _set_status(ctx.db, UC_A2, first.tenant_id, admin_status)
+
+    with pytest.raises(HTTPException) as ei:
+        await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert ei.value.status_code == 403 and ei.value.detail == "NOT_A_MEMBER"
+    assert await _status(ctx.db, UC_A2, first.tenant_id) == admin_status
+
+
 async def test_onboard_two_orgs_get_two_tenants(org_onboarding):
     ctx = org_onboarding
     a = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))

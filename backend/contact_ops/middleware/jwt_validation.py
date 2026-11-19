@@ -32,6 +32,7 @@ from contact_ops.core.database import (
     _user_is_active_member,
     async_session_maker,
     bind_session_context,
+    get_audit_db_context,
 )
 from contact_ops.oauth_discovery import mcp_unauthorized_response
 from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt
@@ -51,6 +52,23 @@ ONBOARD_PATH = "/api/auth/onboard"
 # (api/auth.py), so a member removed from the workspace their token still
 # names can move to one they belong to. Only POST, only this exact path.
 SWITCH_WORKSPACE_PATH = "/api/auth/switch-workspace"
+
+# GATE-198 (b): the org-claim check refuses with the onboarding wording.
+NOT_A_MEMBER = "NOT_A_MEMBER"
+# Recorded on user_tenant_membership.claim_ended_reason (migration 0056).
+ORG_CLAIM_MISMATCH_REASON = "ops_center_org_claim_mismatch"
+# An absent org claim is logged once per user per hour: loud, never a flood.
+_ORG_CLAIM_ABSENT_LOG_INTERVAL = 3600.0
+_ORG_CLAIM_ABSENT_LOG_MAX_USERS = 10_000
+_ORG_CLAIM_ABSENT_LOGGED: dict[str, float] = {}
+
+
+class _RequestRefusedError(Exception):
+    """Raised inside token validation to answer with ``response`` instead of 401."""
+
+    def __init__(self, response: Response) -> None:
+        super().__init__("request refused")
+        self.response = response
 
 _HUMAN_ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
@@ -210,6 +228,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             request.url.path == ONBOARD_PATH and request.method == "POST"
         )
 
+        # Onboarding and switch-workspace authorize from membership themselves,
+        # so the page-member and org-claim checks leave them alone.
+        authorizes_itself = allow_missing_tenant or (
+            request.method == "POST" and request.url.path == SWITCH_WORKSPACE_PATH
+        )
+
         pat_error: str | None = None
         if token.startswith("co_pat_"):
             claims, pat_error, pat_id = await self._validate_pat(token)
@@ -222,7 +246,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             if pat_id is not None:
                 asyncio.create_task(self._mark_pat_used(pat_id))
         else:
-            claims = await self._validate(token, allow_missing_tenant=allow_missing_tenant)
+            try:
+                claims = await self._validate(
+                    token,
+                    allow_missing_tenant=allow_missing_tenant,
+                    org_claim_check=not authorizes_itself,
+                )
+            except _RequestRefusedError as refused:
+                return refused.response
             if claims is None:
                 claims = await self._validate_brigade(token)
         if claims is None:
@@ -236,9 +267,6 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # membership, regardless of MEMBERSHIP_GATE_ENFORCED: the page reaches
         # its own tenant and nothing else. Onboarding and switch-workspace
         # authorize from membership themselves, so they are exempt here.
-        authorizes_itself = allow_missing_tenant or (
-            request.method == "POST" and request.url.path == SWITCH_WORKSPACE_PATH
-        )
         if (
             self._is_page_client_token(claims)
             and claims.get("tenant_id")
@@ -284,7 +312,11 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         return token or None
 
     async def _validate(
-        self, token: str, *, allow_missing_tenant: bool = False
+        self,
+        token: str,
+        *,
+        allow_missing_tenant: bool = False,
+        org_claim_check: bool = True,
     ) -> dict[str, Any] | None:
         """Validate a Keycloak JWT.
 
@@ -294,6 +326,10 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         ELSE still runs and still fails closed: signature, issuer, audience,
         exp/nbf/iat, the alg-confusion guard, JWKS kid, the azp allow-list, and
         the uc_uid=sub pin. A non-Keycloak token can never provision a workspace.
+
+        ``org_claim_check`` (False only for the onboard and switch paths) runs
+        the Ops-Center org-claim check (GATE-198 b); a refusal there raises
+        ``_RequestRefusedError`` carrying the 403 / 503 answer.
         """
         try:
             from jose import jwt
@@ -461,6 +497,11 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             )
             return None
 
+        # GATE-198 (b): an org tenant needs the token's org claim on EVERY
+        # request, before the role read below and before any route or tool.
+        if org_claim_check and claims.get("tenant_id"):
+            await self._check_ops_center_org(claims)
+
         # Human Keycloak roles are the higher of the realm role and the active
         # membership role for this exact workspace. The membership gate still
         # runs at the downstream tenant/tool set-points; this lookup only adds
@@ -473,6 +514,126 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 _append_effective_human_role(claims, membership_role)
 
         return claims
+
+    def _is_human_app_token(self, claims: dict[str, Any]) -> bool:
+        """True for a person's own Keycloak access token from the page or app clients.
+
+        Agent tokens (an ``act`` chain) and service-account tokens are not a
+        person's sign-in and carry no Ops-Center org claim; PAT and Brigade
+        claims never carry the Keycloak issuer. None of them is checked.
+        """
+        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
+            return False
+        if claims.get("typ") != BEARER_TYP or "act" in claims:
+            return False
+        if str(claims.get("preferred_username") or "").startswith("service-account-"):
+            return False
+        clients = set(self.settings.KEYCLOAK_PAGE_CLIENT_IDS) | set(
+            self.settings.TENANT_CLAIM_ALLOWED_AZP
+        )
+        return claims.get("azp") in clients
+
+    async def _check_ops_center_org(self, claims: dict[str, Any]) -> None:
+        """GATE-198 (b): an org tenant answers only to a token naming its org.
+
+        DORMANT while ``OPS_CENTER_ORG_ID_CLAIM`` is unset, and only for
+        :meth:`_is_human_app_token` tokens. One indexed read of the tenant's
+        ``ops_center_org_id`` and the caller's membership row; a tenant with no
+        org id (personal, legacy) passes untouched. For an org tenant:
+
+          * claim equals the org id: pass;
+          * claim names ANOTHER org: refuse (403) and end an active membership
+            (``ended_claim``, with time and reason). Onboarding re-activates it
+            once the claim names this org again (migration 0056);
+          * claim absent or not a UUID: refuse only. The row is NOT touched: a
+            misconfigured mapper drops the claim for everyone, and that must
+            never revoke a whole org. Logged once per user per hour.
+
+        A lookup failure refuses with 503 (retryable), never passes.
+        """
+        claim_name = self.settings.OPS_CENTER_ORG_ID_CLAIM
+        if not claim_name or not self._is_human_app_token(claims):
+            return
+        uc_uid = str(claims.get("uc_uid") or "")
+        tenant_id = str(claims.get("tenant_id") or "")
+        try:
+            uuid.UUID(tenant_id)
+        except ValueError:
+            return  # not a workspace id; every downstream set-point refuses it
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, tenant_id, uc_uid, self.settings)
+                row = (
+                    await db.execute(
+                        text(
+                            """
+                            SELECT t.ops_center_org_id, m.status, m.role
+                            FROM tenants t
+                            LEFT JOIN user_tenant_membership m
+                              ON m.tenant_id = t.id AND m.user_uc_uid = :u
+                            WHERE t.id = CAST(:t AS uuid)
+                            """
+                        ),
+                        {"u": uc_uid, "t": tenant_id},
+                    )
+                ).first()
+                if row is None or row[0] is None:
+                    return
+                org_id = uuid.UUID(str(row[0]))
+                claimed = _org_id_claim(claims.get(claim_name))
+                if claimed is None:
+                    _warn_org_claim_absent(uc_uid, tenant_id)
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                if claimed != org_id:
+                    ended = False
+                    if row[1] == "active":
+                        result = await db.execute(
+                            text(
+                                """
+                                UPDATE user_tenant_membership
+                                SET status = 'ended_claim',
+                                    claim_ended_at = now(),
+                                    claim_ended_reason = :reason,
+                                    updated_at = now()
+                                WHERE user_uc_uid = :u
+                                  AND tenant_id = CAST(:t AS uuid)
+                                  AND status = 'active'
+                                """
+                            ),
+                            {"u": uc_uid, "t": tenant_id, "reason": ORG_CLAIM_MISMATCH_REASON},
+                        )
+                        await db.commit()
+                        ended = bool(getattr(result, "rowcount", 0))
+                    logger.warning(
+                        "ops_center_org_claim_mismatch",
+                        uc_uid=uc_uid,
+                        tenant_id=tenant_id,
+                        membership_ended=ended,
+                    )
+                    if ended:
+                        await _emit_membership_event(
+                            claims=claims,
+                            uc_uid=uc_uid,
+                            tenant_id=tenant_id,
+                            event_type="tenant.membership_ended",
+                            payload={
+                                "user_uc_uid": uc_uid,
+                                "status": "ended_claim",
+                                "reason": ORG_CLAIM_MISMATCH_REASON,
+                                "ops_center_org_id": str(org_id),
+                            },
+                        )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+        except _RequestRefusedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 (the org-claim check fails closed)
+            logger.warning(
+                "ops_center_org_claim_check_failed",
+                uc_uid=uc_uid,
+                tenant_id=tenant_id,
+                error_type=type(exc).__name__,
+            )
+            raise _RequestRefusedError(_membership_unavailable()) from exc
 
     def _is_org_lookup_token(self, claims: dict[str, Any]) -> bool:
         lookup_audience = self.settings.ORG_LOOKUP_AUDIENCE
@@ -868,6 +1029,99 @@ def _root_subject(claims: dict[str, Any]) -> str:
 
 
 BEARER_TYP = "Bearer"
+
+
+def _org_id_claim(raw: Any) -> uuid.UUID | None:
+    """The token's Ops-Center org id, or None when absent, empty or not a UUID."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        return None
+
+
+def _warn_org_claim_absent(uc_uid: str, tenant_id: str) -> None:
+    """One structured warning per user per hour; never any token content."""
+    now = time.monotonic()
+    last = _ORG_CLAIM_ABSENT_LOGGED.get(uc_uid)
+    if last is not None and now - last < _ORG_CLAIM_ABSENT_LOG_INTERVAL:
+        return
+    if len(_ORG_CLAIM_ABSENT_LOGGED) >= _ORG_CLAIM_ABSENT_LOG_MAX_USERS:
+        _ORG_CLAIM_ABSENT_LOGGED.clear()
+    _ORG_CLAIM_ABSENT_LOGGED[uc_uid] = now
+    logger.warning(
+        "ops_center_org_claim_absent",
+        uc_uid=uc_uid,
+        tenant_id=tenant_id,
+        note=(
+            "A human token for an org tenant carries no valid Ops-Center org "
+            "claim; the request is refused and the membership left as is. "
+            "If this repeats for many users, check the Keycloak claim mapper."
+        ),
+    )
+
+
+async def _emit_membership_event(
+    *,
+    claims: dict[str, Any],
+    uc_uid: str,
+    tenant_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """Write a membership-change ``action_event`` via the audit role (best-effort).
+
+    Mirrors ``api.auth._emit_onboard_audit_event``: tenant-bound audit session,
+    aggregate is the tenant. A failure is logged and never changes the answer.
+    """
+    try:
+        payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        async with get_audit_db_context(tenant_id=tenant_id, uc_uid=uc_uid) as db:
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO action_event (
+                        event_type, event_version,
+                        tenant_id, aggregate_type, aggregate_id,
+                        payload, actor, actor_type,
+                        human_authority,
+                        evidence, status,
+                        content_hash
+                    ) VALUES (
+                        :event_type, 1,
+                        CAST(:tenant_id AS uuid), 'tenant'::entity_kind,
+                        CAST(:tenant_id AS uuid),
+                        CAST(:payload AS jsonb), CAST(:actor AS jsonb), 'human'::actor_type,
+                        CAST(:human_authority AS uuid),
+                        CAST(:evidence AS jsonb), 'applied'::event_status,
+                        :content_hash
+                    )
+                    """
+                ),
+                {
+                    "event_type": event_type,
+                    "tenant_id": tenant_id,
+                    "payload": payload_json,
+                    "actor": json.dumps(
+                        _build_actor_chain(claims), sort_keys=True, separators=(",", ":")
+                    ),
+                    "human_authority": _root_subject(claims) or None,
+                    "evidence": json.dumps(
+                        {"source": "ops-center-org-claim", "client_id": claims.get("azp")},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    "content_hash": hashlib.sha256(payload_json.encode("utf-8")).digest(),
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 (audit must not change the answer)
+        logger.error(
+            "membership_audit_failed",
+            event_type=event_type,
+            tenant_id=tenant_id,
+            error_type=type(exc).__name__,
+        )
 
 
 def _audiences(claims: dict[str, Any]) -> set[str]:

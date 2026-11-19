@@ -1,0 +1,328 @@
+"""GATE-198 (b): the Ops-Center org claim is checked on EVERY org-tenant request.
+
+Before this, removing the org claim from a person's token only stopped NEW
+joins: their active ``user_tenant_membership`` row stayed, so someone who left
+the Ops-Center org kept reading and writing its contacts. Now, while
+``OPS_CENTER_ORG_ID_CLAIM`` is set, a human access token of the page or app
+clients that names an ORG tenant (``tenants.ops_center_org_id IS NOT NULL``)
+must carry that claim with exactly the tenant's org id:
+
+  * claim matches: the request runs as before;
+  * claim names ANOTHER org: 403 NOT_A_MEMBER, and the membership is ended
+    (``status = 'ended_claim'``, with the time and reason);
+  * claim ABSENT (or malformed): 403 only, the row is left alone, because a
+    misconfigured Keycloak mapper must never revoke a whole org;
+  * an ``ended_claim`` member with a valid claim re-joins through onboarding
+    (migration 0056), while an admin's ``suspended`` / ``revoked`` stands.
+
+Personal tenants, agent (``act``) and service-account tokens, the onboard and
+switch paths, and every request while the claim name is unset are unchanged.
+
+The real middleware runs against the real schema (scratch DB, rolled back);
+only the JWKS fetch and the audit write are replaced. Every identity and org
+id here is invented.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import types
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any, cast
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import Request
+from starlette.responses import Response
+
+from contact_ops.core.config import get_settings
+from contact_ops.middleware import jwt_validation
+from tests.test_mcp_oauth_discovery import make_rsa_keypair
+
+ISSUER = "https://auth.example.com/realms/uchub"
+UC_A = "a1a1a1a1-0000-4000-8000-0000000000a1"
+UC_A2 = "a2a2a2a2-0000-4000-8000-0000000000a2"
+UC_P = "c1c1c1c1-0000-4000-8000-0000000000c1"
+ORG_A = "0a0a0a0a-1111-4111-8111-0000000000aa"
+ORG_B = "0b0b0b0b-2222-4222-8222-0000000000bb"
+CLAIM = "ops_center_org_id"
+
+
+@pytest.fixture(scope="module")
+def rsa_keypair() -> dict[str, Any]:
+    return make_rsa_keypair()
+
+
+def _token(private_pem: str, sub: str, tenant_id: str, **extra: Any) -> str:
+    from jose import jwt
+
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "sub": sub,
+        "iss": ISSUER,
+        "aud": "contact-ops-app",
+        "azp": "contact-ops-app",
+        "typ": "Bearer",
+        "iat": now - 30,
+        "nbf": now - 30,
+        "exp": now + 300,
+        "tenant_id": tenant_id,
+        **extra,
+    }
+    claims = {k: v for k, v in claims.items() if v is not None}
+    return jwt.encode(claims, private_pem, algorithm="RS256", headers={"kid": "fictional-test-key"})
+
+
+def _session_factory(session: AsyncSession) -> Any:
+    @asynccontextmanager
+    async def _ctx() -> AsyncGenerator[AsyncSession, None]:
+        yield session
+
+    return cast(Any, _ctx)
+
+
+@pytest.fixture
+def gate(db_session, monkeypatch, rsa_keypair):
+    s = get_settings()
+    monkeypatch.setattr(s, "STANDALONE_MODE", False, raising=False)
+    monkeypatch.setattr(s, "KEYCLOAK_ISSUER", ISSUER, raising=False)
+    monkeypatch.setattr(s, "KEYCLOAK_AUDIENCE", "contact-ops-mcp", raising=False)
+    monkeypatch.setattr(s, "KEYCLOAK_PAGE_CLIENT_IDS", ["contact-ops-app"], raising=False)
+    monkeypatch.setattr(s, "MEMBERSHIP_GATE_ENFORCED", False, raising=False)
+    monkeypatch.setattr(s, "OPS_CENTER_ORG_ID_CLAIM", CLAIM, raising=False)
+    monkeypatch.setattr(jwt_validation, "async_session_maker", _session_factory(db_session))
+    monkeypatch.setattr(jwt_validation, "verify_brigade_jwt", lambda _token: None)
+    getattr(jwt_validation, "_ORG_CLAIM_ABSENT_LOGGED", {}).clear()
+
+    audits: list[dict[str, Any]] = []
+
+    async def _audit(**kwargs: Any) -> None:
+        audits.append(kwargs)
+
+    monkeypatch.setattr(jwt_validation, "_emit_membership_event", _audit, raising=False)
+
+    async def _refresh(mw: jwt_validation.JWTValidationMiddleware) -> None:
+        mw._jwks = {"keys": [rsa_keypair["jwk"]]}
+        mw._jwks_expires = time.time() + 300
+
+    monkeypatch.setattr(jwt_validation.JWTValidationMiddleware, "_refresh_jwks", _refresh)
+    mw = jwt_validation.JWTValidationMiddleware(app=None, settings=s)
+
+    async def call(token: str, *, path: str = "/api/persons", method: str = "GET") -> Response:
+        scope = {
+            "type": "http",
+            "method": method,
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+        }
+
+        async def call_next(_request: Request) -> Response:
+            return Response("ok", status_code=200)
+
+        return await mw.dispatch(Request(scope), call_next)
+
+    def tok(sub: str, tenant_id: str, **extra: Any) -> str:
+        return _token(rsa_keypair["private_pem"], sub, tenant_id, **extra)
+
+    return types.SimpleNamespace(db=db_session, call=call, tok=tok, audits=audits, settings=s)
+
+
+async def _org(db: AsyncSession, uc_uid: str, org_id: str) -> str:
+    row = (await db.execute(
+        text("SELECT tenant_id FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org')"),
+        {"u": uc_uid, "o": org_id},
+    )).first()
+    assert row is not None
+    return str(row[0])
+
+
+async def _member(db: AsyncSession, uc_uid: str, tenant_id: str) -> tuple[Any, ...] | None:
+    row = (await db.execute(
+        text(
+            "SELECT status, role, claim_ended_at IS NOT NULL, claim_ended_reason "
+            "FROM user_tenant_membership WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id},
+    )).first()
+    return tuple(row) if row is not None else None
+
+
+def _refused(resp: Response) -> bool:
+    return resp.status_code == 403 and json.loads(bytes(resp.body))["detail"] == "NOT_A_MEMBER"
+
+
+# ---------------------------------------------------------------------------
+# the rule
+# ---------------------------------------------------------------------------
+
+
+async def test_member_with_matching_claim_works(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A}))
+    assert resp.status_code == 200
+    assert (await _member(gate.db, UC_A, t))[0] == "active"
+
+
+async def test_claim_naming_another_org_is_refused_and_ends_the_membership(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    resp = await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B}))
+    assert _refused(resp)
+    status, role, ended, reason = await _member(gate.db, UC_A2, t)
+    assert (status, role, ended) == ("ended_claim", "member", True)
+    assert reason == "ops_center_org_claim_mismatch"
+    assert [a["event_type"] for a in gate.audits] == ["tenant.membership_ended"]
+    # The other member is untouched.
+    assert (await _member(gate.db, UC_A, t))[0] == "active"
+
+
+async def test_absent_claim_is_refused_and_the_row_is_unchanged(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    before = await _member(gate.db, UC_A, t)
+    resp = await gate.call(gate.tok(UC_A, t))
+    assert _refused(resp)
+    assert await _member(gate.db, UC_A, t) == before
+    assert gate.audits == []
+
+
+async def test_malformed_claim_is_treated_as_absent(gate):
+    """A mapper emitting a name instead of an id must not end every membership."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    before = await _member(gate.db, UC_A, t)
+    assert _refused(await gate.call(gate.tok(UC_A, t, **{CLAIM: "Northwind Fixture Co"})))
+    assert await _member(gate.db, UC_A, t) == before
+
+
+async def test_absent_claim_warns_once_per_user_per_hour(gate, monkeypatch):
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    class _Log:
+        def warning(self, event: str, **kw: Any) -> None:
+            events.append((event, kw))
+
+        def __getattr__(self, _name: str) -> Any:
+            return lambda *_a, **_k: None
+
+    monkeypatch.setattr(jwt_validation, "logger", _Log())
+    t = await _org(gate.db, UC_A, ORG_A)
+    token = gate.tok(UC_A, t)
+    for _ in range(3):
+        assert _refused(await gate.call(token))
+    absent = [kw for e, kw in events if e == "ops_center_org_claim_absent"]
+    assert len(absent) == 1
+    assert token not in json.dumps(absent)
+    assert absent[0]["uc_uid"] == UC_A and absent[0]["tenant_id"] == t
+
+
+async def test_ended_claim_member_rejoins_through_onboarding(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
+
+    assert await _org(gate.db, UC_A2, ORG_A) == t
+    assert (await _member(gate.db, UC_A2, t))[0] == "active"
+    assert (await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_A}))).status_code == 200
+
+
+@pytest.mark.parametrize("admin_status", ["suspended", "revoked"])
+async def test_admin_suspended_member_with_valid_claim_stays_refused(gate, admin_status):
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    await gate.db.execute(
+        text(
+            "UPDATE user_tenant_membership SET status = :s "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"s": admin_status, "u": UC_A2, "t": t},
+    )
+    row = (await gate.db.execute(
+        text("SELECT tenant_id FROM provision_org_workspace(:u, CAST(:o AS uuid), '')"),
+        {"u": UC_A2, "o": ORG_A},
+    )).first()
+    assert row is None, "an admin's decision stands against a valid claim"
+    assert (await _member(gate.db, UC_A2, t))[0] == admin_status
+    # A mismatching claim never overwrites an admin status either.
+    assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
+    assert (await _member(gate.db, UC_A2, t))[0] == admin_status
+
+
+async def test_dormant_while_the_claim_name_is_unset(gate, monkeypatch):
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    assert (await gate.call(gate.tok(UC_A, t))).status_code == 200
+    assert (await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B}))).status_code == 200
+    assert (await _member(gate.db, UC_A2, t))[0] == "active"
+
+
+async def test_personal_tenant_token_is_unaffected(gate):
+    personal = str((await gate.db.execute(
+        text("SELECT provision_personal_workspace(:u, 'fixture', 'REMOVED')"),
+        {"u": UC_P},
+    )).scalar())
+    assert (await gate.call(gate.tok(UC_P, personal))).status_code == 200
+    assert (await gate.call(gate.tok(UC_P, personal, **{CLAIM: ORG_B}))).status_code == 200
+    assert (await _member(gate.db, UC_P, personal))[0] == "active"
+
+
+# ---------------------------------------------------------------------------
+# which tokens are checked: human access tokens of the page / app clients only
+# ---------------------------------------------------------------------------
+
+
+async def test_agent_token_is_not_checked(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                     act={"sub": "agent:fixture"})
+    assert (await gate.call(token)).status_code == 200
+
+
+async def test_service_account_token_is_not_checked(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp",
+                     preferred_username="service-account-contact-ops-mcp")
+    assert (await gate.call(token)).status_code == 200
+
+
+async def test_mcp_client_human_token_is_checked(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    token = gate.tok(UC_A, t, aud="contact-ops-mcp", azp="contact-ops-mcp")
+    assert _refused(await gate.call(token))
+
+
+async def test_onboard_and_switch_paths_authorize_themselves(gate):
+    t = await _org(gate.db, UC_A, ORG_A)
+    token = gate.tok(UC_A, t, **{CLAIM: ORG_B})
+    for path in (jwt_validation.ONBOARD_PATH, jwt_validation.SWITCH_WORKSPACE_PATH):
+        assert (await gate.call(token, path=path, method="POST")).status_code == 200
+    assert (await _member(gate.db, UC_A, t))[0] == "active"
+
+
+async def test_lookup_failure_refuses_with_503(gate, monkeypatch):
+    @asynccontextmanager
+    async def _broken() -> AsyncGenerator[Any, None]:
+        raise RuntimeError("fixture outage")
+        yield  # pragma: no cover
+
+    t = await _org(gate.db, UC_A, ORG_A)
+    monkeypatch.setattr(jwt_validation, "async_session_maker", _broken)
+    resp = await gate.call(gate.tok(UC_A, t, **{CLAIM: ORG_A}))
+    assert resp.status_code == 503
+
+
+async def test_ended_claim_write_is_scoped_by_rls_as_the_app_role(gate):
+    """The end-membership write runs as the RLS-subject app role, tenant-bound."""
+    t = await _org(gate.db, UC_A, ORG_A)
+    await _org(gate.db, UC_A2, ORG_A)
+    await gate.db.execute(text("SET LOCAL ROLE contact_ops_app"))
+    try:
+        assert _refused(await gate.call(gate.tok(UC_A2, t, **{CLAIM: ORG_B})))
+    finally:
+        await gate.db.execute(text("RESET ROLE"))
+    assert (await _member(gate.db, UC_A2, t))[0] == "ended_claim"
