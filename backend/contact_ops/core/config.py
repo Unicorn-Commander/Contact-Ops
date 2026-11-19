@@ -152,6 +152,32 @@ class Settings(BaseSettings):
     # client id is empty, i.e. until that Keycloak client exists.
     ORG_LOOKUP_AUDIENCE: str = "contact-ops-org-lookup"
     ORG_LOOKUP_CLIENT_ID: str = ""
+    # Ops-Center app provisioning (contract D): Ops-Center creates org tenants
+    # and removes members through /api/v1/provisioning/workspaces, and members
+    # are admitted at sign-in from Ops-Center's entitlements answer. DORMANT
+    # while PROVISIONING_ENABLED is off: every provisioning path answers 404
+    # and nothing reads Ops-Center. With the flag on and the secret unset or
+    # under 32 bytes, the routes answer 503. PROVISIONING_JWT_SECRET is the
+    # value Ops-Center holds as PROVISIONING_CONTACT_OPS_JWT_SECRET (HS256,
+    # iss "ops-center", aud "contact-ops").
+    PROVISIONING_ENABLED: bool = False
+    PROVISIONING_JWT_SECRET: str = ""
+    # Member admission at sign-in (contract D P5): with PROVISIONING_ENABLED on
+    # and this URL set (Ops-Center's GET /api/v1/entitlements, internal
+    # address), the first request of each new person token reads that
+    # person's answer with their own token, once per org tenant here, and
+    # admits them to every org whose answer lists contact_ops_access. Empty:
+    # no read, no admission (removal still works through the DELETE route).
+    OPS_CENTER_ENTITLEMENTS_URL: str = ""
+    OPS_CENTER_ENTITLEMENTS_TIMEOUT_SECONDS: float = 3.0
+    # The person's own bearer goes ONLY to these internal Ops-Center hosts
+    # (comma-separated, exact host names, case-insensitive). The URL above must
+    # be https to one of them, or plain http to a single-label internal service
+    # name (e.g. ops-center-backend) on the list. Anything else, or an empty
+    # list, fails closed: no read, no admission, one log line.
+    OPS_CENTER_ALLOWED_HOSTS: Annotated[list[str], NoDecode] = []
+    # Upper bound on org tenants asked about per token (one read each).
+    PROVISIONING_ADMISSION_MAX_ORGS: int = 25
 
     # Tenant resolution
     TENANT_GUC_NAME: str = "app.tenant_id"
@@ -231,6 +257,17 @@ class Settings(BaseSettings):
         if isinstance(value, list):
             return [str(item).strip() for item in value if str(item).strip()]
         raise TypeError("RLS_SELFTEST_TENANT_IDS must be a comma-separated UUID list")
+
+    @field_validator("OPS_CENTER_ALLOWED_HOSTS", mode="before")
+    @classmethod
+    def _parse_ops_center_allowed_hosts(cls, value: object) -> list[str]:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            value = value.split(",")
+        if isinstance(value, list):
+            return [str(item).strip().lower() for item in value if str(item).strip()]
+        raise TypeError("OPS_CENTER_ALLOWED_HOSTS must be a comma-separated host list")
 
     @field_validator("MCP_ALLOWED_ORIGINS", mode="before")
     @classmethod

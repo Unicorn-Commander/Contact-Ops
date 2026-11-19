@@ -56,6 +56,12 @@ class Tenant(Base):
     # replay of the org onboard retries it. Only org-owned tenants use them.
     org_storage_ready_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     org_billing_ready_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # Ops-Center's workspace state (migration 0059): NULL reads as active;
+    # suspended refuses member requests, archived refuses every request.
+    # Written only by PATCH /api/v1/provisioning/workspaces/{id}, dated by
+    # the service token's iat (provisioning_state_at).
+    provisioning_state: Mapped[str | None] = mapped_column(Text)
+    provisioning_state_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     branding: Mapped[dict] = mapped_column(JSONB, default=dict)
     retention_policy: Mapped[dict] = mapped_column(JSONB, default=dict)
     hipaa_mode: Mapped[bool] = mapped_column(Boolean, default=False)

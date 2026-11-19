@@ -33,6 +33,7 @@ from contact_ops.api.import_csv import router as import_csv_router
 from contact_ops.api.import_vcard import router as import_vcard_router
 from contact_ops.api.org_tenancy import router as org_tenancy_router
 from contact_ops.api.people import router as people_router
+from contact_ops.api.provisioning import router as provisioning_router
 from contact_ops.api.test_brigade_jwt import router as test_brigade_jwt_router
 from contact_ops.api.webhooks import router as webhooks_router
 from contact_ops.api.well_known import router as well_known_router
@@ -63,6 +64,7 @@ from contact_ops.ops.rls_status import (
 from contact_ops.routers import health_router
 from contact_ops.services.brigade_jwt_verifier import prime_brigade_jwks_cache
 from contact_ops.services.brigade_registration import register_with_brigade
+from contact_ops.services.control_plane_admission import entitlements_url_refused
 
 # Configure structured logging (JSON for prod-ready ingestion via Loki/Promtail)
 structlog.configure(
@@ -256,6 +258,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "standalone_mode_active",
             note="JWT validation is bypassed. Use only in dev/test environments.",
         )
+    # Contract D P5 (R2-1): say at boot, once, when admission is fail-closed
+    # because the entitlements URL is not an allow-listed Ops-Center host.
+    if settings.PROVISIONING_ENABLED and settings.OPS_CENTER_ENTITLEMENTS_URL:
+        entitlements_url_refused(settings)
 
     # Adaptive RLS self-test. Refuses boot when the configured probe contract
     # fails or a non-privileged role leaks cross-tenant rows.
@@ -412,6 +418,10 @@ def create_application() -> FastAPI:
     # signature can be verified.
     app.include_router(webhooks_router)
     app.include_router(org_tenancy_router)
+    # Ops-Center app provisioning (contract D). Authenticates its own HS256
+    # service token (api/provisioning.py); the JWT middleware skips the prefix.
+    # 404 on every path while PROVISIONING_ENABLED is off.
+    app.include_router(provisioning_router)
     app.include_router(import_vcard_router)
     app.include_router(import_csv_router)
     app.include_router(well_known_router)

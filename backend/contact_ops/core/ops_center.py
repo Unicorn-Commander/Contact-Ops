@@ -44,6 +44,17 @@ def ops_center_membership_role(claims: dict[str, Any], settings: Settings) -> st
     return "admin" if any(v in _ADMIN_ROLES for v in values) else "member"
 
 
+def map_ops_center_role(raw: Any) -> str | None:
+    """Map one Ops-Center org role to ``"admin"`` / ``"member"``; None when empty.
+
+    The same rule as the role claim: owner or admin is admin, any other
+    non-empty role (member, manager, billing_admin, ...) is member.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return "admin" if raw.strip().lower() in _ADMIN_ROLES else "member"
+
+
 def token_issued_at(claims: dict[str, Any]) -> datetime | None:
     """The token's ``iat`` as an aware UTC time, or None when absent or not a number.
 
