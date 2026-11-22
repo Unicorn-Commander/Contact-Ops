@@ -36,9 +36,9 @@ export function SettingsRoute() {
   const [theme, setTheme] = useState<ThemeMode>(() => getThemePreference());
   const { consent, setConsent } = useConsent();
   const passwords = useCardDavPasswords();
-  const generate = useMcpMutation(tools.generateCardDavPassword);
-  // A refused revoke renders in the inline alert below (credential state
+  // Both CardDAV failures render in the inline alert below (credential state
   // must never be ambiguous), so the hook's default toast is switched off.
+  const generate = useMcpMutation(tools.generateCardDavPassword, { onError: false });
   const revoke = useMcpMutation(tools.revokeCardDavPassword, { onError: false });
   const [carddavError, setCarddavError] = useState<string | null>(null);
 
@@ -51,13 +51,17 @@ export function SettingsRoute() {
   } | null>(null);
 
   const handleGenerateClick = async () => {
+    setCarddavError(null);
     try {
       const result = (await generate.mutateAsync({
         device_label: `Browser ${new Date().toLocaleString()}`
       })) as { device_label: string; app_password_plaintext: string; last_4_chars: string };
       setNewCredential(result);
     } catch (err) {
-      console.error("CardDAV generate failed", err);
+      setNewCredential(null);
+      setCarddavError(
+        `Could not generate an app password: ${mutationErrorMessage(err, "the server refused the request.")} No password was created.`
+      );
     }
   };
 
