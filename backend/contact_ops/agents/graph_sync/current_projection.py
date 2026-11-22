@@ -46,13 +46,16 @@ SET n.{name_field}=$name RETURN n.id
 
 PERSON = _node_write("Person", "display_name")
 ORG = _node_write("Organization", "name")
+# The node MATCHes must precede the relationship guard. FalkorDB 6.x drops the
+# whole result when an OPTIONAL MATCH on a relationship pattern is followed by
+# a property-filtered node MATCH; matching the endpoints first keeps the rows.
 LINK = """
-OPTIONAL MATCH ()-[existing {id:$id}]->()
-WITH collect(existing) AS existing
-WHERE all(r IN existing WHERE r.tenant_id=$tenant_id
-    AND r.projection=$projection AND type(r)='WORKS_AT')
 MATCH (p:Person {id:$person_id, tenant_id:$tenant_id, projection:$projection})
 MATCH (o:Organization {id:$organization_id, tenant_id:$tenant_id, projection:$projection})
+OPTIONAL MATCH ()-[existing {id:$id}]->()
+WITH p, o, collect(existing) AS existing
+WHERE all(r IN existing WHERE r.tenant_id=$tenant_id
+    AND r.projection=$projection AND type(r)='WORKS_AT')
 MERGE (p)-[r:WORKS_AT {id:$id}]->(o)
 ON CREATE SET r.tenant_id=$tenant_id, r.projection=$projection
 WITH r WHERE r.tenant_id=$tenant_id AND r.projection=$projection

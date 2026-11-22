@@ -33,8 +33,10 @@ from contact_ops.core.database import (
     async_session_maker,
     bind_session_context,
 )
+from contact_ops.core.ops_center import ops_center_membership_role, token_issued_at
 from contact_ops.oauth_discovery import mcp_unauthorized_response
 from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt
+from contact_ops.services.control_plane_admission import admit_from_control_plane
 
 logger = structlog.get_logger(__name__)
 
@@ -51,6 +53,26 @@ ONBOARD_PATH = "/api/auth/onboard"
 # (api/auth.py), so a member removed from the workspace their token still
 # names can move to one they belong to. Only POST, only this exact path.
 SWITCH_WORKSPACE_PATH = "/api/auth/switch-workspace"
+
+# GATE-198 (b): the org-claim check refuses with the onboarding wording.
+NOT_A_MEMBER = "NOT_A_MEMBER"
+# Recorded on user_tenant_membership.claim_ended_reason (migration 0056).
+ORG_CLAIM_MISMATCH_REASON = "ops_center_org_claim_mismatch"
+# Contract D P4: refusals for a tenant Ops-Center suspended or archived.
+WORKSPACE_SUSPENDED = "WORKSPACE_SUSPENDED"
+WORKSPACE_ARCHIVED = "WORKSPACE_ARCHIVED"
+# An absent org claim is logged once per user per hour: loud, never a flood.
+_ORG_CLAIM_ABSENT_LOG_INTERVAL = 3600.0
+_ORG_CLAIM_ABSENT_LOG_MAX_USERS = 10_000
+_ORG_CLAIM_ABSENT_LOGGED: dict[str, float] = {}
+
+
+class _RequestRefusedError(Exception):
+    """Raised inside token validation to answer with ``response`` instead of 401."""
+
+    def __init__(self, response: Response) -> None:
+        super().__init__("request refused")
+        self.response = response
 
 _HUMAN_ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
@@ -77,7 +99,7 @@ def _append_effective_human_role(
     raw_roles = realm_access.get("roles", [])
     if isinstance(raw_roles, str):
         roles: list[Any] = [raw_roles]
-    elif isinstance(raw_roles, (list, tuple, set)):
+    elif isinstance(raw_roles, list | tuple | set):
         roles = list(raw_roles)
     else:
         roles = []
@@ -100,6 +122,32 @@ def _append_effective_human_role(
     realm_access["roles"] = roles
     claims["realm_access"] = realm_access
     return effective_role
+
+
+def _set_membership_role_only(claims: dict[str, Any], membership_role: str | None) -> None:
+    """Make the membership role the token's ONLY tenant role (R2-4, org tenants).
+
+    Every ladder role (ADMIN/MANAGER/STAFF/CLIENT) the realm put in
+    ``realm_access.roles`` is dropped and the membership's mapped role is the
+    one left; other realm roles (offline_access, default-roles-*) stay. With
+    no active membership no ladder role is left, which reads as CLIENT.
+    """
+    realm_access = claims.get("realm_access")
+    if not isinstance(realm_access, dict):
+        realm_access = {}
+    raw_roles = realm_access.get("roles", [])
+    if isinstance(raw_roles, str):
+        roles: list[Any] = [raw_roles]
+    elif isinstance(raw_roles, list | tuple | set):
+        roles = list(raw_roles)
+    else:
+        roles = []
+    roles = [role for role in roles if str(role).upper() not in _HUMAN_ROLE_LADDER]
+    mapped = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(str(membership_role or "").lower())
+    if mapped is not None:
+        roles.append(mapped)
+    realm_access["roles"] = roles
+    claims["realm_access"] = realm_access
 
 
 class JWTValidationMiddleware(BaseHTTPMiddleware):
@@ -162,6 +210,8 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         "/api/webhooks/lago",
         # Service-token route; authenticates its own bearer (api/org_tenancy.py).
         "/api/service/ops-center-orgs",
+        # Ops-Center provisioning; verifies its own service token (api/provisioning.py).
+        "/api/v1/provisioning",
     )
 
     def __init__(self, app: Any, settings: Settings) -> None:
@@ -210,6 +260,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             request.url.path == ONBOARD_PATH and request.method == "POST"
         )
 
+        # Onboarding and switch-workspace authorize from membership themselves,
+        # so the page-member and org-claim checks leave them alone.
+        authorizes_itself = allow_missing_tenant or (
+            request.method == "POST" and request.url.path == SWITCH_WORKSPACE_PATH
+        )
+
         pat_error: str | None = None
         if token.startswith("co_pat_"):
             claims, pat_error, pat_id = await self._validate_pat(token)
@@ -222,7 +278,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             if pat_id is not None:
                 asyncio.create_task(self._mark_pat_used(pat_id))
         else:
-            claims = await self._validate(token, allow_missing_tenant=allow_missing_tenant)
+            try:
+                claims = await self._validate(
+                    token,
+                    allow_missing_tenant=allow_missing_tenant,
+                    org_claim_check=not authorizes_itself,
+                )
+            except _RequestRefusedError as refused:
+                return refused.response
             if claims is None:
                 claims = await self._validate_brigade(token)
         if claims is None:
@@ -232,13 +295,25 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 token_present=True,
             )
 
+        # Contract D P4: Ops-Center's workspace state (tenants.provisioning_state,
+        # 0059) reaches every credential bound to the tenant. Suspended refuses
+        # every member request (Keycloak service accounts still run); archived
+        # refuses everything. Onboarding and switch-workspace authorize
+        # themselves, so a member can still move to another workspace. Read
+        # only while PROVISIONING_ENABLED is on; a failed read is 503.
+        if (
+            self.settings.PROVISIONING_ENABLED
+            and claims.get("tenant_id")
+            and not authorizes_itself
+        ):
+            refusal = await self._provisioning_state_refusal(claims)
+            if refusal is not None:
+                return refusal
+
         # A page-client token (F15) binds a workspace only through an ACTIVE
         # membership, regardless of MEMBERSHIP_GATE_ENFORCED: the page reaches
         # its own tenant and nothing else. Onboarding and switch-workspace
         # authorize from membership themselves, so they are exempt here.
-        authorizes_itself = allow_missing_tenant or (
-            request.method == "POST" and request.url.path == SWITCH_WORKSPACE_PATH
-        )
         if (
             self._is_page_client_token(claims)
             and claims.get("tenant_id")
@@ -284,7 +359,11 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         return token or None
 
     async def _validate(
-        self, token: str, *, allow_missing_tenant: bool = False
+        self,
+        token: str,
+        *,
+        allow_missing_tenant: bool = False,
+        org_claim_check: bool = True,
     ) -> dict[str, Any] | None:
         """Validate a Keycloak JWT.
 
@@ -294,6 +373,10 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         ELSE still runs and still fails closed: signature, issuer, audience,
         exp/nbf/iat, the alg-confusion guard, JWKS kid, the azp allow-list, and
         the uc_uid=sub pin. A non-Keycloak token can never provision a workspace.
+
+        ``org_claim_check`` (False only for the onboard and switch paths) runs
+        the Ops-Center org-claim check (GATE-198 b); a refusal there raises
+        ``_RequestRefusedError`` carrying the 403 / 503 answer.
         """
         try:
             from jose import jwt
@@ -461,18 +544,381 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             )
             return None
 
+        # Contract D P5: the first request of each new person token admits the
+        # person to the org tenants Ops-Center names (their own token reads the
+        # answer), before any membership read below, so this very request runs
+        # on the refreshed row. Never raises; dormant while provisioning is off.
+        if (
+            self.settings.PROVISIONING_ENABLED
+            and self.settings.OPS_CENTER_ENTITLEMENTS_URL
+            and self._org_claim_token_kind(claims) == "person"
+        ):
+            await admit_from_control_plane(token, claims, self.settings)
+
+        # GATE-198 (b): an org tenant needs the token's org claim on EVERY
+        # request, before the role read below and before any route or tool.
+        org_tenant_person = False
+        if org_claim_check and claims.get("tenant_id"):
+            org_tenant_person = await self._check_ops_center_org(claims)
+
         # Human Keycloak roles are the higher of the realm role and the active
         # membership role for this exact workspace. The membership gate still
         # runs at the downstream tenant/tool set-points; this lookup only adds
         # the role that those set-points already read from realm_access.roles.
+        #
+        # R2-4: a person on an ORG tenant (checked above) gets the membership
+        # role ALONE, which Ops-Center's role claim feeds: a realm role never
+        # lifts it, so an Ops-Center demotion removes tenant ADMIN. The one
+        # platform-admin override is off the org tenant: a token naming a
+        # personal or other non-org tenant keeps max(realm, membership), so
+        # realm ADMIN's cross-tenant tools run from there, as today.
+        #
+        # R6: an org person is served only from an ACTIVE row read here, after
+        # the check: an end that landed since (ended_claim, an admin's suspend
+        # or revoke) is 403, never CLIENT, and a failed read is 503.
         if claims.get("tenant_id"):
             membership_role = await self._lookup_human_membership_role(
-                str(claims["uc_uid"]), str(claims["tenant_id"])
+                str(claims["uc_uid"]), str(claims["tenant_id"]),
+                fail_closed=org_tenant_person,
             )
-            if membership_role is not None:
+            if org_tenant_person:
+                if membership_role is None:
+                    logger.warning(
+                        "ops_center_org_member_not_active",
+                        uc_uid=claims["uc_uid"],
+                        tenant_id=claims["tenant_id"],
+                        membership_status=None,
+                    )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                _set_membership_role_only(claims, membership_role)
+            elif membership_role is not None:
                 _append_effective_human_role(claims, membership_role)
 
         return claims
+
+    def _org_claim_token_kind(self, claims: dict[str, Any]) -> str:
+        """Classify an accepted Keycloak token for the org-claim check (R2-3).
+
+        ``"service"``: a service account by token facts alone (GATE-299,
+        :func:`_is_service_account_token`), an agent's own client-credentials
+        token included; not checked. ``"person"``: every other typed access
+        token, whatever its azp (an unlisted azp is only warned about while
+        ``TENANT_CLAIM_AZP_ENFORCE`` is off) and with or without an ``act``
+        chain (a token exchanged to act for a person is that person's).
+        ``"unclassifiable"``: no Keycloak issuer, no ``typ == "Bearer"``, or a
+        client-credentials marker (``client_id`` / ``clientId``) whose facts
+        fail; on an org tenant it is refused and never ends a membership.
+        """
+        if _is_service_account_token(claims, self.settings.OPS_CENTER_SERVICE_CLIENT_IDS):
+            return "service"
+        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
+            return "unclassifiable"
+        if claims.get("typ") != BEARER_TYP:
+            return "unclassifiable"
+        if "client_id" in claims or "clientId" in claims:
+            return "unclassifiable"
+        return "person"
+
+    async def _check_ops_center_org(self, claims: dict[str, Any]) -> bool:
+        """GATE-198 (b): an org tenant answers only to a token naming its org.
+
+        DORMANT while ``OPS_CENTER_ORG_ID_CLAIM`` is unset. Service tokens
+        (:meth:`_org_claim_token_kind`) are not checked; every person token is.
+        One indexed read of the tenant's ``ops_center_org_id`` and the caller's
+        membership row; a tenant with no org id (personal, legacy) passes
+        untouched. For an org tenant:
+
+          * a token that cannot be classified safely: refuse only (fail closed);
+          * claim equals the org id: pass with an ACTIVE membership row, else
+            refuse (403, no write; R3-1): no fallback to CLIENT;
+          * claim names ANOTHER org: refuse (403) and end an active membership
+            (``ended_claim``, with time and reason) when the token's iat is
+            later than the row's ``authority_at`` (R5-1, 0057); an older or
+            undated token is refused without ending it. Onboarding re-activates
+            it from a token issued after the end (migrations 0056, 0057);
+          * claim absent or not a UUID: refuse only. The row is NOT touched: a
+            misconfigured mapper drops the claim for everyone, and that must
+            never revoke a whole org. Logged once per user per hour.
+
+        With the claim matching, an active row's role follows the Ops-Center
+        role claim (GATE-198 c) when one is configured and present, and only
+        from a token issued after the row's ``authority_at`` (R4-2, 0057),
+        which such a token stamps even when it only confirms the current role
+        (R5-2); the update commits before the role read in :meth:`_validate`,
+        so this very request already runs with it. An older or undated token
+        runs on the row's current role and changes nothing. A lookup failure
+        refuses with 503, never passes.
+
+        Returns True when a person token passed the check on an ORG tenant (its
+        role then comes from the membership alone, R2-4), False otherwise.
+        """
+        claim_name = self.settings.OPS_CENTER_ORG_ID_CLAIM
+        if not claim_name:
+            return False
+        kind = self._org_claim_token_kind(claims)
+        if kind == "service":
+            return False
+        uc_uid = str(claims.get("uc_uid") or "")
+        tenant_id = str(claims.get("tenant_id") or "")
+        try:
+            uuid.UUID(tenant_id)
+        except ValueError:
+            return False  # not a workspace id; every downstream set-point refuses it
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, tenant_id, uc_uid, self.settings)
+                row = (
+                    await db.execute(
+                        text(
+                            """
+                            SELECT t.ops_center_org_id, m.status, m.role, m.authority_at
+                            FROM tenants t
+                            LEFT JOIN user_tenant_membership m
+                              ON m.tenant_id = t.id AND m.user_uc_uid = :u
+                            WHERE t.id = CAST(:t AS uuid)
+                            """
+                        ),
+                        {"u": uc_uid, "t": tenant_id},
+                    )
+                ).first()
+                if row is None or row[0] is None:
+                    return False
+                org_id = uuid.UUID(str(row[0]))
+                if kind != "person":
+                    logger.warning(
+                        "ops_center_org_claim_token_unclassifiable",
+                        uc_uid=uc_uid,
+                        tenant_id=tenant_id,
+                        azp=claims.get("azp"),
+                        typ=claims.get("typ"),
+                    )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                # R5 (0057): every authority write on the row below is dated by
+                # this token's iat and runs only when it is STRICTLY later than
+                # the row's authority_at (NULL: any dated token may act); the
+                # write stamps authority_at = iat. A token that loses changes
+                # nothing and is answered from the row's current state.
+                issued_at = token_issued_at(claims)
+                claimed = _org_id_claim(claims.get(claim_name))
+                if claimed is None:
+                    _warn_org_claim_absent(uc_uid, tenant_id)
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                if claimed != org_id:
+                    # The end is an authority write: an undated token, or one
+                    # issued before the row's last authority (a re-join from a
+                    # newer token), is refused without ending it (R5-1).
+                    ended = False
+                    if row[1] == "active" and issued_at is not None:
+                        # R2-5: the ended row and its event commit in ONE
+                        # transaction. If the event cannot be written, nothing
+                        # is: the row stays active, the request is refused all
+                        # the same, and the next mismatched request retries.
+                        try:
+                            result = await db.execute(
+                                text(
+                                    """
+                                    UPDATE user_tenant_membership
+                                    SET status = 'ended_claim',
+                                        claim_ended_at = now(),
+                                        claim_ended_reason = :reason,
+                                        authority_at = :iat,
+                                        updated_at = now()
+                                    WHERE user_uc_uid = :u
+                                      AND tenant_id = CAST(:t AS uuid)
+                                      AND status = 'active'
+                                      AND (authority_at IS NULL OR authority_at < :iat)
+                                    """
+                                ),
+                                {
+                                    "u": uc_uid,
+                                    "t": tenant_id,
+                                    "reason": ORG_CLAIM_MISMATCH_REASON,
+                                    "iat": issued_at,
+                                },
+                            )
+                            ended = bool(getattr(result, "rowcount", 0))
+                            if ended:
+                                await _insert_membership_event(
+                                    db,
+                                    claims=claims,
+                                    uc_uid=uc_uid,
+                                    tenant_id=tenant_id,
+                                    event_type="tenant.membership_ended",
+                                    payload={
+                                        "user_uc_uid": uc_uid,
+                                        "status": "ended_claim",
+                                        "reason": ORG_CLAIM_MISMATCH_REASON,
+                                        "ops_center_org_id": str(org_id),
+                                        "token_issued_at": issued_at.isoformat(),
+                                    },
+                                )
+                            await db.commit()
+                        except Exception as exc:  # noqa: BLE001 (refused either way)
+                            await db.rollback()
+                            ended = False
+                            logger.error(
+                                "ops_center_membership_end_failed",
+                                uc_uid=uc_uid,
+                                tenant_id=tenant_id,
+                                error_type=type(exc).__name__,
+                            )
+                    logger.warning(
+                        "ops_center_org_claim_mismatch",
+                        uc_uid=uc_uid,
+                        tenant_id=tenant_id,
+                        membership_ended=ended,
+                    )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                # R3-1: a matching claim is not membership. A person on an org
+                # tenant needs an ACTIVE row on every surface, whatever
+                # MEMBERSHIP_GATE_ENFORCED says: no row, or an ended_claim /
+                # suspended / revoked one (an older token still naming this
+                # org after a newer one ended the row), is 403, never CLIENT.
+                if row[1] != "active":
+                    logger.warning(
+                        "ops_center_org_member_not_active",
+                        uc_uid=uc_uid,
+                        tenant_id=tenant_id,
+                        membership_status=row[1],
+                    )
+                    raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                # GATE-198 (c): an ACTIVE row follows the Ops-Center role. The
+                # role claim never touches membership itself, and no answer
+                # (claim unset or missing) keeps the role as it is. The role
+                # and its event commit together; a failure rolls both back and
+                # refuses with 503 below rather than run on the stale role.
+                #
+                # R4-2 / R5-2 (0057): only a token issued AFTER the row's
+                # authority_at may act on the role, and acting stamps
+                # authority_at = iat, whether the role changes or is only
+                # CONFIRMED: a newer same-role token is newer authority, so an
+                # older token replayed after it can no longer reverse it. A
+                # token that loses (older, same second, or no numeric iat)
+                # neither promotes nor demotes: the request runs on the row's
+                # CURRENT role, read after this check. The read above skips
+                # the write for a token already stamped, so this is one
+                # conditional UPDATE per newer token, not one per request.
+                role = ops_center_membership_role(claims, self.settings)
+                if role is None:
+                    pass
+                elif issued_at is None:
+                    if role != row[2]:
+                        logger.warning(
+                            "ops_center_role_claim_undated",
+                            uc_uid=uc_uid,
+                            tenant_id=tenant_id,
+                            role=row[2],
+                        )
+                elif row[3] is not None and row[3] >= issued_at:
+                    if role != row[2]:
+                        logger.warning(
+                            "ops_center_role_claim_stale",
+                            uc_uid=uc_uid,
+                            tenant_id=tenant_id,
+                            role=row[2],
+                            claimed_role=role,
+                        )
+                else:
+                    try:
+                        # The subquery locks the row and reads the role it replaces,
+                        # so the event names the true previous role even when
+                        # another request changed it since the read above.
+                        changed = (
+                            await db.execute(
+                                text(
+                                    """
+                                    UPDATE user_tenant_membership m
+                                    SET role = :role, authority_at = :iat, updated_at = now()
+                                    FROM (
+                                        SELECT user_uc_uid, tenant_id, role
+                                        FROM user_tenant_membership
+                                        WHERE user_uc_uid = :u
+                                          AND tenant_id = CAST(:t AS uuid)
+                                        FOR UPDATE
+                                    ) prev
+                                    WHERE m.user_uc_uid = prev.user_uc_uid
+                                      AND m.tenant_id = prev.tenant_id
+                                      AND m.status = 'active'
+                                      AND (m.authority_at IS NULL OR m.authority_at < :iat)
+                                    RETURNING prev.role
+                                    """
+                                ),
+                                {"u": uc_uid, "t": tenant_id, "role": role, "iat": issued_at},
+                            )
+                        ).first()
+                        if changed is None:
+                            # R6: the UPDATE matched no row. A newer authority
+                            # stamped it, or an end (ended_claim, an admin's
+                            # suspend/revoke) landed after the read above;
+                            # re-read, and serve only a row still ACTIVE.
+                            status = (
+                                await db.execute(
+                                    text(
+                                        """
+                                        SELECT status FROM user_tenant_membership
+                                        WHERE user_uc_uid = :u
+                                          AND tenant_id = CAST(:t AS uuid)
+                                        """
+                                    ),
+                                    {"u": uc_uid, "t": tenant_id},
+                                )
+                            ).scalar_one_or_none()
+                            await db.commit()
+                            if status != "active":
+                                logger.warning(
+                                    "ops_center_org_member_not_active",
+                                    uc_uid=uc_uid,
+                                    tenant_id=tenant_id,
+                                    membership_status=status,
+                                )
+                                raise _RequestRefusedError(_forbidden(NOT_A_MEMBER))
+                            if role != row[2]:
+                                logger.warning(
+                                    "ops_center_role_claim_stale",
+                                    uc_uid=uc_uid,
+                                    tenant_id=tenant_id,
+                                    role=row[2],
+                                    claimed_role=role,
+                                )
+                        elif changed[0] != role:
+                            await _insert_membership_event(
+                                db,
+                                claims=claims,
+                                uc_uid=uc_uid,
+                                tenant_id=tenant_id,
+                                event_type="tenant.membership_role_changed",
+                                payload={
+                                    "user_uc_uid": uc_uid,
+                                    "role": role,
+                                    "previous_role": changed[0],
+                                    "source": "ops_center_role_claim",
+                                    "token_issued_at": issued_at.isoformat(),
+                                },
+                            )
+                            logger.info(
+                                "ops_center_role_synced",
+                                uc_uid=uc_uid,
+                                tenant_id=tenant_id,
+                                previous_role=changed[0],
+                                role=role,
+                            )
+                        await db.commit()
+                    except _RequestRefusedError:
+                        raise
+                    except Exception:
+                        await db.rollback()
+                        raise
+                return True
+        except _RequestRefusedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 (the org-claim check fails closed)
+            logger.warning(
+                "ops_center_org_claim_check_failed",
+                uc_uid=uc_uid,
+                tenant_id=tenant_id,
+                error_type=type(exc).__name__,
+            )
+            raise _RequestRefusedError(_membership_unavailable()) from exc
 
     def _is_org_lookup_token(self, claims: dict[str, Any]) -> bool:
         lookup_audience = self.settings.ORG_LOOKUP_AUDIENCE
@@ -495,6 +941,44 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             and claims.get("azp") in self.settings.KEYCLOAK_PAGE_CLIENT_IDS
         )
 
+    async def _provisioning_state_refusal(self, claims: dict[str, Any]) -> Response | None:
+        """403 / 503 for a tenant Ops-Center suspended or archived, else None."""
+        tenant_id = str(claims.get("tenant_id") or "")
+        try:
+            uuid.UUID(tenant_id)
+        except ValueError:
+            return None  # not a workspace id; every downstream set-point refuses it
+        uc_uid = str(claims.get("uc_uid") or claims.get("sub") or "")
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, tenant_id, uc_uid, self.settings)
+                state = (
+                    await db.execute(
+                        text(
+                            "SELECT provisioning_state FROM tenants "
+                            "WHERE id = CAST(:t AS uuid)"
+                        ),
+                        {"t": tenant_id},
+                    )
+                ).scalar_one_or_none()
+                await db.rollback()
+        except Exception as exc:  # noqa: BLE001 (the state check fails closed)
+            logger.warning(
+                "provisioning_state_lookup_failed",
+                tenant_id=tenant_id,
+                error_type=type(exc).__name__,
+            )
+            return _membership_unavailable()
+        if state == "archived":
+            logger.info("provisioning_state_refused", tenant_id=tenant_id, state=state)
+            return _forbidden(WORKSPACE_ARCHIVED)
+        if state == "suspended" and not _is_service_account_token(
+            claims, self.settings.OPS_CENTER_SERVICE_CLIENT_IDS
+        ):
+            logger.info("provisioning_state_refused", tenant_id=tenant_id, state=state)
+            return _forbidden(WORKSPACE_SUSPENDED)
+        return None
+
     async def _page_member(self, claims: dict[str, Any]) -> bool | None:
         """Active-membership check for a page-client token.
 
@@ -516,9 +1000,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return None
 
     async def _lookup_human_membership_role(
-        self, uc_uid: str, tenant_id: str
+        self, uc_uid: str, tenant_id: str, *, fail_closed: bool = False
     ) -> str | None:
         """Return the caller's active role for this tenant, or ``None``.
+
+        With ``fail_closed`` (an org-tenant person, R6) a failed read refuses
+        with 503 instead of answering ``None``.
 
         The boolean membership predicate is the same SECURITY DEFINER gate used
         by the request paths. The role read then runs through the normal app
@@ -544,6 +1031,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 )
                 return result.scalar_one_or_none()
         except Exception as exc:
+            if fail_closed:
+                logger.warning(
+                    "human_membership_role_lookup_failed",
+                    uc_uid=uc_uid,
+                    tenant_id=tenant_id,
+                    error_type=type(exc).__name__,
+                )
+                raise _RequestRefusedError(_membership_unavailable()) from exc
             # Preserve the pre-existing human-token behavior when the optional
             # role enrichment cannot be read. If membership enforcement is on,
             # its existing downstream predicate remains the fail-closed gate.
@@ -697,7 +1192,25 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 # must immediately disable their PATs for this tenant. Reuse the
                 # already-open session; check only when the flag is on (no
                 # behavior change otherwise). Fail-closed.
-                if self.settings.MEMBERSHIP_GATE_ENFORCED and not await _user_is_active_member(
+                #
+                # GATE-198 R2-2: while OPS_CENTER_ORG_ID_CLAIM is set, a PAT for
+                # an ORG tenant always needs an active membership, whatever the
+                # flag, so an org removal ('ended_claim') or an admin's suspend
+                # or revoke ends the PAT with it. A PAT carries no org claim to
+                # check, so its membership row is the authority.
+                #
+                # Contract D P4: the same holds while PROVISIONING_ENABLED is on,
+                # so Ops-Center's member removal ('removed') ends the PAT too.
+                requires_member = self.settings.MEMBERSHIP_GATE_ENFORCED or (
+                    bool(
+                        self.settings.OPS_CENTER_ORG_ID_CLAIM
+                        or self.settings.PROVISIONING_ENABLED
+                    )
+                    and await _is_org_tenant(
+                        db, str(data["tenant_id"]), str(data["user_uc_uid"]), self.settings
+                    )
+                )
+                if requires_member and not await _user_is_active_member(
                     db, str(data["user_uc_uid"]), str(data["tenant_id"])
                 ):
                     logger.warning(
@@ -868,6 +1381,147 @@ def _root_subject(claims: dict[str, Any]) -> str:
 
 
 BEARER_TYP = "Bearer"
+
+
+def _is_service_account_token(claims: dict[str, Any], service_clients: list[str]) -> bool:
+    """True only for a Keycloak service-account (client-credentials) token (GATE-299).
+
+    Decided by facts Keycloak sets and a person cannot choose, never by a
+    username shape (a person may self-register "service-account-x@...") and
+    never by azp alone. ALL must hold:
+
+      * no sign-in session: neither ``sid`` nor ``session_state``;
+      * a ``client_id`` (or the older ``clientId``) claim, ``azp`` equal to it,
+        and ``preferred_username`` exactly "service-account-" + that client id;
+      * when ``service_clients`` is non-empty, ``azp`` is one of them (the list
+        only narrows which service clients are exempt, R3-2).
+    """
+    if claims.get("sid") or claims.get("session_state"):
+        return False
+    azp = claims.get("azp")
+    if not isinstance(azp, str) or not azp:
+        return False
+    client_id = claims.get("client_id") or claims.get("clientId")
+    if not isinstance(client_id, str) or client_id != azp:
+        return False
+    username = claims.get("preferred_username")
+    # Keycloak stores usernames lower-cased, client ids keep their case.
+    if not (isinstance(username, str) and username == f"service-account-{client_id.lower()}"):
+        return False
+    # R3-2: the list only NARROWS which service clients are exempt.
+    return not service_clients or azp in service_clients
+
+
+async def _is_org_tenant(db: Any, tenant_id: str, uc_uid: str, settings: Any) -> bool:
+    """True when the tenant is owned by an Ops-Center org (one indexed read).
+
+    Binds the tenant GUC on ``db`` (transaction-local) so the tenants RLS
+    policy admits the read; an unknown tenant reads as not an org tenant.
+    """
+    await bind_session_context(db, tenant_id, uc_uid, settings)
+    org_id = (
+        await db.execute(
+            text("SELECT ops_center_org_id FROM tenants WHERE id = CAST(:t AS uuid)"),
+            {"t": tenant_id},
+        )
+    ).scalar_one_or_none()
+    return org_id is not None
+
+
+def _uuid_or_none(value: str) -> str | None:
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return None
+
+
+def _org_id_claim(raw: Any) -> uuid.UUID | None:
+    """The token's Ops-Center org id, or None when absent, empty or not a UUID."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        return None
+
+
+def _warn_org_claim_absent(uc_uid: str, tenant_id: str) -> None:
+    """One structured warning per user per hour; never any token content."""
+    now = time.monotonic()
+    last = _ORG_CLAIM_ABSENT_LOGGED.get(uc_uid)
+    if last is not None and now - last < _ORG_CLAIM_ABSENT_LOG_INTERVAL:
+        return
+    if len(_ORG_CLAIM_ABSENT_LOGGED) >= _ORG_CLAIM_ABSENT_LOG_MAX_USERS:
+        _ORG_CLAIM_ABSENT_LOGGED.clear()
+    _ORG_CLAIM_ABSENT_LOGGED[uc_uid] = now
+    logger.warning(
+        "ops_center_org_claim_absent",
+        uc_uid=uc_uid,
+        tenant_id=tenant_id,
+        note=(
+            "A human token for an org tenant carries no valid Ops-Center org "
+            "claim; the request is refused and the membership left as is. "
+            "If this repeats for many users, check the Keycloak claim mapper."
+        ),
+    )
+
+
+async def _insert_membership_event(
+    db: Any,
+    *,
+    claims: dict[str, Any],
+    uc_uid: str,
+    tenant_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """Insert a membership-change ``action_event`` on the caller's session.
+
+    Runs in the SAME transaction as the membership write it records (R2-5), as
+    the app role (INSERT is granted on action_event; UPDATE/DELETE are not),
+    tenant-bound by RLS. It never commits and never swallows an error: the
+    caller commits both or rolls both back. Aggregate is the tenant.
+    """
+    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    await db.execute(
+        text(
+            """
+            INSERT INTO action_event (
+                event_type, event_version,
+                tenant_id, aggregate_type, aggregate_id,
+                payload, actor, actor_type,
+                human_authority,
+                evidence, status,
+                content_hash
+            ) VALUES (
+                :event_type, 1,
+                CAST(:tenant_id AS uuid), 'tenant'::entity_kind,
+                CAST(:tenant_id AS uuid),
+                CAST(:payload AS jsonb), CAST(:actor AS jsonb), 'human'::actor_type,
+                CAST(:human_authority AS uuid),
+                CAST(:evidence AS jsonb), 'applied'::event_status,
+                :content_hash
+            )
+            """
+        ),
+        {
+            "event_type": event_type,
+            "tenant_id": tenant_id,
+            "payload": payload_json,
+            "actor": json.dumps(
+                _build_actor_chain(claims), sort_keys=True, separators=(",", ":")
+            ),
+            # The person whose membership changed; never an agent id from an
+            # act chain (the column is a uuid).
+            "human_authority": _uuid_or_none(uc_uid),
+            "evidence": json.dumps(
+                {"source": "ops-center-org-claim", "client_id": claims.get("azp")},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            "content_hash": hashlib.sha256(payload_json.encode("utf-8")).digest(),
+        },
+    )
 
 
 def _audiences(claims: dict[str, Any]) -> set[str]:

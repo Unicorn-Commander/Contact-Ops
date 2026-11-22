@@ -19,6 +19,7 @@ Every identity and org id here is invented.
 
 from __future__ import annotations
 
+import time
 import types
 import uuid
 from collections.abc import AsyncGenerator
@@ -117,7 +118,9 @@ def test_first_org_member_creates_an_org_owned_tenant(rt_engine):
                 ),
                 {"t": tenant_id},
             ).all()
-            assert [tuple(m) for m in members] == [(UC_A, "admin", "active")]
+            # GATE-198 (c): the first signer is NOT admin by order; with no
+            # Ops-Center role (the 3-argument call) every new member is member.
+            assert [tuple(m) for m in members] == [(UC_A, "member", "active")]
         finally:
             trans.rollback()
 
@@ -180,6 +183,170 @@ def test_revoked_member_is_not_silently_readmitted(rt_engine):
             )
             c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
             assert _org(c, UC_A2, ORG_A) == (None, None)
+        finally:
+            trans.rollback()
+
+
+def _org_role(c, uc_uid: str, org_id: str, role: str) -> str | None:
+    row = c.execute(
+        text(
+            "SELECT tenant_id FROM provision_org_workspace(:u, CAST(:o AS uuid), '', :r)"
+        ),
+        {"u": uc_uid, "o": org_id, "r": role},
+    ).first()
+    return str(row[0]) if row is not None else None
+
+
+def _role_of(c, uc_uid: str, tenant_id: str) -> str | None:
+    return c.execute(
+        text(
+            "SELECT role FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id},
+    ).scalar()
+
+
+def test_org_role_comes_from_ops_center_not_join_order(rt_engine):
+    """GATE-198 (c): an Ops-Center member creating the tenant is member; an owner second is admin."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "member")
+            assert tenant_id
+            assert _org_role(c, UC_A2, ORG_A, "admin") == tenant_id
+            c.execute(text("RESET ROLE"))
+            assert _role_of(c, UC_A, tenant_id) == "member"
+            assert _role_of(c, UC_A2, tenant_id) == "admin"
+        finally:
+            trans.rollback()
+
+
+@pytest.mark.parametrize("role", ["manager", "owner", "superuser", ""])
+def test_org_role_outside_admin_or_member_becomes_member(rt_engine, role):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, role)
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            assert _role_of(c, UC_A, tenant_id) == "member"
+        finally:
+            trans.rollback()
+
+
+def _org_role_at(c, uc_uid: str, org_id: str, role: str, iat: str | None) -> str | None:
+    """The 0057 form: the role and the token's iat (an ISO time or None)."""
+    row = c.execute(
+        text(
+            "SELECT tenant_id FROM provision_org_workspace("
+            ":u, CAST(:o AS uuid), '', :r, CAST(:i AS timestamptz))"
+        ),
+        {"u": uc_uid, "o": org_id, "r": role, "i": iat},
+    ).first()
+    return str(row[0]) if row is not None else None
+
+
+def _end_claim_at(c, uc_uid: str, tenant_id: str, ended_at: str) -> None:
+    c.execute(
+        text(
+            "UPDATE user_tenant_membership SET status = 'ended_claim', "
+            "claim_ended_at = CAST(:e AS timestamptz) "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id, "e": ended_at},
+    )
+
+
+def _membership(c, uc_uid: str, tenant_id: str) -> tuple[Any, ...]:
+    return tuple(c.execute(
+        text(
+            "SELECT status, role, authority_at FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": tenant_id},
+    ).one())
+
+
+def test_org_rejoin_after_ended_claim_takes_the_role_from_the_claim(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "admin")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            _end_claim_at(c, UC_A, tenant_id, "2026-11-19T12:00:00Z")
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _org_role_at(c, UC_A, ORG_A, "member", "2026-11-19T12:00:05Z") == tenant_id
+            # An active member's role is never changed by a replayed join.
+            assert _org_role_at(c, UC_A, ORG_A, "admin", "2026-11-19T12:00:09Z") == tenant_id
+            c.execute(text("RESET ROLE"))
+            status, role, changed = _membership(c, UC_A, tenant_id)
+            assert (status, role) == ("active", "member")
+            assert changed.isoformat() == "2026-11-19T12:00:05+00:00"
+        finally:
+            trans.rollback()
+
+
+@pytest.mark.parametrize(
+    "iat", ["2026-11-19T11:59:00Z", "2026-11-19T12:00:00Z", None],
+    ids=["older", "same-instant", "no-iat"],
+)
+def test_org_rejoin_needs_a_token_issued_after_the_end(rt_engine, iat):
+    """R4-1: a token issued at or before claim_ended_at (or with no iat) never
+    re-activates the row it could not have known was ended."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "admin")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            _end_claim_at(c, UC_A, tenant_id, "2026-11-19T12:00:00Z")
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _org_role_at(c, UC_A, ORG_A, "admin", iat) is None
+            c.execute(text("RESET ROLE"))
+            assert _membership(c, UC_A, tenant_id)[:2] == ("ended_claim", "admin")
+        finally:
+            trans.rollback()
+
+
+def test_org_rejoin_is_refused_by_the_forms_without_an_iat(rt_engine):
+    """The 0054 (3-arg) and 0056 (4-arg) forms carry no token time: they can
+    still create or join, but never re-activate an ended_claim row."""
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role(c, UC_A, ORG_A, "admin")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            _end_claim_at(c, UC_A, tenant_id, "2000-01-01T00:00:00Z")
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            assert _org_role(c, UC_A, ORG_A, "admin") is None
+            assert _org(c, UC_A, ORG_A) == (None, None)
+            assert _org_role(c, UC_A2, ORG_A, "member") == tenant_id
+            c.execute(text("RESET ROLE"))
+            assert _membership(c, UC_A, tenant_id)[0] == "ended_claim"
+            assert _membership(c, UC_A2, tenant_id)[:3] == ("active", "member", None)
+        finally:
+            trans.rollback()
+
+
+def test_org_join_records_the_token_time_as_the_role_authority(rt_engine):
+    with rt_engine.connect() as c:
+        trans = c.begin()
+        try:
+            c.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+            tenant_id = _org_role_at(c, UC_A, ORG_A, "admin", "2026-11-19T12:00:00Z")
+            assert tenant_id
+            c.execute(text("RESET ROLE"))
+            status, role, changed = _membership(c, UC_A, tenant_id)
+            assert (status, role) == ("active", "admin")
+            assert changed.isoformat() == "2026-11-19T12:00:00+00:00"
         finally:
             trans.rollback()
 
@@ -333,6 +500,8 @@ def test_org_functions_are_security_definer(rt_engine):
 # DEFINER function runs past RLS. Only contact_ops_app may call these two.
 _ORG_FUNCTION_CALLS = (
     "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org')",
+    "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org', 'admin')",
+    "SELECT * FROM provision_org_workspace(:u, CAST(:o AS uuid), 'Fixture Org', 'admin', now())",
     "SELECT * FROM tenant_for_ops_center_org(CAST(:o AS uuid))",
 )
 
@@ -342,7 +511,11 @@ _ORG_FUNCTION_CALLS = (
     ["SET LOCAL ROLE contact_ops_ro", "SET LOCAL ROLE contact_ops_fixture_nogrant"],
     ids=["contact_ops_ro", "fresh-login-role"],
 )
-@pytest.mark.parametrize("call", _ORG_FUNCTION_CALLS, ids=["provision", "lookup"])
+@pytest.mark.parametrize(
+    "call",
+    _ORG_FUNCTION_CALLS,
+    ids=["provision", "provision-with-role", "provision-with-iat", "lookup"],
+)
 def test_org_functions_refuse_every_role_but_the_app(rt_engine, set_role, call):
     with rt_engine.connect() as c:
         trans = c.begin()
@@ -357,7 +530,11 @@ def test_org_functions_refuse_every_role_but_the_app(rt_engine, set_role, call):
             trans.rollback()
 
 
-@pytest.mark.parametrize("call", _ORG_FUNCTION_CALLS, ids=["provision", "lookup"])
+@pytest.mark.parametrize(
+    "call",
+    _ORG_FUNCTION_CALLS,
+    ids=["provision", "provision-with-role", "provision-with-iat", "lookup"],
+)
 def test_org_functions_run_for_the_app_role(rt_engine, call):
     with rt_engine.connect() as c:
         trans = c.begin()
@@ -377,7 +554,12 @@ def test_org_functions_grant_execute_to_the_app_only(rt_engine):
             "WHERE p.proname IN ('provision_org_workspace', 'tenant_for_ops_center_org') "
             "AND a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner"
         )).all()
+    # provision_org_workspace has three signatures since 0057 (0054's, 0056's
+    # with the Ops-Center role, 0057's with the token time); each is granted
+    # to the app only.
     assert sorted(tuple(r) for r in rows) == [
+        ("provision_org_workspace", "contact_ops_app"),
+        ("provision_org_workspace", "contact_ops_app"),
         ("provision_org_workspace", "contact_ops_app"),
         ("tenant_for_ops_center_org", "contact_ops_app"),
     ]
@@ -422,6 +604,7 @@ def org_onboarding(db_session, monkeypatch):
     monkeypatch.setattr(s, "KEYCLOAK_SWITCH_CLIENT_SECRET", "fixture-secret", raising=False)
     monkeypatch.setattr(s, "OPS_CENTER_ORG_ID_CLAIM", "ops_center_org_id", raising=False)
     monkeypatch.setattr(s, "OPS_CENTER_ORG_NAME_CLAIM", "ops_center_org_name", raising=False)
+    monkeypatch.setattr(s, "OPS_CENTER_ROLE_CLAIM", "ops_center_role", raising=False)
     monkeypatch.setattr(auth_mod, "async_session_maker", _session_factory(db_session))
 
     kc_calls: list[dict[str, str]] = []
@@ -471,6 +654,117 @@ async def test_onboard_second_org_user_joins_and_replay_is_idempotent(org_onboar
     ))
     assert replay.tenant_id == first.tenant_id and replay.provisioned is False
     assert len(ctx.kc_calls) == 2, "the steady-state replay makes no Keycloak write"
+
+
+async def _set_status(db: AsyncSession, uc_uid: str, tenant_id: Any, status: str) -> None:
+    await db.execute(
+        text(
+            "UPDATE user_tenant_membership SET status = :s, "
+            "claim_ended_at = CASE WHEN :s = 'ended_claim' THEN now() END "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"s": status, "u": uc_uid, "t": str(tenant_id)},
+    )
+    # Release the savepoint: onboard's own rollback must not undo the fixture.
+    await db.commit()
+
+
+async def _status(db: AsyncSession, uc_uid: str, tenant_id: Any) -> str | None:
+    return (await db.execute(
+        text(
+            "SELECT status FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": str(tenant_id)},
+    )).scalar()
+
+
+async def test_onboard_reactivates_a_membership_the_claim_check_ended(org_onboarding):
+    """GATE-198 (b): 'ended_claim' (0056) re-joins once the claim names the org again."""
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    await _set_status(ctx.db, UC_A2, first.tenant_id, "ended_claim")
+
+    # R4-1: a token issued after the end (0057) is fresh Ops-Center authority.
+    back = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A2, ops_center_org_id=ORG_A, iat=int(time.time()) + 1)
+    ))
+    assert back.tenant_id == first.tenant_id
+    assert await _status(ctx.db, UC_A2, first.tenant_id) == "active"
+
+
+@pytest.mark.parametrize("admin_status", ["suspended", "revoked"])
+async def test_onboard_keeps_refusing_an_admin_ended_membership(org_onboarding, admin_status):
+    from fastapi import HTTPException
+
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A)))
+    await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    await _set_status(ctx.db, UC_A2, first.tenant_id, admin_status)
+
+    with pytest.raises(HTTPException) as ei:
+        await ctx.auth.onboard(_fake_request(_claims(UC_A2, ops_center_org_id=ORG_A)))
+    assert ei.value.status_code == 403 and ei.value.detail == "NOT_A_MEMBER"
+    assert await _status(ctx.db, UC_A2, first.tenant_id) == admin_status
+
+
+async def _role(db: AsyncSession, uc_uid: str, tenant_id: Any) -> str | None:
+    return (await db.execute(
+        text(
+            "SELECT role FROM user_tenant_membership "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": uc_uid, "t": str(tenant_id)},
+    )).scalar()
+
+
+async def test_onboard_first_ops_center_member_is_member_and_owner_is_admin(org_onboarding):
+    """GATE-198 (c): the role comes from Ops-Center, never from who signed in first."""
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="member")
+    ))
+    second = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A2, ops_center_org_id=ORG_A, ops_center_role="Owner")
+    ))
+    assert second.tenant_id == first.tenant_id
+    assert await _role(ctx.db, UC_A, first.tenant_id) == "member"
+    assert await _role(ctx.db, UC_A2, first.tenant_id) == "admin"
+
+
+@pytest.mark.parametrize(
+    ("role_claim", "expected"),
+    [("admin", "admin"), (["viewer", "owner"], "admin"), ("billing", "member"), (None, "member")],
+)
+async def test_onboard_maps_the_ops_center_role(org_onboarding, role_claim, expected):
+    ctx = org_onboarding
+    extra = {} if role_claim is None else {"ops_center_role": role_claim}
+    resp = await ctx.auth.onboard(_fake_request(_claims(UC_A, ops_center_org_id=ORG_A, **extra)))
+    assert await _role(ctx.db, UC_A, resp.tenant_id) == expected
+
+
+async def test_onboard_role_is_member_while_the_role_claim_is_unset(org_onboarding, monkeypatch):
+    """Dormant role claim: every new join is member (no first-signer admin)."""
+    ctx = org_onboarding
+    monkeypatch.setattr(get_settings(), "OPS_CENTER_ROLE_CLAIM", "", raising=False)
+    resp = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="owner")
+    ))
+    assert await _role(ctx.db, UC_A, resp.tenant_id) == "member"
+
+
+async def test_onboard_rejoin_after_ended_claim_takes_the_claimed_role(org_onboarding):
+    ctx = org_onboarding
+    first = await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="owner")
+    ))
+    await _set_status(ctx.db, UC_A, first.tenant_id, "ended_claim")
+    await ctx.auth.onboard(_fake_request(
+        _claims(UC_A, ops_center_org_id=ORG_A, ops_center_role="member", iat=int(time.time()) + 1)
+    ))
+    assert await _status(ctx.db, UC_A, first.tenant_id) == "active"
+    assert await _role(ctx.db, UC_A, first.tenant_id) == "member"
 
 
 async def test_onboard_two_orgs_get_two_tenants(org_onboarding):
@@ -885,7 +1179,12 @@ async def test_keycloak_failure_is_finished_by_the_retry(first_member_setup, mon
         await real_kc(settings, **kwargs)
 
     monkeypatch.setattr(ctx.auth, "_set_keycloak_tenant_attributes", _flaky_kc)
-    claims = _claims(UC_A, ops_center_org_id=ORG_A, ops_center_org_name="Northwind Fixture Co")
+    claims = _claims(
+        UC_A,
+        ops_center_org_id=ORG_A,
+        ops_center_org_name="Northwind Fixture Co",
+        ops_center_role="owner",
+    )
 
     with pytest.raises(HTTPException) as ei:
         await ctx.auth.onboard(_fake_request(claims))

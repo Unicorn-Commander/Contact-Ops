@@ -119,8 +119,31 @@ class Settings(BaseSettings):
     # mapped from an attribute only admins (Ops-Center) can write: a user who
     # could edit it could name another org's id and join that org's tenant.
     # Same trust model as the tenant_id attribute switch-workspace writes.
+    #
+    # While OPS_CENTER_ORG_ID_CLAIM is set, every human request to an org tenant
+    # must also carry that tenant's org id in the claim (GATE-198 b, JWT
+    # middleware): another org ends the membership ('ended_claim', migration
+    # 0056), an absent claim refuses the request only. Credentials that carry
+    # no claim follow the membership row: a PAT for an org tenant then needs an
+    # active membership whatever MEMBERSHIP_GATE_ENFORCED says, and CardDAV app
+    # passwords already resolve only through an active one.
     OPS_CENTER_ORG_ID_CLAIM: str = ""
     OPS_CENTER_ORG_NAME_CLAIM: str = ""
+    # GATE-198 (c): the claim carrying the person's Ops-Center org role. owner
+    # or admin -> Contact-Ops admin, anything else -> member. Read at onboarding
+    # (the new or re-joined membership's role) and on every org-tenant request
+    # (the active row follows it). An absent claim is no answer: it never
+    # demotes. While EMPTY every new org membership is member, so set it
+    # TOGETHER with OPS_CENTER_ORG_ID_CLAIM or an org has no admin. Like the
+    # org id, it MUST map from an attribute only Ops-Center admins can write.
+    OPS_CENTER_ROLE_CLAIM: str = ""
+    # GATE-299 / R3-2: a service account is exempt from the org-claim check
+    # only by facts a person cannot choose (client_id claim, no sign-in
+    # session, azp == client_id, Keycloak's "service-account-<client>"
+    # username), never by a username prefix or by azp alone. Empty: every such
+    # client-credentials token is exempt. Set: ONLY these clients' are; the
+    # list narrows, it never exempts a token without those facts.
+    OPS_CENTER_SERVICE_CLIENT_IDS: list[str] = []
     # Service read GET /api/service/ops-center-orgs/{org_id}/tenant (GATE-201).
     # The caller presents a Keycloak access token whose aud contains
     # ORG_LOOKUP_AUDIENCE and whose azp is ORG_LOOKUP_CLIENT_ID; signature, iss
@@ -129,6 +152,32 @@ class Settings(BaseSettings):
     # client id is empty, i.e. until that Keycloak client exists.
     ORG_LOOKUP_AUDIENCE: str = "contact-ops-org-lookup"
     ORG_LOOKUP_CLIENT_ID: str = ""
+    # Ops-Center app provisioning (contract D): Ops-Center creates org tenants
+    # and removes members through /api/v1/provisioning/workspaces, and members
+    # are admitted at sign-in from Ops-Center's entitlements answer. DORMANT
+    # while PROVISIONING_ENABLED is off: every provisioning path answers 404
+    # and nothing reads Ops-Center. With the flag on and the secret unset or
+    # under 32 bytes, the routes answer 503. PROVISIONING_JWT_SECRET is the
+    # value Ops-Center holds as PROVISIONING_CONTACT_OPS_JWT_SECRET (HS256,
+    # iss "ops-center", aud "contact-ops").
+    PROVISIONING_ENABLED: bool = False
+    PROVISIONING_JWT_SECRET: str = ""
+    # Member admission at sign-in (contract D P5): with PROVISIONING_ENABLED on
+    # and this URL set (Ops-Center's GET /api/v1/entitlements, internal
+    # address), the first request of each new person token reads that
+    # person's answer with their own token, once per org tenant here, and
+    # admits them to every org whose answer lists contact_ops_access. Empty:
+    # no read, no admission (removal still works through the DELETE route).
+    OPS_CENTER_ENTITLEMENTS_URL: str = ""
+    OPS_CENTER_ENTITLEMENTS_TIMEOUT_SECONDS: float = 3.0
+    # The person's own bearer goes ONLY to these internal Ops-Center hosts
+    # (comma-separated, exact host names, case-insensitive). The URL above must
+    # be https to one of them, or plain http to a single-label internal service
+    # name (e.g. ops-center-backend) on the list. Anything else, or an empty
+    # list, fails closed: no read, no admission, one log line.
+    OPS_CENTER_ALLOWED_HOSTS: Annotated[list[str], NoDecode] = []
+    # Upper bound on org tenants asked about per token (one read each).
+    PROVISIONING_ADMISSION_MAX_ORGS: int = 25
 
     # Tenant resolution
     TENANT_GUC_NAME: str = "app.tenant_id"
@@ -208,6 +257,17 @@ class Settings(BaseSettings):
         if isinstance(value, list):
             return [str(item).strip() for item in value if str(item).strip()]
         raise TypeError("RLS_SELFTEST_TENANT_IDS must be a comma-separated UUID list")
+
+    @field_validator("OPS_CENTER_ALLOWED_HOSTS", mode="before")
+    @classmethod
+    def _parse_ops_center_allowed_hosts(cls, value: object) -> list[str]:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            value = value.split(",")
+        if isinstance(value, list):
+            return [str(item).strip().lower() for item in value if str(item).strip()]
+        raise TypeError("OPS_CENTER_ALLOWED_HOSTS must be a comma-separated host list")
 
     @field_validator("MCP_ALLOWED_ORIGINS", mode="before")
     @classmethod

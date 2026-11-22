@@ -13,13 +13,6 @@ from sqlalchemy.pool import NullPool
 from contact_ops.agents.graph_sync.current_projection import PROJECTION, drain_current_projection
 from contact_ops.agents.graph_sync.falkordb_client import FalkorDBGraphClient, TenantGraph
 
-# Kit (FINISHER-60): these seven fail on main too under the current CI image (probe PR #43:
-# main + this PR's env.py only = the same 7). Fix lane 1422d4d2 removes the marks with the fix.
-XFAIL_1422D4D2 = pytest.mark.xfail(
-    strict=True,
-    reason="pre-existing on main under the current CI image; fix lane 1422d4d2",
-)
-
 
 @pytest.fixture(scope="session")
 def falkor_url():
@@ -133,7 +126,6 @@ async def test_atomic_queue_and_pending_coalescing(postgres_container):
         await engine.dispose()
 
 
-@XFAIL_1422D4D2
 @pytest.mark.asyncio
 async def test_real_graph_replay_updates_end_delete_and_foreign_fence(
     postgres_container, falkor_url
@@ -249,7 +241,6 @@ async def test_real_graph_replay_updates_end_delete_and_foreign_fence(
         await engine.dispose()
 
 
-@XFAIL_1422D4D2
 @pytest.mark.asyncio
 async def test_concurrent_drainers_skip_and_source_update_is_not_lost(
     postgres_container, falkor_url
@@ -440,7 +431,6 @@ async def test_failed_graph_write_remains_retryable_without_source_details(postg
         await engine.dispose()
 
 
-@XFAIL_1422D4D2
 @pytest.mark.asyncio
 async def test_duplicate_graph_route_refuses_all_writes(postgres_container):
     engine = create_async_engine(postgres_container, poolclass=NullPool)
@@ -553,7 +543,7 @@ async def test_migration_round_trip_preserves_sources_and_legacy_queue(postgres_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "collision",
-    ["person", "organization", pytest.param("relationship", marks=XFAIL_1422D4D2)],
+    ["person", "organization", "relationship"],
 )
 async def test_same_id_unowned_collision_preserves_existing_graph(
     postgres_container, falkor_url, collision
@@ -623,7 +613,6 @@ async def test_same_id_unowned_collision_preserves_existing_graph(
         await engine.dispose()
 
 
-@XFAIL_1422D4D2
 @pytest.mark.asyncio
 async def test_owned_node_with_unowned_incident_edges_refuses_deletion(
     postgres_container, falkor_url
@@ -685,7 +674,6 @@ async def test_owned_node_with_unowned_incident_edges_refuses_deletion(
         await engine.dispose()
 
 
-@XFAIL_1422D4D2
 @pytest.mark.asyncio
 async def test_role_reassignment_reconciles_exact_endpoint(postgres_container, falkor_url):
     engine = create_async_engine(postgres_container, poolclass=NullPool)
@@ -723,7 +711,6 @@ async def test_role_reassignment_reconciles_exact_endpoint(postgres_container, f
         await engine.dispose()
 
 
-@XFAIL_1422D4D2
 @pytest.mark.asyncio
 async def test_atomic_write_guards_refuse_unowned_objects_without_preflight(
     postgres_container, falkor_url
