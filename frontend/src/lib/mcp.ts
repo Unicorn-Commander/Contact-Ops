@@ -430,7 +430,7 @@ export const tools = {
   confirmPhotoUpload: (args: Record<string, unknown>, token: string) => callTool("confirm_photo_upload", args, token),
   listPhotos: (person_id: UUID, token: string) => callTool<ListResult<Photo>>("list_photos", { person_id }, token),
   listCardDavPasswords: (token: string) =>
-    callTool<ListResult<CardDavPassword>>("list_carddav_app_passwords", {}, token).catch(() => ({ items: [], count: 0 })),
+    callTool<ListResult<CardDavPassword>>("list_carddav_app_passwords", {}, token),
   generateCardDavPassword: (args: Record<string, unknown>, token: string) =>
     callTool("generate_carddav_app_password", args, token),
   revokeCardDavPassword: (args: Record<string, unknown>, token: string) => callTool("revoke_carddav_app_password", args, token),

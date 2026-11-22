@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { Archive, Building2, Camera, ChevronLeft, Mail, Network, Plus, Save, Search, Upload, UsersRound } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
+import { toast } from "sonner";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -21,7 +22,7 @@ import { ViewToggle, type DirectoryLayout } from "@/components/domain/ViewToggle
 import { useAllPeople, useMcpMutation, usePerson, usePhotos, useTags } from "@/hooks/useMcp";
 import { QueryErrorState } from "@/components/dashboard";
 import { isRenderableQueryError } from "@/lib/queryState";
-import { tools } from "@/lib/mcp";
+import { UnauthorizedError, tools } from "@/lib/mcp";
 import { mutationErrorMessage } from "@/lib/mutationError";
 import { cn, initials } from "@/lib/utils";
 import { AuditList } from "@/routes";
@@ -49,7 +50,7 @@ export function PersonForm({ onSaved }: { onSaved: () => void }) {
     handleSubmit,
     formState: { errors }
   } = useForm<z.infer<typeof personSchema>>({ resolver: zodResolver(personSchema), defaultValues: { display_name: "" } });
-  const create = useMcpMutation(tools.createPerson);
+  const create = useMcpMutation(tools.createPerson, { onError: false });
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   return (
@@ -485,8 +486,20 @@ export function PersonDetailRoute() {
   const navigate = useNavigate();
   const person = usePerson(id);
   const photos = usePhotos(id);
-  const archive = useMcpMutation(tools.archivePerson);
-  const setCategory = useMcpMutation(tools.setRelationshipCategory);
+  // Each failure names the action; navigation happens only on success, so a
+  // refused archive leaves the user on the (still active) person.
+  const archive = useMcpMutation(tools.archivePerson, {
+    onError: (error) => {
+      if (error instanceof UnauthorizedError) return; // useMcpMutation already redirects on a 401
+      toast.error(`Couldn't archive this person: ${mutationErrorMessage(error)}`);
+    }
+  });
+  const setCategory = useMcpMutation(tools.setRelationshipCategory, {
+    onError: (error) => {
+      if (error instanceof UnauthorizedError) return; // useMcpMutation already redirects on a 401
+      toast.error(`Couldn't change the relationship category: ${mutationErrorMessage(error)}`);
+    }
+  });
 
   if (person.isLoading) return <PersonDetailSkeleton />;
   if (!person.data)
@@ -528,7 +541,7 @@ export function PersonDetailRoute() {
           <RelationshipCategoryPicker
             value={data.relationship_category}
             busy={setCategory.isPending}
-            onSelect={(category) => void setCategory.mutateAsync({ person_id: id, category })}
+            onSelect={(category) => setCategory.mutate({ person_id: id, category })}
           />
           <Button variant="outline" asChild>
             <Link to="/people/$id/graph" params={{ id }}>
@@ -539,7 +552,9 @@ export function PersonDetailRoute() {
           <Button
             variant="outline"
             disabled={archive.isPending}
-            onClick={() => void archive.mutateAsync({ person_id: id, reason: "other" }).then(() => navigate({ to: "/people" }))}
+            onClick={() =>
+              archive.mutate({ person_id: id, reason: "other" }, { onSuccess: () => void navigate({ to: "/people" }) })
+            }
           >
             <Archive className="h-4 w-4" strokeWidth={1.6} />
             Archive

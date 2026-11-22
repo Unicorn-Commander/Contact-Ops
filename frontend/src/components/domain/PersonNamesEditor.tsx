@@ -34,10 +34,10 @@ export function PersonNamesEditor({ personId }: { personId: string }) {
     try { await action; return true; }
     catch { setError("Could not save this name. Your edit is kept; try again."); return false; }
   }
-  const add = useMcpMutation(tools.addPersonName);
-  const update = useMcpMutation(tools.updatePersonName);
-  const remove = useMcpMutation(tools.removePersonName);
-  const setPrimary = useMcpMutation(tools.setPrimaryPersonName);
+  const add = useMcpMutation(tools.addPersonName, { onError: false });
+  const update = useMcpMutation(tools.updatePersonName, { onError: false });
+  const remove = useMcpMutation(tools.removePersonName, { onError: false });
+  const setPrimary = useMcpMutation(tools.setPrimaryPersonName, { onError: false });
 
   const [nameType, setNameType] = useState<NameType>("aka");
   const [value, setValue] = useState("");

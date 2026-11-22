@@ -290,6 +290,29 @@ function OauthErrorBanner({
   );
 }
 
+// ---- Action error banner -------------------------------------------------
+
+/** A connector action (connect / pull) the server refused. Never silent. */
+function ActionErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+  return (
+    <div
+      role="alert"
+      className="flex items-start gap-3 rounded-xl border border-[oklch(var(--co-rose-500)/0.4)] bg-[oklch(var(--co-rose-500)/0.08)] px-4 py-3 text-sm"
+    >
+      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[oklch(var(--co-rose-500))]" strokeWidth={2} aria-hidden="true" />
+      <p className="min-w-0 flex-1 leading-snug">{message}</p>
+      <button
+        type="button"
+        onClick={onDismiss}
+        className="focus-ring inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+        aria-label="Dismiss error"
+      >
+        <X className="h-3.5 w-3.5" strokeWidth={1.8} />
+      </button>
+    </div>
+  );
+}
+
 // ---- Page ------------------------------------------------------------------
 
 export function ConnectorsRoute() {
@@ -343,6 +366,7 @@ export function ConnectorsRoute() {
   const [icloudError, setIcloudError] = useState<string | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<Connector | null>(null);
   const [disconnectError, setDisconnectError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Track which connector_id has an in-flight Pull mutation so we can disable
   // the button + show the inline pulse without waiting for the runs poll.
@@ -443,12 +467,16 @@ export function ConnectorsRoute() {
 
   const handleStartOauth = useCallback(
     async (provider: Exclude<ConnectorProvider, "icloud">) => {
+      setActionError(null);
       try {
         const { redirect_url } = await getOauthStartUrl.mutateAsync({ provider });
         openOauthWindow(redirect_url);
       } catch (error) {
         if (error instanceof UnauthorizedError) return;
-        console.error(`OAuth start failed for ${provider}`, error);
+        const name = PROVIDERS.find((def) => def.provider === provider)?.name ?? provider;
+        setActionError(
+          `Couldn't start ${name} sign-in: ${mutationErrorMessage(error, "the server refused the request.")}`
+        );
       }
     },
     [getOauthStartUrl]
@@ -458,8 +486,16 @@ export function ConnectorsRoute() {
     async (connectorId: string, dryRun: boolean) => {
       setPullingId(connectorId);
       setForcePoll(true); // poll while the dispatched run propagates
+      setActionError(null);
       try {
         await pullConnectorNow.mutateAsync({ connector_id: connectorId, dry_run: dryRun });
+      } catch (error) {
+        // Caught here so the click handler's `void onPull(...)` can never
+        // become an unhandled rejection; a refused pull is shown, not dropped.
+        if (error instanceof UnauthorizedError) return;
+        setActionError(
+          `Couldn't start the pull: ${mutationErrorMessage(error, "the server refused the request.")}`
+        );
       } finally {
         // Even if the mutation errors, the runs table will tell the truth.
         setPullingId(null);
@@ -501,6 +537,10 @@ export function ConnectorsRoute() {
           message={oauthErrorMessage}
           onDismiss={() => setOauthErrorMessage(null)}
         />
+      ) : null}
+
+      {actionError ? (
+        <ActionErrorBanner message={actionError} onDismiss={() => setActionError(null)} />
       ) : null}
 
       {bannerProvider ? (

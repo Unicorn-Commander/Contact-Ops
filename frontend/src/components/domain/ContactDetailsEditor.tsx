@@ -68,9 +68,9 @@ function Row({
 
 function ImHandlesSection({ personId, items }: { personId: PersonId; items?: ImHandle[] }) {
   const { error, run } = useContactAction();
-  const add = useMcpMutation(tools.addImHandle);
-  const update = useMcpMutation(tools.updateImHandle);
-  const remove = useMcpMutation(tools.removeImHandle);
+  const add = useMcpMutation(tools.addImHandle, { onError: false });
+  const update = useMcpMutation(tools.updateImHandle, { onError: false });
+  const remove = useMcpMutation(tools.removeImHandle, { onError: false });
   const [protocol, setProtocol] = useState("");
   const [handle, setHandle] = useState("");
   const [label, setLabel] = useState("");
@@ -268,9 +268,9 @@ function ImHandlesSection({ personId, items }: { personId: PersonId; items?: ImH
 
 function IdentifiersSection({ personId, items }: { personId: PersonId; items?: PersonIdentifier[] }) {
   const { error, run } = useContactAction();
-  const add = useMcpMutation(tools.addIdentifier);
-  const update = useMcpMutation(tools.updateIdentifier);
-  const remove = useMcpMutation(tools.removeIdentifier);
+  const add = useMcpMutation(tools.addIdentifier, { onError: false });
+  const update = useMcpMutation(tools.updateIdentifier, { onError: false });
+  const remove = useMcpMutation(tools.removeIdentifier, { onError: false });
   const canVerify = useHasScope("identifier:verify");
   const [namespace, setNamespace] = useState("");
   const [value, setValue] = useState("");
@@ -455,9 +455,9 @@ function IdentifiersSection({ personId, items }: { personId: PersonId; items?: P
 
 function UrlsSection({ personId, items }: { personId: PersonId; items?: PersonUrl[] }) {
   const { error, run } = useContactAction();
-  const add = useMcpMutation(tools.addUrl);
-  const update = useMcpMutation(tools.updateUrl);
-  const remove = useMcpMutation(tools.removeUrl);
+  const add = useMcpMutation(tools.addUrl, { onError: false });
+  const update = useMcpMutation(tools.updateUrl, { onError: false });
+  const remove = useMcpMutation(tools.removeUrl, { onError: false });
   const [url, setUrl] = useState("");
   const [type, setType] = useState("profile");
   const [label, setLabel] = useState("");

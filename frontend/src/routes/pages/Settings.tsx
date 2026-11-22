@@ -10,6 +10,9 @@ import { WorkspaceMembersSection } from "@/components/profile/WorkspaceMembersSe
 import { useConsent } from "@/lib/consent";
 import { useCardDavPasswords, useMcpMutation } from "@/hooks/useMcp";
 import { tools } from "@/lib/mcp";
+import { mutationErrorMessage } from "@/lib/mutationError";
+import { isRenderableQueryError, queryViewState } from "@/lib/queryState";
+import type { CardDavPassword } from "@/lib/types";
 import { compactDate, initials } from "@/lib/utils";
 import {
   applyThemePreference,
@@ -35,8 +38,11 @@ export function SettingsRoute() {
   const [theme, setTheme] = useState<ThemeMode>(() => getThemePreference());
   const { consent, setConsent } = useConsent();
   const passwords = useCardDavPasswords();
-  const generate = useMcpMutation(tools.generateCardDavPassword);
-  const revoke = useMcpMutation(tools.revokeCardDavPassword);
+  // Both CardDAV failures render in the inline alert below (credential state
+  // must never be ambiguous), so the hook's default toast is switched off.
+  const generate = useMcpMutation(tools.generateCardDavPassword, { onError: false });
+  const revoke = useMcpMutation(tools.revokeCardDavPassword, { onError: false });
+  const [carddavError, setCarddavError] = useState<string | null>(null);
 
   // Server emits the plaintext password only once; capture it for the
   // post-generate callout below so the user can copy it before it's gone.
@@ -47,14 +53,34 @@ export function SettingsRoute() {
   } | null>(null);
 
   const handleGenerateClick = async () => {
+    setCarddavError(null);
     try {
       const result = (await generate.mutateAsync({
         device_label: `Browser ${new Date().toLocaleString()}`
       })) as { device_label: string; app_password_plaintext: string; last_4_chars: string };
       setNewCredential(result);
     } catch (err) {
-      console.error("CardDAV generate failed", err);
+      // Keep any callout from an earlier successful generate: the server still
+      // holds that password, and this is the user's only chance to copy it.
+      const stillShown = newCredential !== null;
+      setCarddavError(
+        `Could not generate a new app password: ${mutationErrorMessage(err, "the server refused the request.")} No new password was created.` +
+          (stillShown ? " The password shown below is still the one to copy." : "")
+      );
     }
+  };
+
+  const handleRevokeClick = (password: CardDavPassword) => {
+    setCarddavError(null);
+    revoke.mutate(
+      { app_password_id: password.app_password_id },
+      {
+        onError: (err) =>
+          setCarddavError(
+            `Could not revoke the app password for ${password.device_label} (ending ${password.last_4_chars}): ${mutationErrorMessage(err, "the server refused the request.")} It is still active.`
+          )
+      }
+    );
   };
 
   const profile = auth.user?.profile as Record<string, unknown> | undefined;
@@ -206,6 +232,11 @@ export function SettingsRoute() {
           </Button>
         </CardHeader>
         <CardContent className="space-y-2">
+          {carddavError ? (
+            <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              {carddavError}
+            </p>
+          ) : null}
           {newCredential ? (
             <div className="rounded-md border border-[oklch(var(--co-amber-500)/0.4)] bg-[oklch(var(--co-amber-500)/0.08)] p-3">
               <div className="flex items-start justify-between gap-3">
@@ -235,7 +266,19 @@ export function SettingsRoute() {
               </div>
             </div>
           ) : null}
-          {passwords.isLoading ? (
+          {/* A 401 is not rendered as an error: useAuthedQuery is already
+              redirecting to sign-in, so it reads as loading (queryState.ts). */}
+          {isRenderableQueryError(passwords) ? (
+            // React Query keeps the last successful rows on a failed refetch,
+            // so the list below still shows what was active; a failed list
+            // must never read as "no app passwords".
+            <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              Could not load your CardDAV app passwords:{" "}
+              {mutationErrorMessage(passwords.error, "the server refused the request.")}
+              {passwords.data?.items?.length ? " Showing the last list loaded." : ""}
+            </p>
+          ) : null}
+          {queryViewState(passwords) === "loading" ? (
             <div className="space-y-2">
               <Skeleton className="h-[60px] w-full rounded-md" />
               <Skeleton className="h-[60px] w-full rounded-md" />
@@ -243,13 +286,13 @@ export function SettingsRoute() {
           ) : passwords.data?.items?.length ? (
             passwords.data.items.map((password) => (
               <div
-                key={password.id}
+                key={password.app_password_id}
                 className="flex items-center justify-between rounded-md border border-border p-3 transition-colors hover:bg-muted/50"
               >
                 <div className="min-w-0">
-                  <p className="truncate font-medium">{password.label}</p>
+                  <p className="truncate font-medium">{password.device_label}</p>
                   <p className="co-mono-numeric text-sm text-muted-foreground">
-                    Created {compactDate(password.created_at)}
+                    Ending {password.last_4_chars} · Created {compactDate(password.created_at)}
                     {password.last_used_at ? ` · Last used ${compactDate(password.last_used_at)}` : ""}
                   </p>
                 </div>
@@ -263,14 +306,14 @@ export function SettingsRoute() {
                     size="icon"
                     aria-label="Revoke password"
                     disabled={revoke.isPending}
-                    onClick={() => void revoke.mutateAsync({ app_password_id: password.id })}
+                    onClick={() => handleRevokeClick(password)}
                   >
                     <Trash2 className="h-4 w-4 text-destructive" strokeWidth={1.6} />
                   </Button>
                 </div>
               </div>
             ))
-          ) : (
+          ) : isRenderableQueryError(passwords) ? null : (
             <div className="flex flex-col items-center gap-2 py-8 text-center text-muted-foreground">
               <KeyRound className="h-8 w-8" strokeWidth={1.5} />
               <p className="text-sm">No CardDAV app passwords have been created.</p>
