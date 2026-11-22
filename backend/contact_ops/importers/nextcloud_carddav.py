@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 import httpx
@@ -69,7 +70,7 @@ class NextcloudCardDAVImporter(Importer):
         pinned: dict[str, object] = {}
         if self._user_url:
             settings = get_settings()
-            enforce_outbound_url(self.url, settings)
+            await asyncio.to_thread(enforce_outbound_url, self.url, settings)
             hooks = {"request": [enforcing_request_hook(settings)]}
             # Connect only to the address the guard checked (no DNS rebinding).
             pinned = {"transport": PinnedAsyncTransport(settings)}

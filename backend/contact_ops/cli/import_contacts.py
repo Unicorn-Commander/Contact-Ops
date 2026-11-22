@@ -116,6 +116,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _importer(source: SourceKind, args: argparse.Namespace) -> Importer:
+    # Operator-only and unconfined BY DESIGN: whoever runs this CLI already has
+    # a shell on the server, so --file may name any path and --url may use the
+    # ambient CardDAV account. The tenant-facing MCP import_contacts tool is
+    # the confined path (IMPORT_STAGING_DIR, SSRF guard, no caller URL).
     if source == "vcard":
         _require_file(args.path)
         return VCardImporter(path=args.path, batch_size=args.batch_size)

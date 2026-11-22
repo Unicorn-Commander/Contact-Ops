@@ -334,7 +334,8 @@ def enforcing_request_hook(settings):
     """
 
     async def _hook(request: httpx.Request) -> None:
-        enforce_outbound_url(str(request.url), settings)
+        # getaddrinfo blocks: run the check off the event loop.
+        await asyncio.to_thread(enforce_outbound_url, str(request.url), settings)
 
     return _hook
 
