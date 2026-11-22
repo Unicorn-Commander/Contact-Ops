@@ -56,11 +56,14 @@ api_block="$(awk '
 
 # 1. The proxy_pass inside the /api/ block must NOT carry a URI part.
 #    A bare `proxy_pass $backend_upstream;` (or a bare scheme+host:port) is
-#    correct. Anything with a path segment after the upstream (e.g.
-#    `$backend_upstream/api/`, `http://host:8501/api/`) is the bug.
+#    correct. The equivalent `proxy_pass $backend_upstream$request_uri;` is
+#    ALSO correct: $request_uri is the full original request URI (path +
+#    query), so it forwards the tail unchanged -- allow it. Anything with a
+#    literal path segment after the upstream (e.g. `$backend_upstream/api/`,
+#    `http://host:8501/api/`) is the bug.
 bad_proxy="$(printf '%s\n' "$api_block" \
   | grep -E '^[ \t]*proxy_pass[ \t]+' \
-  | grep -vE '^[ \t]*proxy_pass[ \t]+(\$[A-Za-z_][A-Za-z0-9_]*|https?://[A-Za-z0-9._:-]+(:[0-9]+)?)[ \t]*;' \
+  | grep -vE '^[ \t]*proxy_pass[ \t]+(\$[A-Za-z_][A-Za-z0-9_]*|https?://[A-Za-z0-9._:-]+(:[0-9]+)?)(\$request_uri)?[ \t]*;' \
   || true)"
 if [ -n "$bad_proxy" ]; then
   err "the /api/ location's proxy_pass carries a URI part (drops the path tail):"
