@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { makeTestQueryClient, withQueryClient } from "@/test/utils";
-import { MCPError, tools } from "@/lib/mcp";
+import { MCPError, UnauthorizedError, tools } from "@/lib/mcp";
 
 // CNT-1 / CNT-2: a refused CardDAV revoke or generate must be visible, and the
 // credential state on screen must match the server (row still listed after a
@@ -153,6 +153,19 @@ describe("Settings — CardDAV app passwords", () => {
       "Could not load your CardDAV app passwords: list_carddav_app_passwords refused Showing the last list loaded."
     );
     expect(screen.getByText("Example phone")).toBeInTheDocument();
+    expect(screen.queryByText("No CardDAV app passwords have been created.")).not.toBeInTheDocument();
+  });
+
+  it("CNT-1d: a 401 on the list shows neither the alert nor the empty state", async () => {
+    const list = vi.spyOn(tools, "listCardDavPasswords").mockRejectedValue(new UnauthorizedError());
+
+    await renderSettings();
+    await waitFor(() => expect(list).toHaveBeenCalled());
+    // Let the rejection settle into the query state before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Could not load your CardDAV app passwords/)).not.toBeInTheDocument();
     expect(screen.queryByText("No CardDAV app passwords have been created.")).not.toBeInTheDocument();
   });
 });

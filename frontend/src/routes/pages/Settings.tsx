@@ -11,6 +11,7 @@ import { useConsent } from "@/lib/consent";
 import { useCardDavPasswords, useMcpMutation } from "@/hooks/useMcp";
 import { tools } from "@/lib/mcp";
 import { mutationErrorMessage } from "@/lib/mutationError";
+import { isRenderableQueryError, queryViewState } from "@/lib/queryState";
 import type { CardDavPassword } from "@/lib/types";
 import { compactDate, initials } from "@/lib/utils";
 import {
@@ -265,7 +266,9 @@ export function SettingsRoute() {
               </div>
             </div>
           ) : null}
-          {passwords.isError ? (
+          {/* A 401 is not rendered as an error: useAuthedQuery is already
+              redirecting to sign-in, so it reads as loading (queryState.ts). */}
+          {isRenderableQueryError(passwords) ? (
             // React Query keeps the last successful rows on a failed refetch,
             // so the list below still shows what was active; a failed list
             // must never read as "no app passwords".
@@ -275,7 +278,7 @@ export function SettingsRoute() {
               {passwords.data?.items?.length ? " Showing the last list loaded." : ""}
             </p>
           ) : null}
-          {passwords.isLoading ? (
+          {queryViewState(passwords) === "loading" ? (
             <div className="space-y-2">
               <Skeleton className="h-[60px] w-full rounded-md" />
               <Skeleton className="h-[60px] w-full rounded-md" />
@@ -310,7 +313,7 @@ export function SettingsRoute() {
                 </div>
               </div>
             ))
-          ) : passwords.isError ? null : (
+          ) : isRenderableQueryError(passwords) ? null : (
             <div className="flex flex-col items-center gap-2 py-8 text-center text-muted-foreground">
               <KeyRound className="h-8 w-8" strokeWidth={1.5} />
               <p className="text-sm">No CardDAV app passwords have been created.</p>
