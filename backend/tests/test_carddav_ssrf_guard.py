@@ -322,6 +322,8 @@ def test_require_operator_helper_is_gone() -> None:
     [
         "http://100.64.0.1/",
         "http://192.0.2.12/",  # Tailscale CGNAT range
+        "http://192.0.0.9/",  # is_global=True on 3.12; denied via 192.0.0.0/24
+        "http://192.0.0.10/",  # is_global=True on 3.12; denied via 192.0.0.0/24
         "http://[::ffff:10.0.0.1]/",
         "http://[::ffff:100.64.0.1]/",
         "http://[64:ff9b::a00:1]/",  # NAT64 wrapping 10.0.0.1
@@ -343,6 +345,11 @@ def test_non_global_addresses_refused(url) -> None:
 def test_global_address_still_allowed() -> None:
     settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
     assert ssrf.enforce_outbound_url("http://93.184.215.14/", settings)
+
+
+@pytest.mark.parametrize("addr", ["192.0.0.9", "192.0.0.10", "::ffff:192.0.0.9"])
+def test_ietf_protocol_assignment_block_denied(addr) -> None:
+    assert ssrf._is_blocked_ip(ipaddress.ip_address(addr)) == "denied_range"
 
 
 # --- CNT49-R2: the connection is pinned to the checked address ------------

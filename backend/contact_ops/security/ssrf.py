@@ -80,21 +80,32 @@ _METADATA_ADDRS: frozenset[str] = frozenset(
 )
 
 
+# Ranges denied regardless of what ``ipaddress`` says about them.
+# 192.0.0.0/24 (IETF protocol assignments, RFC 6890): 192.0.0.9 (PCP anycast)
+# and 192.0.0.10 (TURN anycast) are ``is_global`` on Python 3.12.
+_DENY_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("192.0.0.0/24"),
+)
+
+
 def _is_blocked_ip(ip: ipaddress._BaseAddress) -> str | None:
     """Return a reason string if ``ip`` is non-public, else None.
 
     Rejects RFC-1918 / loopback / link-local / reserved / multicast /
     unspecified ranges plus the explicit cloud-metadata addresses, and then
     EVERY address that is not ``is_global`` (CGNAT 100.64.0.0/10 - where the
-    suite's Tailscale hosts live - 192.0.0.0/24, 198.18.0.0/15, docs ranges,
-    ...). An IPv4-mapped (``::ffff:a.b.c.d``) or NAT64 (``64:ff9b::/96``)
-    IPv6 address is unwrapped first so a private v4 target can't sneak in
-    wearing a v6 costume.
+    suite's Tailscale hosts live - 198.18.0.0/15, docs ranges, ...). The
+    IETF protocol-assignment block 192.0.0.0/24 is denied explicitly: Python
+    marks 192.0.0.9 and 192.0.0.10 ``is_global``. An IPv4-mapped
+    (``::ffff:a.b.c.d``) or NAT64 (``64:ff9b::/96``) IPv6 address is unwrapped
+    first so a private v4 target can't sneak in wearing a v6 costume.
     """
     ip = _unwrap_v4(ip)
 
     if str(ip) in _METADATA_ADDRS:
         return "cloud_metadata"
+    if any(ip in net for net in _DENY_NETS if net.version == ip.version):
+        return "denied_range"
     if ip.is_loopback:
         return "loopback"
     if ip.is_link_local:
