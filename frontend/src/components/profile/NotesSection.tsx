@@ -33,6 +33,8 @@ import { Textarea } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn, initials } from "@/lib/utils";
 import { useAppendNote, useDeleteNote, useNotesList } from "@/hooks/useNotes";
+import { UnauthorizedError } from "@/lib/mcp";
+import { mutationErrorMessage } from "@/lib/mutationError";
 import type { Note, NoteTargetType, UUID } from "@/lib/types";
 
 // ---- Public props ---------------------------------------------------------
@@ -471,6 +473,7 @@ export function NotesSection({
 
   const [deletingId, setDeletingId] = useState<UUID | null>(null);
   const [appendErr, setAppendErr] = useState<string | null>(null);
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
 
   // Clear inline composer error once a successful mutation lands.
   useEffect(() => {
@@ -495,9 +498,16 @@ export function NotesSection({
   const handleDelete = useCallback(
     (noteId: UUID) => {
       setDeletingId(noteId);
+      setDeleteErr(null);
       remove.mutate(
         { noteId },
         {
+          // The note stays in the list (only a success invalidates it), so say
+          // why rather than leave the user guessing whether it was deleted.
+          onError: (error) => {
+            if (error instanceof UnauthorizedError) return;
+            setDeleteErr(`Couldn't delete this note: ${mutationErrorMessage(error)}`);
+          },
           onSettled: () => setDeletingId(null)
         }
       );
@@ -520,6 +530,15 @@ export function NotesSection({
       </CardHeader>
       <CardContent className="space-y-5">
         <NoteComposer onSubmit={handleAppend} busy={append.isPending} errorMessage={appendErr} />
+
+        {deleteErr ? (
+          <p
+            role="alert"
+            className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          >
+            {deleteErr}
+          </p>
+        ) : null}
 
         {list.isError ? (
           <NotesError
