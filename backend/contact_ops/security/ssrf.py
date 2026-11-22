@@ -27,24 +27,25 @@ The module is wired into the app conditionally in ``main.py`` (not here); it
 reads all of its tuning from the ``Settings`` object passed to its callables —
 it never imports ``get_settings`` itself, so it stays trivially testable.
 
-Residual TOCTOU: this is a best-effort guard. We resolve the hostname, assert
-every resolved address is public, then hand the ORIGINAL url (hostname intact)
-to httpx, which resolves it again at connect time. A hostile DNS server can
-answer "public" on our probe and "169.254.169.254" on httpx's connect
-(DNS-rebinding). Fully closing that window requires a custom httpx transport
-that pins the validated IP into the socket connection; that is a deliberate
-follow-up (see ``build_ssrf_safe_client``). What ships here already blocks the
-overwhelming-majority static-target SSRF cases and disables redirect-based
-bypass, which is correct-and-shippable now.
+Residual TOCTOU: :func:`validate_outbound_url` alone resolves the hostname,
+asserts every address is public, then hands the ORIGINAL url to httpx, which
+resolves it again at connect time (a DNS-rebinding window). Hostile,
+caller-supplied URLs (CardDAV imports) close that window with
+:class:`PinnedAsyncTransport`: its network backend resolves once at connect,
+checks every address, and connects to that checked IP while TLS SNI and
+verification stay on the hostname. Other callers (federation, the dormant
+shadow path) still have the window.
 """
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import socket
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 import structlog
 
@@ -312,8 +313,8 @@ def enforce_outbound_url(url: str, settings) -> str:
     ``SSRF_ALLOW_PRIVATE_NETWORKS`` escape hatch: used where a tenant user
     supplies the target (CardDAV import URLs). Only ``SSRF_ALLOWED_HOSTS``
     re-permits a named suite host. Raises :class:`SSRFBlocked` on refusal.
-    Every resolved address is checked; the DNS-rebinding window described in
-    the module docstring still applies (httpx resolves again at connect).
+    Every resolved address is checked. Pair it with :class:`PinnedAsyncTransport`
+    so the connection itself goes to a checked address (no DNS rebinding).
     """
     policy = _StrictPolicy(
         SSRF_ALLOWED_HOSTS=list(getattr(settings, "SSRF_ALLOWED_HOSTS", None) or []),
@@ -348,6 +349,84 @@ class _StrictPolicy:
         self.SSRF_HTTPS_ONLY = SSRF_HTTPS_ONLY
 
 
+class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """httpcore network backend that connects ONLY to an address it checked.
+
+    httpcore hands ``connect_tcp`` the origin hostname. This backend resolves
+    it exactly once, refuses the connection if ANY resolved address fails
+    :func:`_is_blocked_ip`, and then opens the socket to that checked IP
+    literal, so a second (rebinding) DNS answer can never be connected to.
+    TLS is untouched: httpcore still runs ``start_tls`` with
+    ``server_hostname`` = the original host, so SNI and certificate
+    verification are for the hostname, and the Host header is unchanged.
+    A host named in ``SSRF_ALLOWED_HOSTS`` is passed through unchecked.
+    """
+
+    def __init__(self, settings, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+        self._allowed = {h.lower() for h in (getattr(settings, "SSRF_ALLOWED_HOSTS", None) or [])}
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.AsyncNetworkStream:
+        target = host
+        if host.lower() not in self._allowed:
+            try:
+                ips = await asyncio.to_thread(_resolve_all_ips, host)
+            except Exception as exc:  # noqa: BLE001 - any resolution failure fails closed
+                raise httpcore.ConnectError(f"ssrf_blocked:dns_resolution_failed:{host}") from exc
+            if not ips:
+                raise httpcore.ConnectError(f"ssrf_blocked:dns_no_records:{host}")
+            for ip in ips:
+                reason = _is_blocked_ip(ip)
+                if reason is not None:
+                    logger.warning(
+                        "ssrf_blocked", host=host, reason=f"blocked_ip:{reason}", stage="connect"
+                    )
+                    raise httpcore.ConnectError(f"ssrf_blocked:blocked_ip:{reason}:{host}")
+            target = str(ips[0])
+        return await self._inner.connect_tcp(
+            target,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise httpcore.ConnectError("ssrf_blocked:unix_socket")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class PinnedAsyncTransport(httpx.AsyncHTTPTransport):
+    """``httpx.AsyncHTTPTransport`` whose sockets go through the pinned backend.
+
+    httpx builds its httpcore pool in ``__init__`` with no network-backend
+    parameter, so the pool is rebuilt here with :class:`_PinnedNetworkBackend`
+    (same ssl context and http1/http2 settings). Proxies and Unix sockets are
+    not supported on this transport by design. Every request, including each
+    redirect hop httpx follows, opens its connection through the same check.
+    """
+
+    def __init__(
+        self, settings, *, inner_backend: httpcore.AsyncNetworkBackend | None = None
+    ) -> None:
+        super().__init__(trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(trust_env=False),
+            http1=True,
+            http2=False,
+            network_backend=_PinnedNetworkBackend(settings, inner_backend),
+        )
+
+
 def _safe_host(url: str) -> str | None:
     try:
         return urlsplit(url).hostname
@@ -369,11 +448,9 @@ def build_ssrf_safe_client(settings, **kwargs) -> httpx.AsyncClient:
     ``follow_redirects`` which is always pinned to False (a caller override is
     ignored on purpose — re-enabling it would reopen the bypass).
 
-    TOCTOU follow-up: a future transport-pinning version would attach a custom
-    ``httpx.AsyncHTTPTransport`` whose resolver returns ONLY the IP we validated,
-    closing the DNS-rebinding window between validate-time and connect-time.
-    Not done here to keep this dependency-light and shippable; the pre-flight
-    validation plus no-auto-redirect already covers the common cases.
+    TOCTOU: pass ``transport=PinnedAsyncTransport(settings)`` to pin the
+    connection to the checked address (the CardDAV importers do); without it
+    httpx re-resolves at connect time.
     """
     kwargs.pop("follow_redirects", None)
     kwargs.setdefault("timeout", 10.0)

@@ -11,6 +11,7 @@ from contact_ops.importers.base import CanonicalImportRecord, Importer, SourceKi
 from contact_ops.importers.nextcloud_carddav import _chunks, _extract_address_data, _extract_hrefs
 from contact_ops.importers.vcard import record_from_vcard_text
 from contact_ops.security.ssrf import (
+    PinnedAsyncTransport,
     enforce_outbound_url,
     enforcing_request_hook,
     validate_outbound_url,
@@ -48,10 +49,13 @@ class ICloudCardDAVImporter(Importer):
         # ignored), up front and, via the request hook, on every request incl.
         # each redirect hop and every server-supplied principal/home href.
         hooks: dict[str, list] = {}
+        pinned: dict[str, object] = {}
         if self._user_url:
             settings = get_settings()
             enforce_outbound_url(self.url, settings)
             hooks = {"request": [enforcing_request_hook(settings)]}
+            # Connect only to the address the guard checked (no DNS rebinding).
+            pinned = {"transport": PinnedAsyncTransport(settings)}
         else:
             # Operator-configured URL (env/default): global dormant/shadow policy.
             await validate_outbound_url(self.url, get_settings())
@@ -64,6 +68,7 @@ class ICloudCardDAVImporter(Importer):
             timeout=30,
             follow_redirects=True,
             event_hooks=hooks,
+            **pinned,
         ) as client:
             addressbooks = await _discover_addressbooks(client, DEFAULT_ICLOUD_DISCOVERY_URL)
             records: list[CanonicalImportRecord] = []

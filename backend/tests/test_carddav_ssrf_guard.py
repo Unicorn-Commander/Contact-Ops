@@ -6,6 +6,7 @@ import ipaddress
 import types
 import uuid
 
+import httpcore
 import httpx
 import pytest
 
@@ -323,3 +324,150 @@ def test_non_global_addresses_refused(url) -> None:
 def test_global_address_still_allowed() -> None:
     settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
     assert ssrf.enforce_outbound_url("http://93.184.215.14/", settings)
+
+
+# --- CNT49-R2: the connection is pinned to the checked address ------------
+
+
+class _RecordingBackend(httpcore.AsyncNetworkBackend):
+    """Inner backend: records the address it is asked to connect to."""
+
+    def __init__(self) -> None:
+        self.connected: list[str] = []
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.connected.append(host)
+        raise httpcore.ConnectError("test backend: no real sockets")
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise AssertionError("unix socket")
+
+    async def sleep(self, seconds: float) -> None:
+        return None
+
+
+def _rebinding_resolver(answers):
+    calls: list[str] = []
+
+    def resolve(host):
+        literal = ssrf._parse_ip_literal(host)
+        if literal is not None:
+            return [literal]
+        calls.append(host)
+        return [ipaddress.ip_address(answers[min(len(calls), len(answers)) - 1])]
+
+    return resolve, calls
+
+
+@pytest.mark.asyncio
+async def test_dns_rebinding_never_connects_to_loopback(monkeypatch) -> None:
+    # First lookup (the up-front guard) says public, every later one says
+    # 127.0.0.1: the pinned backend's own lookup sees 127.0.0.1 and refuses.
+    resolve, calls = _rebinding_resolver(["93.184.215.14", "127.0.0.1"])
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", resolve)
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
+    inner = _RecordingBackend()
+    url = "https://rebind.example.com/dav/"
+    ssrf.enforce_outbound_url(url, settings)  # passes on the public answer
+    transport = ssrf.PinnedAsyncTransport(settings, inner_backend=inner)
+    async with _REAL_CLIENT(transport=transport) as client:
+        with pytest.raises(httpx.ConnectError, match="ssrf_blocked"):
+            await client.get(url)
+    assert len(calls) == 2
+    assert inner.connected == []
+
+
+@pytest.mark.asyncio
+async def test_pinned_backend_connects_to_checked_ip_not_hostname(monkeypatch) -> None:
+    resolve, _ = _rebinding_resolver(["93.184.215.14"])
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", resolve)
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
+    inner = _RecordingBackend()
+    transport = ssrf.PinnedAsyncTransport(settings, inner_backend=inner)
+    async with _REAL_CLIENT(transport=transport) as client:
+        with pytest.raises(httpx.ConnectError, match="no real sockets"):
+            await client.get("https://dav.example.com/dav/")
+    assert inner.connected == ["93.184.215.14"]
+
+
+@pytest.mark.asyncio
+async def test_pinned_backend_refuses_mixed_answer(monkeypatch) -> None:
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", _fake_resolve)
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
+    inner = _RecordingBackend()
+    transport = ssrf.PinnedAsyncTransport(settings, inner_backend=inner)
+    async with _REAL_CLIENT(transport=transport) as client:
+        with pytest.raises(httpx.ConnectError, match="ssrf_blocked"):
+            await client.get("http://rebind.example.com/")
+    assert inner.connected == []
+
+
+@pytest.mark.asyncio
+async def test_pinned_backend_passes_allowlisted_host_by_name(monkeypatch) -> None:
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", _fake_resolve)
+    settings = types.SimpleNamespace(
+        SSRF_ALLOWED_HOSTS=["nextcloud.internal.example"], SSRF_HTTPS_ONLY=False
+    )
+    inner = _RecordingBackend()
+    transport = ssrf.PinnedAsyncTransport(settings, inner_backend=inner)
+    async with _REAL_CLIENT(transport=transport) as client:
+        with pytest.raises(httpx.ConnectError, match="no real sockets"):
+            await client.get("http://nextcloud.internal.example/c/")
+    assert inner.connected == ["nextcloud.internal.example"]
+
+
+def test_carddav_importers_use_pinned_transport(monkeypatch) -> None:
+    seen: list[object] = []
+
+    def factory(**kwargs):
+        seen.append(kwargs.get("transport"))
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", _fake_resolve)
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    import asyncio as _asyncio
+
+    for importer in (
+        _nextcloud("https://dav.example.com/c/"),
+        _icloud("https://contacts.icloud.com/"),
+    ):
+        with pytest.raises(RuntimeError, match="stop"):
+            _asyncio.run(importer.records())
+    assert len(seen) == 2
+    assert all(isinstance(t, ssrf.PinnedAsyncTransport) for t in seen)
+
+
+class _SniStream(httpcore.AsyncNetworkStream):
+    def __init__(self, record: dict) -> None:
+        self.record = record
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        self.record["sni"] = server_hostname
+        raise httpcore.ConnectError("test stream: stop after TLS handshake start")
+
+    async def read(self, max_bytes, timeout=None):  # pragma: no cover
+        return b""
+
+    async def write(self, buffer, timeout=None):  # pragma: no cover
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_pinned_connection_keeps_tls_sni_for_hostname(monkeypatch) -> None:
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", _fake_resolve)
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
+    record: dict = {}
+
+    class Backend(_RecordingBackend):
+        async def connect_tcp(self, host, port, **kwargs):
+            record["ip"], record["port"] = host, port
+            return _SniStream(record)
+
+    transport = ssrf.PinnedAsyncTransport(settings, inner_backend=Backend())
+    async with _REAL_CLIENT(transport=transport) as client:
+        with pytest.raises(httpx.ConnectError, match="stop after TLS"):
+            await client.get("https://dav.example.com/dav/")
+    assert record == {"ip": "93.184.215.14", "port": 443, "sni": "dav.example.com"}
