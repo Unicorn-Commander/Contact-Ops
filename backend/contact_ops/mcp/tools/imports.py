@@ -30,6 +30,7 @@ from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.tools.common import ToolOutput, register
+from contact_ops.security.ssrf import SSRFBlocked, enforce_outbound_url
 
 
 class ImportContactsInput(BaseModel):
@@ -175,6 +176,18 @@ def _importer(req: ImportContactsInput):
         if req.source == "google_csv":
             return GoogleCSVImporter(path=path, batch_size=req.batch_size)
         return LinkedInCSVImporter(path=path, batch_size=req.batch_size)
+    if req.url is not None:
+        # Refuse a hostile CardDAV URL here so the caller gets VALIDATION_FAILED
+        # instead of a failed background job; the importers enforce it again
+        # on every request (redirect hops included).
+        from contact_ops.core.config import get_settings
+
+        try:
+            enforce_outbound_url(req.url, get_settings())
+        except SSRFBlocked as exc:
+            raise ToolError(
+                VALIDATION_FAILED, f"url refused by the outbound URL guard: {exc.reason}"
+            ) from exc
     if req.source == "nextcloud":
         return NextcloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
     return ICloudCardDAVImporter(url=req.url, batch_size=req.batch_size)

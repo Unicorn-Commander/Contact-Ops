@@ -9,9 +9,15 @@ import httpx
 from contact_ops.core.config import get_settings
 from contact_ops.importers.base import CanonicalImportRecord, Importer, SourceKind
 from contact_ops.importers.vcard import record_from_vcard_text
-from contact_ops.security.ssrf import validate_outbound_url
+from contact_ops.security.ssrf import (
+    enforce_outbound_url,
+    enforcing_request_hook,
+    validate_outbound_url,
+)
 
-DEFAULT_NEXTCLOUD_URL = "https://cloud.example.com/remote.php/dav/addressbooks/users/aaron/contacts/"
+DEFAULT_NEXTCLOUD_URL = (
+    "https://cloud.example.com/remote.php/dav/addressbooks/users/aaron/contacts/"
+)
 
 
 class NextcloudCardDAVImporter(Importer):
@@ -23,6 +29,9 @@ class NextcloudCardDAVImporter(Importer):
         username: str | None = None,
         password: str | None = None,
     ) -> None:
+        # A caller-supplied URL (MCP import_contacts) is hostile input; the
+        # operator-configured env/default URL is not.
+        self._user_url = url is not None
         configured_url = url or os.environ.get("NEXTCLOUD_CARDDAV_URL") or DEFAULT_NEXTCLOUD_URL
         self.url = configured_url.rstrip("/") + "/"
         self.username = username or os.environ.get("NEXTCLOUD_CARDDAV_USER")
@@ -36,10 +45,20 @@ class NextcloudCardDAVImporter(Importer):
     async def records(self) -> list[CanonicalImportRecord]:
         if not self.username or not self.password:
             raise RuntimeError("NEXTCLOUD_CARDDAV_USER and NEXTCLOUD_CARDDAV_PASSWORD are required")
-        # SSRF guard on the user-supplied CardDAV URL. Dormant/shadow by default
-        # (returns the url + logs); raises SSRFBlocked only once enforced.
-        await validate_outbound_url(self.url, get_settings())
-        async with httpx.AsyncClient(auth=(self.username, self.password), timeout=30) as client:
+        # SSRF guard on a user-supplied CardDAV URL: ALWAYS enforced, whatever
+        # SSRF_GUARD_ENABLED / SSRF_SHADOW say, up front and on every request
+        # the client sends (redirect hops included) via the request hook.
+        hooks: dict[str, list] = {}
+        if self._user_url:
+            settings = get_settings()
+            enforce_outbound_url(self.url, settings)
+            hooks = {"request": [enforcing_request_hook(settings)]}
+        else:
+            # Operator-configured URL (env/default): global dormant/shadow policy.
+            await validate_outbound_url(self.url, get_settings())
+        async with httpx.AsyncClient(
+            auth=(self.username, self.password), timeout=30, event_hooks=hooks
+        ) as client:
             hrefs = await _list_vcard_hrefs(client, self.url)
             records: list[CanonicalImportRecord] = []
             for batch in _chunks(hrefs, self.batch_size):

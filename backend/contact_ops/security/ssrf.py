@@ -50,7 +50,7 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 
-class SSRFBlocked(Exception):
+class SSRFBlocked(Exception):  # noqa: N818 - public name used across the codebase
     """Raised when an outbound URL is denied by the egress guard.
 
     Only raised in ENFORCE mode (``SSRF_GUARD_ENABLED`` True and
@@ -157,7 +157,8 @@ def _evaluate(url: str, settings) -> str | None:
         return f"unparseable_url:{exc}"
 
     scheme = (parts.scheme or "").lower()
-    allowed_schemes = {"https"} if getattr(settings, "SSRF_HTTPS_ONLY", False) else {"http", "https"}
+    https_only = getattr(settings, "SSRF_HTTPS_ONLY", False)
+    allowed_schemes = {"https"} if https_only else {"http", "https"}
     if scheme not in allowed_schemes:
         return f"scheme_not_allowed:{scheme or '(none)'}"
 
@@ -265,6 +266,56 @@ async def check_outbound(url: str, settings) -> tuple[bool, str | None]:
 
     logger.warning("ssrf_blocked", url=url, host=host, reason=reason)
     return False, reason
+
+
+def enforce_outbound_url(url: str, settings) -> str:
+    """Always-on variant of :func:`validate_outbound_url` for hostile URLs.
+
+    Ignores ``SSRF_GUARD_ENABLED`` / ``SSRF_SHADOW`` and the
+    ``SSRF_ALLOW_PRIVATE_NETWORKS`` escape hatch: used where a tenant user
+    supplies the target (CardDAV import URLs). Only ``SSRF_ALLOWED_HOSTS``
+    re-permits a named suite host. Raises :class:`SSRFBlocked` on refusal.
+    Every resolved address is checked; the DNS-rebinding window described in
+    the module docstring still applies (httpx resolves again at connect).
+    """
+    policy = _StrictPolicy(
+        SSRF_ALLOWED_HOSTS=list(getattr(settings, "SSRF_ALLOWED_HOSTS", None) or []),
+        SSRF_HTTPS_ONLY=bool(getattr(settings, "SSRF_HTTPS_ONLY", False)),
+    )
+    reason = _evaluate(url, policy)
+    if reason is None:
+        return url
+    logger.warning("ssrf_blocked", url=url, host=_safe_host(url), reason=reason, enforced="always")
+    raise SSRFBlocked(reason, url=url)
+
+
+def enforcing_request_hook(settings):
+    """httpx ``event_hooks["request"]`` callable running :func:`enforce_outbound_url`.
+
+    httpx calls request hooks before EVERY request it sends, including each
+    redirect hop it follows, so a 30x to a private address is refused before
+    the hop is connected.
+    """
+
+    async def _hook(request: httpx.Request) -> None:
+        enforce_outbound_url(str(request.url), settings)
+
+    return _hook
+
+
+class _StrictPolicy:
+    SSRF_ALLOW_PRIVATE_NETWORKS = False
+
+    def __init__(self, *, SSRF_ALLOWED_HOSTS: list[str], SSRF_HTTPS_ONLY: bool) -> None:  # noqa: N803
+        self.SSRF_ALLOWED_HOSTS = SSRF_ALLOWED_HOSTS
+        self.SSRF_HTTPS_ONLY = SSRF_HTTPS_ONLY
+
+
+def _safe_host(url: str) -> str | None:
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
 
 
 def build_ssrf_safe_client(settings, **kwargs) -> httpx.AsyncClient:

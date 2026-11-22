@@ -1,0 +1,210 @@
+"""I2: CardDAV importers always enforce the SSRF guard on a user-supplied URL."""
+
+from __future__ import annotations
+
+import ipaddress
+import types
+import uuid
+
+import httpx
+import pytest
+
+import contact_ops.core.config as config_module
+import contact_ops.importers.icloud_carddav as icloud_module
+import contact_ops.importers.nextcloud_carddav as nextcloud_module
+from contact_ops.importers.icloud_carddav import ICloudCardDAVImporter
+from contact_ops.importers.nextcloud_carddav import NextcloudCardDAVImporter
+from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
+from contact_ops.mcp.tools import imports as imports_tool
+from contact_ops.security import ssrf
+from contact_ops.security.ssrf import SSRFBlocked
+
+_REAL_CLIENT = httpx.AsyncClient
+TENANT = uuid.UUID("00000000-0000-4000-8000-0000000000a2")
+
+# Fictional DNS: no network in tests.
+DNS = {
+    "dav.example.com": ["93.184.215.14"],
+    "contacts.icloud.com": ["17.253.144.10"],
+    "rebind.example.com": ["93.184.215.15", "10.1.2.3"],
+    "metadata.example.com": ["169.254.169.254"],
+    "nextcloud.internal.example": ["10.20.0.5"],
+}
+
+VCARD = "BEGIN:VCARD\nVERSION:4.0\nUID:r1\nFN:Remote Person\nEMAIL:REMOVED\nEND:VCARD\n"
+
+BLOCKED_URLS = [
+    "http://127.0.0.1/dav/",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/dav/",
+    "http://192.168.1.10/dav/",
+    "http://172.16.0.1/dav/",
+    "http://[::1]/dav/",
+    "http://[fd00::1]/dav/",
+    "http://[fe80::1]/dav/",
+    "http://0.0.0.0/dav/",
+    "http://[::ffff:127.0.0.1]/dav/",
+    "file:///etc/passwd",
+    "gopher://dav.example.com/",
+    "http://user:REMOVED/",
+    "http://metadata.example.com/",
+    "http://rebind.example.com/",
+    "http://nxdomain.example.com/",
+]
+
+
+def _fake_resolve(host: str):
+    stripped = host.strip("[]")
+    try:
+        return [ipaddress.ip_address(stripped)]
+    except ValueError:
+        pass
+    import socket
+
+    if host not in DNS:
+        raise socket.gaierror(f"no such host {host}")
+    return [ipaddress.ip_address(a) for a in DNS[host]]
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.redirect_to: str | None = None
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.sent.append(str(request.url))
+        if self.redirect_to and len(self.sent) == 1:
+            return httpx.Response(301, headers={"Location": self.redirect_to})
+        if request.method == "REPORT":
+            body = (
+                '<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">'
+                "<d:response><d:href>/c/r1.vcf</d:href><d:propstat><d:prop>"
+                f"<card:address-data>{VCARD}</card:address-data>"
+                "</d:prop></d:propstat></d:response></d:multistatus>"
+            )
+        else:
+            body = (
+                '<d:multistatus xmlns:d="DAV:"><d:response>'
+                "<d:href>/c/r1.vcf</d:href></d:response></d:multistatus>"
+            )
+        return httpx.Response(207, text=body)
+
+
+@pytest.fixture
+def net(monkeypatch):
+    """Mock HTTP transport + fictional DNS + guard flags OFF (shipped defaults)."""
+    rec = Recorder()
+    settings = types.SimpleNamespace(
+        SSRF_GUARD_ENABLED=False,
+        SSRF_SHADOW=True,
+        SSRF_HTTPS_ONLY=False,
+        SSRF_ALLOW_PRIVATE_NETWORKS=True,  # even the escape hatch must not open it
+        SSRF_ALLOWED_HOSTS=[],
+        IMPORT_STAGING_DIR=None,
+    )
+    rec.settings = settings
+    for module in (config_module, nextcloud_module, icloud_module):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", _fake_resolve)
+
+    def factory(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(rec.handler)
+        return _REAL_CLIENT(**kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    return rec
+
+
+def _nextcloud(url: str) -> NextcloudCardDAVImporter:
+    return NextcloudCardDAVImporter(url=url, username="u", password="test-password")  # noqa: S106
+
+
+def _icloud(url: str) -> ICloudCardDAVImporter:
+    return ICloudCardDAVImporter(url=url, apple_id="a", app_password="test-password")  # noqa: S106
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make", [_nextcloud, _icloud], ids=["nextcloud", "icloud"])
+@pytest.mark.parametrize("url", BLOCKED_URLS)
+async def test_carddav_refuses_internal_url_before_any_request(net, make, url) -> None:
+    with pytest.raises(SSRFBlocked):
+        await make(url).records()
+    assert net.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["nextcloud", "icloud"])
+@pytest.mark.parametrize("url", BLOCKED_URLS)
+async def test_mcp_import_refuses_internal_url_with_validation_failed(net, source, url) -> None:
+    req = imports_tool.ImportContactsInput(source=source, url=url, tenant_id=TENANT)
+    with pytest.raises(ToolError) as exc:
+        imports_tool._importer(req)
+    assert exc.value.code == VALIDATION_FAILED
+    assert net.sent == []
+
+
+@pytest.mark.asyncio
+async def test_nextcloud_does_not_follow_redirect_to_loopback(net) -> None:
+    # The Nextcloud client never auto-follows; the 301 surfaces as an error.
+    net.redirect_to = "http://127.0.0.1:8080/admin/"
+    with pytest.raises(httpx.HTTPStatusError):
+        await _nextcloud("https://dav.example.com/c/").records()
+    assert net.sent == ["https://dav.example.com/c/"]
+
+
+@pytest.mark.asyncio
+async def test_icloud_refuses_redirect_hop_to_loopback(net) -> None:
+    net.redirect_to = "http://127.0.0.1:8080/admin/"
+    with pytest.raises(SSRFBlocked):
+        await _icloud("https://contacts.icloud.com/").records()
+    assert net.sent == ["https://contacts.icloud.com/.well-known/carddav"]
+
+
+@pytest.mark.asyncio
+async def test_icloud_refuses_redirect_hop_to_metadata_by_name(net) -> None:
+    net.redirect_to = "http://metadata.example.com/latest/"
+    with pytest.raises(SSRFBlocked):
+        await _icloud("https://contacts.icloud.com/").records()
+    assert len(net.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_nextcloud_public_url_is_attempted(net) -> None:
+    records = await _nextcloud("https://dav.example.com/c/").records()
+    assert records[0].display_name == "Remote Person"
+    assert net.sent and all(u.startswith("https://dav.example.com/") for u in net.sent)
+
+
+@pytest.mark.asyncio
+async def test_icloud_public_url_is_attempted(net) -> None:
+    records = await _icloud("https://contacts.icloud.com/").records()
+    assert records[0].emails[0].address == "REMOVED"
+    assert net.sent
+
+
+@pytest.mark.asyncio
+async def test_allowlisted_internal_host_is_attempted(net) -> None:
+    net.settings.SSRF_ALLOWED_HOSTS = ["nextcloud.internal.example"]
+    url = "http://nextcloud.internal.example/c/"
+    req = imports_tool.ImportContactsInput(source="nextcloud", url=url, tenant_id=TENANT)
+    imports_tool._importer(req)  # no ToolError
+    records = await _nextcloud(url).records()
+    assert records
+    assert net.sent[0] == url
+
+
+@pytest.mark.asyncio
+async def test_allowlist_does_not_open_other_internal_hosts(net) -> None:
+    net.settings.SSRF_ALLOWED_HOSTS = ["nextcloud.internal.example"]
+    with pytest.raises(SSRFBlocked):
+        await _nextcloud("http://10.20.0.5/c/").records()
+    assert net.sent == []
+
+
+@pytest.mark.asyncio
+async def test_operator_default_url_is_not_user_input(net, monkeypatch) -> None:
+    """Env/default CardDAV URLs (CLI, connectors) keep the global guard policy."""
+    monkeypatch.setenv("NEXTCLOUD_CARDDAV_URL", "http://10.20.0.5/c/")
+    importer = NextcloudCardDAVImporter(username="u", password="test-password")  # noqa: S106
+    assert await importer.records()
+    assert net.sent[0] == "http://10.20.0.5/c/"
