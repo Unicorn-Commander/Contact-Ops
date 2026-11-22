@@ -25,6 +25,7 @@ def main() -> NoReturn:
 async def _main() -> int:
     parser = _parser()
     args = parser.parse_args()
+    _check_args(parser, args)
     source = args.source
     importer = _importer(source, args)
     records = await importer.records()
@@ -117,9 +118,11 @@ def _parser() -> argparse.ArgumentParser:
 
 def _importer(source: SourceKind, args: argparse.Namespace) -> Importer:
     # Operator-only and unconfined BY DESIGN: whoever runs this CLI already has
-    # a shell on the server, so --file may name any path and --url may use the
-    # ambient CardDAV account. The tenant-facing MCP import_contacts tool is
-    # the confined path (IMPORT_STAGING_DIR, SSRF guard, no caller URL).
+    # a shell on the server, so --file may name any path and, for Nextcloud
+    # only, --url may use the ambient NEXTCLOUD_CARDDAV_* account (iCloud takes
+    # no --url: it always discovers from the Apple endpoint). The tenant-facing
+    # MCP import_contacts tool is the confined path (IMPORT_STAGING_DIR, SSRF
+    # guard, no caller URL, no env-account import).
     if source == "vcard":
         _require_file(args.path)
         return VCardImporter(path=args.path, batch_size=args.batch_size)
@@ -136,6 +139,12 @@ def _importer(source: SourceKind, args: argparse.Namespace) -> Importer:
             url=args.url, batch_size=args.batch_size, operator_supplied=True
         )
     return ICloudCardDAVImporter(url=args.url, batch_size=args.batch_size)
+
+
+def _check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refuse argument combinations that have no meaning (exit 2, one line)."""
+    if args.source == "icloud" and args.url:
+        parser.error("--url is not accepted for --source icloud (only nextcloud takes --url)")
 
 
 def _require_file(path: str | None) -> None:

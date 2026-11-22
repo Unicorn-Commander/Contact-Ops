@@ -555,3 +555,37 @@ async def test_pinned_connection_keeps_tls_sni_for_hostname(monkeypatch) -> None
         with pytest.raises(httpx.ConnectError, match="stop after TLS"):
             await client.get("https://dav.example.com/dav/")
     assert record == {"ip": "93.184.215.14", "port": 443, "sni": "dav.example.com"}
+
+
+# --- CNT49-S5: the CLI refuses --url for icloud with a clean error --------
+
+
+def test_cli_refuses_url_for_icloud(monkeypatch, capsys) -> None:
+    from contact_ops.cli import import_contacts as cli
+
+    built: list[str] = []
+    monkeypatch.setattr(cli, "ICloudCardDAVImporter", lambda **kw: built.append("icloud"))
+    parser = cli._parser()
+    args = parser.parse_args(
+        ["--source", "icloud", "--url", "https://dav.example.com/", "--tenant", "t"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli._check_args(parser, args)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err.strip().splitlines()
+    assert err[-1].endswith(
+        "--url is not accepted for --source icloud (only nextcloud takes --url)"
+    )
+    assert "Traceback" not in "\n".join(err)
+    assert built == []
+
+
+def test_cli_accepts_url_for_nextcloud_and_icloud_without_url() -> None:
+    from contact_ops.cli import import_contacts as cli
+
+    parser = cli._parser()
+    for argv in (
+        ["--source", "nextcloud", "--url", "https://dav.example.com/", "--tenant", "t"],
+        ["--source", "icloud", "--tenant", "t"],
+    ):
+        cli._check_args(parser, parser.parse_args(argv))  # no exit
