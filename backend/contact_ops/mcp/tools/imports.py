@@ -4,15 +4,23 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import stat
 import uuid
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import cast
 
 import sqlalchemy as sa
 from pydantic import BaseModel, Field, model_validator
 
-from contact_ops.importers.base import ProvenanceContext, SourceKind
+from contact_ops.importers.base import (
+    CanonicalImportRecord,
+    Importer,
+    ProvenanceContext,
+    SourceKind,
+)
 from contact_ops.importers.google_csv import GoogleCSVImporter
-from contact_ops.importers.icloud_carddav import ICloudCardDAVImporter
 from contact_ops.importers.job_runner import (
     _TASKS,
     cancel_job,
@@ -22,7 +30,6 @@ from contact_ops.importers.job_runner import (
 )
 from contact_ops.importers.linkedin_csv import LinkedInCSVImporter
 from contact_ops.importers.mcp_writer import MCPImporterWriter
-from contact_ops.importers.nextcloud_carddav import NextcloudCardDAVImporter
 from contact_ops.importers.vcard import VCardImporter
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
@@ -74,10 +81,11 @@ async def import_contacts(ctx: MCPContext, req: ImportContactsInput) -> ImportCo
     require_scopes(ctx, ("person:write", "person:bulk"))
     if req.tenant_id != ctx.tenant_id:
         raise ToolError(VALIDATION_FAILED, "tenant_id must match caller tenant")
+    # The staged file is read and parsed exactly ONCE here; the job gets the
+    # importer and the parsed records, never the path (no second read).
     importer = _importer(req)
-    estimated = None
-    if req.file_uri:
-        estimated = len(await importer.records())
+    records = await importer.records()
+    estimated = len(records)
     handle = await create_import_job(
         ctx,
         source=req.source,
@@ -87,6 +95,8 @@ async def import_contacts(ctx: MCPContext, req: ImportContactsInput) -> ImportCo
     _TASKS[handle.job_id] = asyncio.create_task(
         _run_import_job(
             req=req,
+            importer=importer,
+            records=records,
             job_id=handle.job_id,
             user_id=ctx.user_id,
             actor_chain=ctx.actor_chain,
@@ -120,21 +130,138 @@ async def cancel_import_job(ctx: MCPContext, req: ImportJobStatusInput) -> Cance
     return CancelImportJobOutput(job_id=req.job_id, cancelled=await cancel_job(ctx, req.job_id))
 
 
+_FILE_SOURCES = frozenset({"vcard", "google_csv", "linkedin_csv"})
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_FILE_IMPORTS_DISABLED = (
+    "file imports through MCP are disabled on this server; upload through the import API"
+)
+_URL_REFUSED = (
+    "url is not accepted: import_contacts takes no per-call CardDAV credentials and never "
+    "sends the server's own CardDAV account to a caller-supplied url"
+)
+_ENV_ACCOUNT_REFUSED = (
+    "imports from the server's own CardDAV account run only from the operator CLI"
+)
+# Same cap as the REST uploads (services.vcard_import.MAX_VCARD_SIZE_BYTES,
+# services.csv_import.MAX_CSV_SIZE_BYTES).
+MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024
+_FILE_TOO_LARGE = "file_uri exceeds 50 MiB; upload through the import API"
+_FILE_URI_REFUSED = (
+    "file_uri must be a relative file name inside the server's import staging directory"
+)
+
+
+def _staged_import_path(file_uri: str | None) -> Path:
+    """Map an MCP ``file_uri`` to a real file inside IMPORT_STAGING_DIR.
+
+    The single gate for every file-based MCP import: nothing is opened or read
+    here, and no importer is built from an unchecked path. Refused: an unset
+    staging dir, a scheme, an absolute path, ``~``, ``..``, NUL, and anything
+    (symlinks included) that resolves outside the resolved staging dir.
+    """
+    from contact_ops.core.config import get_settings
+
+    staging = get_settings().IMPORT_STAGING_DIR
+    if not staging:
+        raise ToolError(VALIDATION_FAILED, _FILE_IMPORTS_DISABLED)
+    name = file_uri or ""
+    if (
+        not name.strip()
+        or "\x00" in name
+        or _SCHEME_RE.match(name)
+        or name.startswith(("~", "/", "\\"))
+        or PurePosixPath(name).is_absolute()
+        or PureWindowsPath(name).is_absolute()
+        or PureWindowsPath(name).drive
+        or ".." in re.split(r"[\\/]", name)
+    ):
+        raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED)
+    try:
+        root = Path(staging).resolve(strict=True)
+        candidate = (root / name).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED) from exc
+    if not candidate.is_relative_to(root) or candidate == root or not candidate.is_file():
+        raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED)
+    return candidate
+
+
+def _read_staged_file(path: Path, file_uri: str) -> str:
+    """Open the checked staging file ONCE and return its text.
+
+    Closes the check-then-reopen window: every path component is opened
+    relative to the staging dir fd with O_NOFOLLOW (a component swapped for a
+    symlink after the check fails), the final fd must be a regular file with
+    st_nlink == 1 (a hardlink to an outside file is refused) on the staging
+    dir's device, and it must be the same inode the resolve-check saw. The
+    importers get the text, never the path, so nothing re-opens it by name.
+    """
+    from contact_ops.core.config import get_settings
+
+    root = Path(cast(str, get_settings().IMPORT_STAGING_DIR)).resolve(strict=True)
+    parts = PurePosixPath(file_uri.replace("\\", "/")).parts
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fds: list[int] = []
+    try:
+        try:
+            fds.append(os.open(root, flags | os.O_DIRECTORY))
+            for part in parts[:-1]:
+                fds.append(os.open(part, flags | os.O_DIRECTORY, dir_fd=fds[-1]))
+            fds.append(os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fds[-1]))
+        except OSError as exc:
+            raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED) from exc
+        info = os.fstat(fds[-1])
+        checked = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_dev != os.fstat(fds[0]).st_dev
+            or (info.st_dev, info.st_ino) != (checked.st_dev, checked.st_ino)
+        ):
+            raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED)
+        if info.st_size > MAX_STAGED_FILE_BYTES:
+            raise ToolError(VALIDATION_FAILED, _FILE_TOO_LARGE)
+        with os.fdopen(fds.pop(), "rb") as handle:
+            # Bounded read: a file that grows after fstat is still capped.
+            data = handle.read(MAX_STAGED_FILE_BYTES + 1)
+        if len(data) > MAX_STAGED_FILE_BYTES:
+            raise ToolError(VALIDATION_FAILED, _FILE_TOO_LARGE)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ToolError(VALIDATION_FAILED, "file_uri is not UTF-8 text") from exc
+
+
 def _importer(req: ImportContactsInput):
-    if req.source == "vcard":
-        return VCardImporter(path=cast(str, req.file_uri), batch_size=req.batch_size)
-    if req.source == "google_csv":
-        return GoogleCSVImporter(path=cast(str, req.file_uri), batch_size=req.batch_size)
-    if req.source == "linkedin_csv":
-        return LinkedInCSVImporter(path=cast(str, req.file_uri), batch_size=req.batch_size)
-    if req.source == "nextcloud":
-        return NextcloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
-    return ICloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
+    if req.source in _FILE_SOURCES:
+        path = _staged_import_path(req.file_uri)
+        text = _read_staged_file(path, cast(str, req.file_uri))
+        if req.source == "vcard":
+            return VCardImporter(path=path, content=text, batch_size=req.batch_size)
+        if req.source == "google_csv":
+            return GoogleCSVImporter(path=path, content=text, batch_size=req.batch_size)
+        return LinkedInCSVImporter(path=path, content=text, batch_size=req.batch_size)
+    if req.url is not None:
+        # A caller URL would be sent the server's ambient CardDAV account
+        # (NEXTCLOUD_CARDDAV_* / ICLOUD_*), and this tool takes no per-call
+        # credentials, so a url is refused outright (no DNS, no request).
+        raise ToolError(VALIDATION_FAILED, _URL_REFUSED)
+    # With no url the importers read the OPERATOR's env account
+    # (NEXTCLOUD_CARDDAV_* / ICLOUD_*). The MCP role claim can carry a tenant
+    # membership role, so no role check here proves platform authority: the
+    # env-account import is refused over MCP for everyone and stays on the
+    # operator CLI (cli/import_contacts.py). Nothing is built or sent.
+    raise ToolError(VALIDATION_FAILED, _ENV_ACCOUNT_REFUSED)
 
 
 async def _run_import_job(
     *,
     req: ImportContactsInput,
+    importer: Importer,
+    records: list[CanonicalImportRecord],
     job_id: uuid.UUID,
     user_id: str,
     actor_chain: dict[str, object],
@@ -170,8 +297,6 @@ async def _run_import_job(
         await bind_session_context(db, str(req.tenant_id), uc_uid, settings)
         await bind_session_context(audit_db, str(req.tenant_id), uc_uid, settings)
         try:
-            importer = _importer(req)
-            records = await importer.records()
             ctx = MCPContext(
                 tenant_id=req.tenant_id,
                 user_id=user_id,

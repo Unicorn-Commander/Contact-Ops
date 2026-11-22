@@ -27,7 +27,13 @@ class ICloudCardDAVImporter(Importer):
         apple_id: str | None = None,
         app_password: str | None = None,
     ) -> None:
-        self.url = (url or DEFAULT_ICLOUD_URL).rstrip("/") + "/"
+        if url is not None:
+            # Discovery always starts at DEFAULT_ICLOUD_DISCOVERY_URL, so a
+            # caller url would be checked and then silently ignored: refuse it.
+            raise ValueError(
+                "icloud imports always use Apple's CardDAV discovery; url is not accepted"
+            )
+        self.url = DEFAULT_ICLOUD_URL
         self.apple_id = apple_id or os.environ.get("ICLOUD_APPLE_ID")
         self.app_password = app_password or os.environ.get("ICLOUD_APP_PASSWORD")
         super().__init__(source_uri=self.url, batch_size=batch_size)

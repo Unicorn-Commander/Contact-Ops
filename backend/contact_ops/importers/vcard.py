@@ -109,8 +109,13 @@ def record_from_canonical(
 
 
 class VCardImporter(Importer):
-    def __init__(self, *, path: str | Path, batch_size: int = 50) -> None:
+    def __init__(
+        self, *, path: str | Path, batch_size: int = 50, content: str | None = None
+    ) -> None:
+        # ``content``: text the caller already read (MCP staging import);
+        # ``path`` is then only the provenance URI and is never opened.
         self.path = Path(path).expanduser()
+        self.content = content
         super().__init__(source_uri=file_uri(self.path), batch_size=batch_size)
 
     @property
@@ -118,7 +123,9 @@ class VCardImporter(Importer):
         return "vcard"
 
     async def records(self) -> list[CanonicalImportRecord]:
-        text = self.path.read_text(encoding="utf-8-sig")
+        text = self.content
+        if text is None:
+            text = self.path.read_text(encoding="utf-8-sig")
         blocks = split_vcards(text)
         return [record_from_vcard_text(block) for block in blocks]
 

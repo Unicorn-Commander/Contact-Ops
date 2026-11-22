@@ -1,10 +1,20 @@
 # ruff: noqa: I001
 
+import ipaddress
+
 import httpx
 import pytest
 
 from contact_ops.importers.icloud_carddav import ICloudCardDAVImporter
 from contact_ops.importers.nextcloud_carddav import NextcloudCardDAVImporter
+from contact_ops.security import ssrf
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch) -> None:
+    # The user-URL SSRF guard resolves the host; keep tests off the network.
+    public = [ipaddress.ip_address("93.184.215.14")]
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", lambda host: public)
 
 
 VCARD = """BEGIN:VCARD
@@ -34,7 +44,6 @@ async def test_nextcloud_carddav_fetches_vcards(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_icloud_carddav_fetches_vcards_after_discovery(monkeypatch) -> None:
     importer = ICloudCardDAVImporter(
-        url="https://contacts.example/",
         apple_id="a",
         app_password="test-password",  # noqa: S106
     )

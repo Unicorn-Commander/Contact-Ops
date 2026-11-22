@@ -27,30 +27,32 @@ The module is wired into the app conditionally in ``main.py`` (not here); it
 reads all of its tuning from the ``Settings`` object passed to its callables —
 it never imports ``get_settings`` itself, so it stays trivially testable.
 
-Residual TOCTOU: this is a best-effort guard. We resolve the hostname, assert
-every resolved address is public, then hand the ORIGINAL url (hostname intact)
-to httpx, which resolves it again at connect time. A hostile DNS server can
-answer "public" on our probe and "169.254.169.254" on httpx's connect
-(DNS-rebinding). Fully closing that window requires a custom httpx transport
-that pins the validated IP into the socket connection; that is a deliberate
-follow-up (see ``build_ssrf_safe_client``). What ships here already blocks the
-overwhelming-majority static-target SSRF cases and disables redirect-based
-bypass, which is correct-and-shippable now.
+Residual TOCTOU: :func:`validate_outbound_url` alone resolves the hostname,
+asserts every address is public, then hands the ORIGINAL url to httpx, which
+resolves it again at connect time (a DNS-rebinding window). Hostile,
+caller-supplied URLs (CardDAV imports) close that window with
+:class:`PinnedAsyncTransport`: its network backend resolves once at connect,
+checks every address, and connects to that checked IP while TLS SNI and
+verification stay on the hostname. Other callers (federation, the dormant
+shadow path) still have the window.
 """
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import re
 import socket
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 import structlog
 
 logger = structlog.get_logger(__name__)
 
 
-class SSRFBlocked(Exception):
+class SSRFBlocked(Exception):  # noqa: N818 - public name used across the codebase
     """Raised when an outbound URL is denied by the egress guard.
 
     Only raised in ENFORCE mode (``SSRF_GUARD_ENABLED`` True and
@@ -78,22 +80,32 @@ _METADATA_ADDRS: frozenset[str] = frozenset(
 )
 
 
+# Ranges denied regardless of what ``ipaddress`` says about them.
+# 192.0.0.0/24 (IETF protocol assignments, RFC 6890): 192.0.0.9 (PCP anycast)
+# and 192.0.0.10 (TURN anycast) are ``is_global`` on Python 3.12.
+_DENY_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("192.0.0.0/24"),
+)
+
+
 def _is_blocked_ip(ip: ipaddress._BaseAddress) -> str | None:
     """Return a reason string if ``ip`` is non-public, else None.
 
     Rejects RFC-1918 / loopback / link-local / reserved / multicast /
-    unspecified ranges plus the explicit cloud-metadata addresses. An
-    IPv4-mapped IPv6 address (``::ffff:a.b.c.d``) is unwrapped first so a
-    private v4 target can't sneak in wearing a v6 costume.
+    unspecified ranges plus the explicit cloud-metadata addresses, and then
+    EVERY address that is not ``is_global`` (CGNAT 100.64.0.0/10 - where the
+    suite's Tailscale hosts live - 198.18.0.0/15, docs ranges, ...). The
+    IETF protocol-assignment block 192.0.0.0/24 is denied explicitly: Python
+    marks 192.0.0.9 and 192.0.0.10 ``is_global``. An IPv4-mapped
+    (``::ffff:a.b.c.d``) or NAT64 (``64:ff9b::/96``) IPv6 address is unwrapped
+    first so a private v4 target can't sneak in wearing a v6 costume.
     """
-    # Unwrap IPv4-mapped / IPv4-compatible IPv6 so e.g. ::ffff:169.254.169.254
-    # is evaluated as the v4 address it really targets.
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        ip = mapped
+    ip = _unwrap_v4(ip)
 
     if str(ip) in _METADATA_ADDRS:
         return "cloud_metadata"
+    if any(ip in net for net in _DENY_NETS if net.version == ip.version):
+        return "denied_range"
     if ip.is_loopback:
         return "loopback"
     if ip.is_link_local:
@@ -106,7 +118,46 @@ def _is_blocked_ip(ip: ipaddress._BaseAddress) -> str | None:
         return "reserved"
     if ip.is_private:
         return "private"
+    if not ip.is_global:
+        return "non_global"
     return None
+
+
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _unwrap_v4(ip: ipaddress._BaseAddress) -> ipaddress._BaseAddress:
+    """Return the IPv4 address an IPv6 address embeds, else ``ip`` unchanged."""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return ip
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip in _NAT64_PREFIX:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip
+
+
+def _parse_ip_literal(host: str) -> ipaddress._BaseAddress | None:
+    """Parse a host that is an IP literal in ANY form a resolver accepts.
+
+    Besides dotted quads and bracketed IPv6 this catches the legacy inet_aton
+    spellings (``2130706433``, ``0x7f.1``, ``0177.0.0.1``, ``127.1``) that
+    getaddrinfo would quietly turn into 127.0.0.1.
+    """
+    stripped = host.strip("[]")
+    try:
+        return ipaddress.ip_address(stripped.split("%", 1)[0])
+    except ValueError:
+        pass
+    if _INET_ATON_RE.match(stripped):
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(stripped))
+        except OSError:
+            return None
+    return None
+
+
+_INET_ATON_RE = re.compile(r"^(0[xX][0-9a-fA-F]*|[0-9]+)(\.(0[xX][0-9a-fA-F]*|[0-9]+)){0,3}$")
 
 
 def _resolve_all_ips(host: str) -> list[ipaddress._BaseAddress]:
@@ -119,11 +170,9 @@ def _resolve_all_ips(host: str) -> list[ipaddress._BaseAddress]:
     A bare IP literal is parsed directly (getaddrinfo would echo it, but parsing
     avoids a needless syscall and normalizes bracketed v6).
     """
-    stripped = host.strip("[]")
-    try:
-        return [ipaddress.ip_address(stripped)]
-    except ValueError:
-        pass
+    literal = _parse_ip_literal(host)
+    if literal is not None:
+        return [literal]
 
     results: list[ipaddress._BaseAddress] = []
     # AF_UNSPEC → both A and AAAA. Raises socket.gaierror on NXDOMAIN/timeout.
@@ -157,7 +206,8 @@ def _evaluate(url: str, settings) -> str | None:
         return f"unparseable_url:{exc}"
 
     scheme = (parts.scheme or "").lower()
-    allowed_schemes = {"https"} if getattr(settings, "SSRF_HTTPS_ONLY", False) else {"http", "https"}
+    https_only = getattr(settings, "SSRF_HTTPS_ONLY", False)
+    allowed_schemes = {"https"} if https_only else {"http", "https"}
     if scheme not in allowed_schemes:
         return f"scheme_not_allowed:{scheme or '(none)'}"
 
@@ -218,26 +268,23 @@ async def validate_outbound_url(url: str, settings) -> str:
     True                  False         if unsafe: log ``ssrf_blocked``, RAISE
     ====================  ============  ===========================================
 
-    Safe URLs always return unchanged. Despite the ``async`` signature (so
-    callers can ``await`` it uniformly and a future transport-pinning version
-    can do async resolution), the current implementation does blocking DNS via
-    ``socket.getaddrinfo``; resolves are small and cached by the OS, acceptable
-    for the pre-flight check. A follow-up can move it to a thread executor.
+    Safe URLs always return unchanged. The policy check resolves the host with
+    the blocking ``socket.getaddrinfo``, so it runs in a worker thread
+    (``asyncio.to_thread``) and never stalls the event loop.
     """
     if not getattr(settings, "SSRF_GUARD_ENABLED", False):
         return url
 
-    reason = _evaluate(url, settings)
+    reason = await asyncio.to_thread(_evaluate, url, settings)
     if reason is None:
         return url
 
     shadow = getattr(settings, "SSRF_SHADOW", True)
-    host = urlsplit(url).hostname
     if shadow:
-        logger.info("ssrf_would_block", url=url, host=host, reason=reason)
+        logger.info("ssrf_would_block", **_log_target(url), reason=reason)
         return url
 
-    logger.warning("ssrf_blocked", url=url, host=host, reason=reason)
+    logger.warning("ssrf_blocked", **_log_target(url), reason=reason)
     raise SSRFBlocked(reason, url=url)
 
 
@@ -248,23 +295,169 @@ async def check_outbound(url: str, settings) -> tuple[bool, str | None]:
     to branch on the result (e.g. validating a redirect ``Location`` mid-stream)
     rather than catch an exception. ``allowed`` honors the same shadow/enforce
     semantics: in shadow mode an unsafe URL returns ``(True, reason)`` so the
-    caller can proceed while the reason is still surfaced for logging.
+    caller can proceed while the reason is still surfaced for logging. Like
+    :func:`validate_outbound_url`, the DNS lookup runs in a worker thread.
     """
     if not getattr(settings, "SSRF_GUARD_ENABLED", False):
         return True, None
 
-    reason = _evaluate(url, settings)
+    reason = await asyncio.to_thread(_evaluate, url, settings)
     if reason is None:
         return True, None
 
     shadow = getattr(settings, "SSRF_SHADOW", True)
-    host = urlsplit(url).hostname
     if shadow:
-        logger.info("ssrf_would_block", url=url, host=host, reason=reason)
+        logger.info("ssrf_would_block", **_log_target(url), reason=reason)
         return True, reason
 
-    logger.warning("ssrf_blocked", url=url, host=host, reason=reason)
+    logger.warning("ssrf_blocked", **_log_target(url), reason=reason)
     return False, reason
+
+
+def enforce_outbound_url(url: str, settings) -> str:
+    """Always-on variant of :func:`validate_outbound_url` for hostile URLs.
+
+    Ignores ``SSRF_GUARD_ENABLED`` / ``SSRF_SHADOW`` and the
+    ``SSRF_ALLOW_PRIVATE_NETWORKS`` escape hatch: used where a tenant user
+    supplies the target (CardDAV import URLs). Only ``SSRF_ALLOWED_HOSTS``
+    re-permits a named suite host. Raises :class:`SSRFBlocked` on refusal.
+    Every resolved address is checked. Pair it with :class:`PinnedAsyncTransport`
+    so the connection itself goes to a checked address (no DNS rebinding).
+    """
+    policy = _StrictPolicy(
+        SSRF_ALLOWED_HOSTS=list(getattr(settings, "SSRF_ALLOWED_HOSTS", None) or []),
+        SSRF_HTTPS_ONLY=bool(getattr(settings, "SSRF_HTTPS_ONLY", False)),
+    )
+    reason = _evaluate(url, policy)
+    if reason is None:
+        return url
+    logger.warning("ssrf_blocked", **_log_target(url), reason=reason, enforced="always")
+    raise SSRFBlocked(reason, url=url)
+
+
+def enforcing_request_hook(settings):
+    """httpx ``event_hooks["request"]`` callable running :func:`enforce_outbound_url`.
+
+    httpx calls request hooks before EVERY request it sends, including each
+    redirect hop it follows, so a 30x to a private address is refused before
+    the hop is connected.
+    """
+
+    async def _hook(request: httpx.Request) -> None:
+        # getaddrinfo blocks: run the check off the event loop.
+        await asyncio.to_thread(enforce_outbound_url, str(request.url), settings)
+
+    return _hook
+
+
+class _StrictPolicy:
+    SSRF_ALLOW_PRIVATE_NETWORKS = False
+
+    def __init__(self, *, SSRF_ALLOWED_HOSTS: list[str], SSRF_HTTPS_ONLY: bool) -> None:  # noqa: N803
+        self.SSRF_ALLOWED_HOSTS = SSRF_ALLOWED_HOSTS
+        self.SSRF_HTTPS_ONLY = SSRF_HTTPS_ONLY
+
+
+class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """httpcore network backend that connects ONLY to an address it checked.
+
+    httpcore hands ``connect_tcp`` the origin hostname. This backend resolves
+    it exactly once, refuses the connection if ANY resolved address fails
+    :func:`_is_blocked_ip`, and then dials the checked IP literals in order
+    (first that connects wins), so a second (rebinding) DNS answer can never
+    be connected to. TLS is untouched: httpcore still runs ``start_tls`` with
+    ``server_hostname`` = the original host, so SNI and certificate
+    verification are for the hostname, and the Host header is unchanged.
+    A host named in ``SSRF_ALLOWED_HOSTS`` is passed through unchecked.
+    """
+
+    def __init__(self, settings, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+        self._allowed = {h.lower() for h in (getattr(settings, "SSRF_ALLOWED_HOSTS", None) or [])}
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.AsyncNetworkStream:
+        if host.lower() in self._allowed:
+            return await self._inner.connect_tcp(
+                host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+        try:
+            ips = await asyncio.to_thread(_resolve_all_ips, host)
+        except Exception as exc:  # noqa: BLE001 - any resolution failure fails closed
+            raise httpcore.ConnectError(f"ssrf_blocked:dns_resolution_failed:{host}") from exc
+        if not ips:
+            raise httpcore.ConnectError(f"ssrf_blocked:dns_no_records:{host}")
+        for ip in ips:
+            reason = _is_blocked_ip(ip)
+            if reason is not None:
+                logger.warning(
+                    "ssrf_blocked", host=host, reason=f"blocked_ip:{reason}", stage="connect"
+                )
+                raise httpcore.ConnectError(f"ssrf_blocked:blocked_ip:{reason}:{host}")
+        # Every address passed the check above: dial them in resolver order,
+        # first that connects wins (a dead first record must not fail the
+        # import). Only these checked literals are ever dialled.
+        last_exc: Exception | None = None
+        for ip in ips:
+            try:
+                return await self._inner.connect_tcp(
+                    str(ip),
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise httpcore.ConnectError("ssrf_blocked:unix_socket")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class PinnedAsyncTransport(httpx.AsyncHTTPTransport):
+    """``httpx.AsyncHTTPTransport`` whose sockets go through the pinned backend.
+
+    httpx builds its httpcore pool in ``__init__`` with no network-backend
+    parameter, so the pool is rebuilt here with :class:`_PinnedNetworkBackend`
+    (same ssl context and http1/http2 settings). Proxies and Unix sockets are
+    not supported on this transport by design. Every request, including each
+    redirect hop httpx follows, opens its connection through the same check.
+    """
+
+    def __init__(
+        self, settings, *, inner_backend: httpcore.AsyncNetworkBackend | None = None
+    ) -> None:
+        super().__init__(trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(trust_env=False),
+            http1=True,
+            http2=False,
+            network_backend=_PinnedNetworkBackend(settings, inner_backend),
+        )
+
+
+def _log_target(url: str) -> dict[str, str | None]:
+    """Scheme + host only: never log a path, query or ``user:pass@`` userinfo."""
+    try:
+        parts = urlsplit(url)
+        return {"scheme": parts.scheme or None, "host": parts.hostname}
+    except ValueError:
+        return {"scheme": None, "host": None}
 
 
 def build_ssrf_safe_client(settings, **kwargs) -> httpx.AsyncClient:
@@ -281,11 +474,9 @@ def build_ssrf_safe_client(settings, **kwargs) -> httpx.AsyncClient:
     ``follow_redirects`` which is always pinned to False (a caller override is
     ignored on purpose — re-enabling it would reopen the bypass).
 
-    TOCTOU follow-up: a future transport-pinning version would attach a custom
-    ``httpx.AsyncHTTPTransport`` whose resolver returns ONLY the IP we validated,
-    closing the DNS-rebinding window between validate-time and connect-time.
-    Not done here to keep this dependency-light and shippable; the pre-flight
-    validation plus no-auto-redirect already covers the common cases.
+    TOCTOU: pass ``transport=PinnedAsyncTransport(settings)`` to pin the
+    connection to the checked address (the CardDAV importers do); without it
+    httpx re-resolves at connect time.
     """
     kwargs.pop("follow_redirects", None)
     kwargs.setdefault("timeout", 10.0)
