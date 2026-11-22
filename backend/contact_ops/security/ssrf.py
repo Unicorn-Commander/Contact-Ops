@@ -268,16 +268,14 @@ async def validate_outbound_url(url: str, settings) -> str:
     True                  False         if unsafe: log ``ssrf_blocked``, RAISE
     ====================  ============  ===========================================
 
-    Safe URLs always return unchanged. Despite the ``async`` signature (so
-    callers can ``await`` it uniformly and a future transport-pinning version
-    can do async resolution), the current implementation does blocking DNS via
-    ``socket.getaddrinfo``; resolves are small and cached by the OS, acceptable
-    for the pre-flight check. A follow-up can move it to a thread executor.
+    Safe URLs always return unchanged. The policy check resolves the host with
+    the blocking ``socket.getaddrinfo``, so it runs in a worker thread
+    (``asyncio.to_thread``) and never stalls the event loop.
     """
     if not getattr(settings, "SSRF_GUARD_ENABLED", False):
         return url
 
-    reason = _evaluate(url, settings)
+    reason = await asyncio.to_thread(_evaluate, url, settings)
     if reason is None:
         return url
 
@@ -297,12 +295,13 @@ async def check_outbound(url: str, settings) -> tuple[bool, str | None]:
     to branch on the result (e.g. validating a redirect ``Location`` mid-stream)
     rather than catch an exception. ``allowed`` honors the same shadow/enforce
     semantics: in shadow mode an unsafe URL returns ``(True, reason)`` so the
-    caller can proceed while the reason is still surfaced for logging.
+    caller can proceed while the reason is still surfaced for logging. Like
+    :func:`validate_outbound_url`, the DNS lookup runs in a worker thread.
     """
     if not getattr(settings, "SSRF_GUARD_ENABLED", False):
         return True, None
 
-    reason = _evaluate(url, settings)
+    reason = await asyncio.to_thread(_evaluate, url, settings)
     if reason is None:
         return True, None
 

@@ -314,6 +314,31 @@ def test_require_operator_helper_is_gone() -> None:
     assert not hasattr(imports_tool, "_require_operator_for_env_account")
 
 
+# --- CNT49-S4: the gated guard resolves off the event loop ---------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("func", ["validate_outbound_url", "check_outbound"])
+async def test_gated_guard_resolves_in_worker_thread(monkeypatch, func) -> None:
+    import asyncio
+    import threading
+
+    loop_thread = threading.get_ident()
+    seen: list[int] = []
+
+    def resolve(host):
+        seen.append(threading.get_ident())
+        return [ipaddress.ip_address("93.184.215.14")]
+
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", resolve)
+    settings = types.SimpleNamespace(
+        SSRF_GUARD_ENABLED=True, SSRF_SHADOW=False, SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False
+    )
+    await getattr(ssrf, func)("https://dav.example.com/", settings)
+    assert seen and all(t != loop_thread for t in seen)
+    assert asyncio.get_running_loop()  # still on the loop afterwards
+
+
 # --- CNT49-R3: everything that is not is_global is refused ----------------
 
 
