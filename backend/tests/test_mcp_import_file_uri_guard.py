@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import os
 import types
 import uuid
 from pathlib import Path
@@ -147,6 +148,7 @@ async def test_mcp_import_reads_relative_file_inside_staging(staging, source, na
     importer = imports_tool._importer(_req(name, source))
     assert isinstance(importer, cls)
     assert importer.path == (staging.root / name).resolve()
+    assert importer.content is not None  # read once, at the check
     records = await importer.records()
     assert records
 
@@ -159,3 +161,52 @@ async def test_mcp_import_reads_nested_relative_file(staging) -> None:
     names = [r.display_name for r in await importer.records()]
     assert "Jane Example" in names
     assert "Sentinel Secret" not in names
+
+
+# --- CNT49-R5: opened once, O_NOFOLLOW, no hardlinks, importers get bytes ---
+
+
+def test_hardlink_to_outside_file_is_refused(staging) -> None:
+    os.link(staging.sentinel, staging.root / "hard.vcf")
+    with pytest.raises(ToolError) as exc:
+        imports_tool._importer(_req("hard.vcf"))
+    assert exc.value.code == VALIDATION_FAILED
+
+
+def test_symlink_swapped_in_after_check_is_not_followed(staging, monkeypatch) -> None:
+    """The path passes the resolve-check, then is swapped for a symlink out."""
+    real = imports_tool._staged_import_path
+
+    def check_then_swap(file_uri):
+        checked = real(file_uri)
+        target = staging.root / "contacts.vcf"
+        target.unlink()
+        target.symlink_to(staging.sentinel)
+        return checked
+
+    monkeypatch.setattr(imports_tool, "_staged_import_path", check_then_swap)
+    with pytest.raises(ToolError) as exc:
+        imports_tool._importer(_req("contacts.vcf"))
+    assert exc.value.code == VALIDATION_FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [("vcard", "contacts.vcf"), ("google_csv", "google.csv"), ("linkedin_csv", "linkedin.csv")],
+)
+async def test_importers_never_reopen_the_path(staging, monkeypatch, source, name) -> None:
+    importer = imports_tool._importer(_req(name, source))
+
+    def boom(*args, **kwargs):
+        raise AssertionError("importer re-opened the path by name")
+
+    monkeypatch.setattr(Path, "read_text", boom)
+    monkeypatch.setattr(Path, "open", boom)
+    assert await importer.records()
+
+
+def test_non_regular_file_is_refused(staging) -> None:
+    os.mkfifo(staging.root / "pipe.vcf")
+    with pytest.raises(ToolError):
+        imports_tool._importer(_req("pipe.vcf"))

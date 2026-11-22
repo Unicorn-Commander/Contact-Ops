@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import stat
 import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import cast
@@ -191,14 +193,59 @@ def _staged_import_path(file_uri: str | None) -> Path:
     return candidate
 
 
+def _read_staged_file(path: Path, file_uri: str) -> str:
+    """Open the checked staging file ONCE and return its text.
+
+    Closes the check-then-reopen window: every path component is opened
+    relative to the staging dir fd with O_NOFOLLOW (a component swapped for a
+    symlink after the check fails), the final fd must be a regular file with
+    st_nlink == 1 (a hardlink to an outside file is refused) on the staging
+    dir's device, and it must be the same inode the resolve-check saw. The
+    importers get the text, never the path, so nothing re-opens it by name.
+    """
+    from contact_ops.core.config import get_settings
+
+    root = Path(cast(str, get_settings().IMPORT_STAGING_DIR)).resolve(strict=True)
+    parts = PurePosixPath(file_uri.replace("\\", "/")).parts
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fds: list[int] = []
+    try:
+        try:
+            fds.append(os.open(root, flags | os.O_DIRECTORY))
+            for part in parts[:-1]:
+                fds.append(os.open(part, flags | os.O_DIRECTORY, dir_fd=fds[-1]))
+            fds.append(os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fds[-1]))
+        except OSError as exc:
+            raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED) from exc
+        info = os.fstat(fds[-1])
+        checked = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_dev != os.fstat(fds[0]).st_dev
+            or (info.st_dev, info.st_ino) != (checked.st_dev, checked.st_ino)
+        ):
+            raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED)
+        with os.fdopen(fds.pop(), "rb") as handle:
+            data = handle.read()
+    finally:
+        for fd in fds:
+            os.close(fd)
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ToolError(VALIDATION_FAILED, "file_uri is not UTF-8 text") from exc
+
+
 def _importer(req: ImportContactsInput):
     if req.source in _FILE_SOURCES:
         path = _staged_import_path(req.file_uri)
+        text = _read_staged_file(path, cast(str, req.file_uri))
         if req.source == "vcard":
-            return VCardImporter(path=path, batch_size=req.batch_size)
+            return VCardImporter(path=path, content=text, batch_size=req.batch_size)
         if req.source == "google_csv":
-            return GoogleCSVImporter(path=path, batch_size=req.batch_size)
-        return LinkedInCSVImporter(path=path, batch_size=req.batch_size)
+            return GoogleCSVImporter(path=path, content=text, batch_size=req.batch_size)
+        return LinkedInCSVImporter(path=path, content=text, batch_size=req.batch_size)
     if req.url is not None:
         # A caller URL would be sent the server's ambient CardDAV account
         # (NEXTCLOUD_CARDDAV_* / ICLOUD_*), and this tool takes no per-call

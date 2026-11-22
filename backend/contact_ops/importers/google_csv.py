@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import csv
+import io
 from pathlib import Path
+from typing import TextIO
 
 import phonenumbers
 from phonenumbers import PhoneNumberFormat
@@ -23,9 +25,17 @@ from contact_ops.importers.base import (
 
 class GoogleCSVImporter(Importer):
     def __init__(
-        self, *, path: str | Path, batch_size: int = 50, default_country: str = "US"
+        self,
+        *,
+        path: str | Path,
+        batch_size: int = 50,
+        default_country: str = "US",
+        content: str | None = None,
     ) -> None:
+        # ``content``: text the caller already read (MCP staging import);
+        # ``path`` is then only the provenance URI and is never opened.
         self.path = Path(path).expanduser()
+        self.content = content
         super().__init__(
             source_uri=file_uri(self.path),
             batch_size=batch_size,
@@ -37,12 +47,17 @@ class GoogleCSVImporter(Importer):
         return "google_csv"
 
     async def records(self) -> list[CanonicalImportRecord]:
+        if self.content is not None:
+            return self._rows(io.StringIO(self.content, newline=""))
         with self.path.open(encoding="utf-8-sig", newline="") as handle:
-            return [
-                record_from_row(row, row_number=index, default_country=self.default_country)
-                for index, row in enumerate(csv.DictReader(handle), start=2)
-                if any((value or "").strip() for value in row.values())
-            ]
+            return self._rows(handle)
+
+    def _rows(self, handle: TextIO) -> list[CanonicalImportRecord]:
+        return [
+            record_from_row(row, row_number=index, default_country=self.default_country)
+            for index, row in enumerate(csv.DictReader(handle), start=2)
+            if any((value or "").strip() for value in row.values())
+        ]
 
 
 def record_from_row(
