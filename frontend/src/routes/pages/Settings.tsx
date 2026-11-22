@@ -10,6 +10,7 @@ import { WorkspaceMembersSection } from "@/components/profile/WorkspaceMembersSe
 import { useConsent } from "@/lib/consent";
 import { useCardDavPasswords, useMcpMutation } from "@/hooks/useMcp";
 import { tools } from "@/lib/mcp";
+import { mutationErrorMessage } from "@/lib/mutationError";
 import { compactDate, initials } from "@/lib/utils";
 import {
   applyThemePreference,
@@ -36,7 +37,10 @@ export function SettingsRoute() {
   const { consent, setConsent } = useConsent();
   const passwords = useCardDavPasswords();
   const generate = useMcpMutation(tools.generateCardDavPassword);
-  const revoke = useMcpMutation(tools.revokeCardDavPassword);
+  // A refused revoke renders in the inline alert below (credential state
+  // must never be ambiguous), so the hook's default toast is switched off.
+  const revoke = useMcpMutation(tools.revokeCardDavPassword, { onError: false });
+  const [carddavError, setCarddavError] = useState<string | null>(null);
 
   // Server emits the plaintext password only once; capture it for the
   // post-generate callout below so the user can copy it before it's gone.
@@ -55,6 +59,19 @@ export function SettingsRoute() {
     } catch (err) {
       console.error("CardDAV generate failed", err);
     }
+  };
+
+  const handleRevokeClick = (appPasswordId: string) => {
+    setCarddavError(null);
+    revoke.mutate(
+      { app_password_id: appPasswordId },
+      {
+        onError: (err) =>
+          setCarddavError(
+            `Could not revoke this app password: ${mutationErrorMessage(err, "the server refused the request.")} It is still active.`
+          )
+      }
+    );
   };
 
   const profile = auth.user?.profile as Record<string, unknown> | undefined;
@@ -206,6 +223,11 @@ export function SettingsRoute() {
           </Button>
         </CardHeader>
         <CardContent className="space-y-2">
+          {carddavError ? (
+            <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              {carddavError}
+            </p>
+          ) : null}
           {newCredential ? (
             <div className="rounded-md border border-[oklch(var(--co-amber-500)/0.4)] bg-[oklch(var(--co-amber-500)/0.08)] p-3">
               <div className="flex items-start justify-between gap-3">
@@ -263,7 +285,7 @@ export function SettingsRoute() {
                     size="icon"
                     aria-label="Revoke password"
                     disabled={revoke.isPending}
-                    onClick={() => void revoke.mutateAsync({ app_password_id: password.id })}
+                    onClick={() => handleRevokeClick(password.id)}
                   >
                     <Trash2 className="h-4 w-4 text-destructive" strokeWidth={1.6} />
                   </Button>
