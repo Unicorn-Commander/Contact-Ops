@@ -16,7 +16,7 @@ import { ContactMethodList } from "@/components/domain/Lists";
 import { StatStrip, StatTile, StatTileSkeleton } from "@/components/domain/Stats";
 import { ViewToggle, type DirectoryLayout } from "@/components/domain/ViewToggle";
 import { useMcpMutation, useOrganization, useOrganizations, usePeople } from "@/hooks/useMcp";
-import { tools } from "@/lib/mcp";
+import { UnauthorizedError, tools } from "@/lib/mcp";
 import { mutationErrorMessage } from "@/lib/mutationError";
 import type { OrganizationSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -403,7 +403,10 @@ export function OrgDetailRoute() {
   // Navigation happens only on success, so a refused archive leaves the user
   // on the (still active) organization.
   const archive = useMcpMutation(tools.archiveOrganization, {
-    onError: (error) => toast.error(`Couldn't archive this organization: ${mutationErrorMessage(error)}`)
+    onError: (error) => {
+      if (error instanceof UnauthorizedError) return; // the auth redirect handles a 401
+      toast.error(`Couldn't archive this organization: ${mutationErrorMessage(error)}`);
+    }
   });
 
   if (org.isLoading) return <OrgDetailSkeleton />;

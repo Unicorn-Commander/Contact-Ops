@@ -22,7 +22,7 @@ import { ViewToggle, type DirectoryLayout } from "@/components/domain/ViewToggle
 import { useAllPeople, useMcpMutation, usePerson, usePhotos, useTags } from "@/hooks/useMcp";
 import { QueryErrorState } from "@/components/dashboard";
 import { isRenderableQueryError } from "@/lib/queryState";
-import { tools } from "@/lib/mcp";
+import { UnauthorizedError, tools } from "@/lib/mcp";
 import { mutationErrorMessage } from "@/lib/mutationError";
 import { cn, initials } from "@/lib/utils";
 import { AuditList } from "@/routes";
@@ -489,10 +489,16 @@ export function PersonDetailRoute() {
   // Each failure names the action; navigation happens only on success, so a
   // refused archive leaves the user on the (still active) person.
   const archive = useMcpMutation(tools.archivePerson, {
-    onError: (error) => toast.error(`Couldn't archive this person: ${mutationErrorMessage(error)}`)
+    onError: (error) => {
+      if (error instanceof UnauthorizedError) return; // the auth redirect handles a 401
+      toast.error(`Couldn't archive this person: ${mutationErrorMessage(error)}`);
+    }
   });
   const setCategory = useMcpMutation(tools.setRelationshipCategory, {
-    onError: (error) => toast.error(`Couldn't change the relationship category: ${mutationErrorMessage(error)}`)
+    onError: (error) => {
+      if (error instanceof UnauthorizedError) return; // the auth redirect handles a 401
+      toast.error(`Couldn't change the relationship category: ${mutationErrorMessage(error)}`);
+    }
   });
 
   if (person.isLoading) return <PersonDetailSkeleton />;

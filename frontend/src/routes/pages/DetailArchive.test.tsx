@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { makeTestQueryClient, withQueryClient } from "@/test/utils";
-import { MCPError, tools } from "@/lib/mcp";
+import { MCPError, UnauthorizedError, tools } from "@/lib/mcp";
 
 // CNT-5: the person/org detail actions used `void mutateAsync(...)` with no
 // catch. Each refusal must now be visible (one toast) and a refused archive
@@ -114,5 +114,29 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     expect(archive).toHaveBeenCalledWith({ org_id: "org-1", reason: "other" }, "test-token");
     expect(navigate).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: "Example Org" })).toBeInTheDocument();
+  });
+
+  it("CNT-7b: a 401 on archive or category change shows no toast (the auth redirect handles it)", async () => {
+    params.id = "person-1";
+    vi.spyOn(tools, "archivePerson").mockRejectedValue(new UnauthorizedError());
+    const setCategory = vi.spyOn(tools, "setRelationshipCategory").mockRejectedValue(new UnauthorizedError());
+    const { PersonDetailRoute } = await import("@/routes/pages/People");
+    const view = render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+
+    await userEvent.click(screen.getByRole("button", { name: "Archive" }));
+    await userEvent.click(screen.getByRole("button", { name: /Relationship/ }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Mentor" }));
+    await waitFor(() => expect(setCategory).toHaveBeenCalled());
+    view.unmount();
+
+    params.id = "org-1";
+    const archiveOrg = vi.spyOn(tools, "archiveOrganization").mockRejectedValue(new UnauthorizedError());
+    const { OrgDetailRoute } = await import("@/routes/pages/Orgs");
+    render(<OrgDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+    await userEvent.click(screen.getByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(archiveOrg).toHaveBeenCalled());
+
+    expect(toastError).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
   });
 });
