@@ -49,7 +49,7 @@ export function PersonForm({ onSaved }: { onSaved: () => void }) {
     handleSubmit,
     formState: { errors }
   } = useForm<z.infer<typeof personSchema>>({ resolver: zodResolver(personSchema), defaultValues: { display_name: "" } });
-  const create = useMcpMutation(tools.createPerson);
+  const create = useMcpMutation(tools.createPerson, { onError: false });
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   return (

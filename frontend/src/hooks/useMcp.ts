@@ -1,7 +1,9 @@
 import { useMemo } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "react-oidc-context";
+import { toast } from "sonner";
 import { UnauthorizedError, tools } from "@/lib/mcp";
+import { mutationErrorMessage } from "@/lib/mutationError";
 import { tenantKey, userKey, type TenantKeyFactory } from "@/lib/queryKeys";
 import { env } from "@/lib/env";
 import { accessTokenTenantId, decodeJwtPayload } from "@/lib/tokenClaims";
@@ -162,15 +164,38 @@ export const useCardDavPasswords = () => {
  */
 export const useTenants = () => useAuthedQuery(userKey.tenants, tools.listTenants);
 
+export type McpMutationOptions = {
+  /**
+   * Failure handling. Omitted: the default shows ONE error toast with
+   * `mutationErrorMessage` copy, so no mutation can fail silently. A function
+   * REPLACES the default (the caller owns the error, no second toast). `false`
+   * opts out entirely: only for callers that surface the error themselves
+   * (e.g. an inline role="alert" fed from a try/catch around mutateAsync).
+   */
+  onError?: false | ((error: unknown) => void);
+  /** Copy for the default toast when the error carries no message. */
+  errorFallback?: string;
+};
+
 export function useMcpMutation<TArgs extends Record<string, unknown>>(
-  mutationFn: (args: TArgs, token: string) => Promise<unknown>
+  mutationFn: (args: TArgs, token: string) => Promise<unknown>,
+  options: McpMutationOptions = {}
 ) {
   const token = useAccessToken();
   const queryClient = useQueryClient();
+  const { onError, errorFallback } = options;
   return useMutation({
     mutationFn: (args: TArgs) => mutationFn(args, token),
     onSuccess: async () => {
       await queryClient.invalidateQueries();
+    },
+    onError: (error: unknown) => {
+      if (onError === false) return;
+      if (onError) {
+        onError(error);
+        return;
+      }
+      toast.error(mutationErrorMessage(error, errorFallback));
     }
   });
 }

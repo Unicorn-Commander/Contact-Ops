@@ -42,7 +42,7 @@ export function OrgForm({ onSaved }: { onSaved: () => void }) {
     handleSubmit,
     formState: { errors }
   } = useForm<z.infer<typeof orgSchema>>({ resolver: zodResolver(orgSchema), defaultValues: { legal_name: "" } });
-  const create = useMcpMutation(tools.createOrganization);
+  const create = useMcpMutation(tools.createOrganization, { onError: false });
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   return (

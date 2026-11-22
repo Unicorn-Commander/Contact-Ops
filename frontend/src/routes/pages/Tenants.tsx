@@ -46,7 +46,7 @@ function AddTenantDialog({
   onOpenChange: (next: boolean) => void;
   hideTrigger?: boolean;
 }) {
-  const create = useMcpMutation(tools.createTenant);
+  const create = useMcpMutation(tools.createTenant, { onError: false });
   const [name, setName] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
 
