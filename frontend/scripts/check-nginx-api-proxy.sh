@@ -126,22 +126,19 @@ http {
 NG
   local out
   out="$("$bin" -t -c "$work/nginx.conf" 2>&1)" || true
-  # nginx -t exits non-zero for two very different reasons and the exit code
-  # alone cannot tell them apart:
-  #   * a REAL config problem (syntax / directive / include error) -- fail;
-  #   * an INFRASTRUCTURE problem that is not a config problem -- pass.
-  #     nginx -t opens the error/access log files and the temp dirs, then
-  #     probes the listen socket; any of those can fail on a constrained
-  #     host without the config being wrong:
-  #       "bind() to 0.0.0.0:80 failed (13: Permission denied)" (rootless
-  #       runner cannot bind :80), "open() .../access.log failed
-  #       (2: No such file or directory)" (the log dir is absent), "mkdir()
-  #       .../client_body_temp failed" (temp dir missing), or
-  #       "the 'user' directive makes sense only if the master process
-  #       runs as superuser" (this minimal main has no --prefix/user).
-  # A real problem's [emerg] does not match any of those.
-  if printf '%s\n' "$out" | grep -q '\[emerg\]' \
-     && ! printf '%s\n' "$out" | grep -Eq "$infra"; then
+  # Key on nginx's own parse verdict, not on the exit code or on classifying
+  # [emerg] lines. A prior version grepped for [emerg] and treated anything
+  # matching an "infra" pattern (bind/open/mkdir/access_log/...) as a pass.
+  # That was wrong: a REAL config error that nginx reports as
+  #   open() "/nonexistent/snippet.conf" failed (2: No such file or directory)
+  # -- a missing include, mime.types, ssl_certificate, auth_basic_user_file --
+  # contains "open()" and was classed as infra, so a broken config printed
+  # "nginx -t: OK". Instead: nginx prints "syntax is ok" AFTER a successful
+  # parse and BEFORE it probes the listen socket or opens the log/temp files,
+  # so a rootless bind() failure (Permission denied) still passes, while every
+  # parse error (unknown directive, missing include, unterminated block, bad
+  # log format) omits the line and fails.
+  if ! printf '%s\n' "$out" | grep -q 'syntax is ok'; then
     printf '%s\n' "$out" >&2
     err "nginx -t FAILED: config error (see above)"
     return 1
