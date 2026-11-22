@@ -418,6 +418,12 @@ class Settings(BaseSettings):
     # Suite-internal egress hosts that bypass the IP check (so federation/CardDAV
     # to private targets keeps working when the guard is enforced).
     SSRF_ALLOWED_HOSTS: list[str] = []
+    # -- MCP file imports (import_contacts with file_uri) --
+    # Server-side directory the MCP import_contacts tool may read vCard/CSV files
+    # from. Unset (default) = file-based MCP imports are refused; clients upload
+    # through the REST import API instead. When set, file_uri must be a relative
+    # name that resolves (symlinks followed) to a file inside this directory.
+    IMPORT_STAGING_DIR: str | None = None
     # Billing / metering (P-00075). Suite-credits + Pro-allowance model: CO's
     # metered GPU ops (the entitlement _PRO_TOOLS) emit usage to the shared suite
     # Lago and check a per-plan quota. DORMANT by default: BILLING_PROVIDER

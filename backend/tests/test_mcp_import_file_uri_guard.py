@@ -1,0 +1,161 @@
+"""I1: MCP import_contacts file_uri is confined to IMPORT_STAGING_DIR."""
+
+from __future__ import annotations
+
+import builtins
+import types
+import uuid
+from pathlib import Path
+
+import pytest
+
+import contact_ops.core.config as config_module
+from contact_ops.importers.google_csv import GoogleCSVImporter
+from contact_ops.importers.linkedin_csv import LinkedInCSVImporter
+from contact_ops.importers.vcard import VCardImporter
+from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
+from contact_ops.mcp.registry import MCPContext
+from contact_ops.mcp.tools import imports as imports_tool
+
+FIXTURES = Path(__file__).parent / "fixtures" / "importers"
+TENANT = uuid.UUID("00000000-0000-4000-8000-0000000000a1")
+
+
+@pytest.fixture
+def staging(tmp_path, monkeypatch):
+    root = tmp_path / "staging"
+    root.mkdir()
+    (root / "contacts.vcf").write_text((FIXTURES / "sample.vcf").read_text())
+    (root / "google.csv").write_text((FIXTURES / "google_contacts.csv").read_text())
+    (root / "linkedin.csv").write_text((FIXTURES / "linkedin_connections.csv").read_text())
+    sentinel = tmp_path / "secret.vcf"
+    sentinel.write_text("BEGIN:VCARD\nVERSION:4.0\nFN:Sentinel Secret\nEND:VCARD\n")
+    (root / "escape.vcf").symlink_to(sentinel)
+    (root / "linkdir").symlink_to(tmp_path)
+    _set_staging(monkeypatch, str(root))
+    return types.SimpleNamespace(root=root, sentinel=sentinel)
+
+
+def _set_staging(monkeypatch, value: str | None) -> None:
+    settings = types.SimpleNamespace(IMPORT_STAGING_DIR=value)
+    monkeypatch.setattr(config_module, "get_settings", lambda: settings)
+
+
+@pytest.fixture
+def no_reads(monkeypatch):
+    """Fail loudly if anything opens or reads a file during the call."""
+    calls: list[str] = []
+
+    def boom(name):
+        def _raise(*args, **kwargs):
+            calls.append(f"{name}{args[:1]!r}")
+            raise AssertionError(f"{name} called: {args[:1]!r}")
+
+        return _raise
+
+    monkeypatch.setattr(Path, "read_text", boom("Path.read_text"))
+    monkeypatch.setattr(Path, "open", boom("Path.open"))
+    monkeypatch.setattr(builtins, "open", boom("open"))
+    return calls
+
+
+def _ctx() -> MCPContext:
+    return MCPContext(
+        tenant_id=TENANT,
+        user_id="staff-user",
+        actor_chain={"sub": "staff-user"},
+        human_authority=str(TENANT),
+        db=None,  # type: ignore[arg-type]  # refused before any DB access
+        audit_db=None,  # type: ignore[arg-type]
+        request_id="req-1",
+        claims={"realm_access": {"roles": ["STAFF"]}, "scope": "person:write person:bulk"},
+    )
+
+
+def _req(file_uri: str, source: str = "vcard") -> imports_tool.ImportContactsInput:
+    return imports_tool.ImportContactsInput(source=source, file_uri=file_uri, tenant_id=TENANT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_uri",
+    [
+        "/etc/passwd",
+        "/proc/self/environ",
+        "../x",
+        "../secret.vcf",
+        "sub/../../secret.vcf",
+        "~/x",
+        "~root/.ssh/id_rsa",
+        "file:///etc/passwd",
+        "file:contacts.vcf",
+        "C:\\Windows\\win.ini",
+        "..\\secret.vcf",
+        "contacts.vcf\x00.txt",
+        "escape.vcf",  # symlink pointing out of the staging dir
+        "linkdir/secret.vcf",  # directory symlink pointing out
+        "missing.vcf",
+        ".",
+    ],
+)
+async def test_mcp_import_refuses_unsafe_file_uri_without_reading(
+    staging, no_reads, file_uri
+) -> None:
+    with pytest.raises(ToolError) as exc:
+        await imports_tool.import_contacts(_ctx(), _req(file_uri))
+    assert exc.value.code == VALIDATION_FAILED
+    assert no_reads == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_import_refuses_absolute_path_inside_staging(staging, no_reads) -> None:
+    inside = str(staging.root / "contacts.vcf")
+    with pytest.raises(ToolError) as exc:
+        await imports_tool.import_contacts(_ctx(), _req(inside))
+    assert exc.value.code == VALIDATION_FAILED
+    assert no_reads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["vcard", "google_csv", "linkedin_csv"])
+async def test_mcp_file_import_refused_when_staging_unset(monkeypatch, no_reads, source) -> None:
+    _set_staging(monkeypatch, None)
+    with pytest.raises(ToolError) as exc:
+        await imports_tool.import_contacts(_ctx(), _req("contacts.vcf", source))
+    assert exc.value.code == VALIDATION_FAILED
+    assert "disabled on this server" in str(exc.value)
+    assert no_reads == []
+
+
+def test_sentinel_outside_staging_is_never_returned(staging) -> None:
+    for name in ("escape.vcf", "linkdir/secret.vcf", "../secret.vcf"):
+        with pytest.raises(ToolError):
+            imports_tool._importer(_req(name))
+    assert staging.sentinel.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "name", "cls"),
+    [
+        ("vcard", "contacts.vcf", VCardImporter),
+        ("google_csv", "google.csv", GoogleCSVImporter),
+        ("linkedin_csv", "linkedin.csv", LinkedInCSVImporter),
+    ],
+)
+async def test_mcp_import_reads_relative_file_inside_staging(staging, source, name, cls) -> None:
+    importer = imports_tool._importer(_req(name, source))
+    assert isinstance(importer, cls)
+    assert importer.path == (staging.root / name).resolve()
+    records = await importer.records()
+    assert records
+
+
+@pytest.mark.asyncio
+async def test_mcp_import_reads_nested_relative_file(staging) -> None:
+    (staging.root / "batch1").mkdir()
+    (staging.root / "batch1" / "c.vcf").write_text((FIXTURES / "sample.vcf").read_text())
+    importer = imports_tool._importer(_req("batch1/c.vcf"))
+    names = [r.display_name for r in await importer.records()]
+    assert "Jane Example" in names
+    assert "Sentinel Secret" not in names

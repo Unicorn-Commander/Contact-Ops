@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import cast
 
 import sqlalchemy as sa
@@ -120,13 +122,59 @@ async def cancel_import_job(ctx: MCPContext, req: ImportJobStatusInput) -> Cance
     return CancelImportJobOutput(job_id=req.job_id, cancelled=await cancel_job(ctx, req.job_id))
 
 
+_FILE_SOURCES = frozenset({"vcard", "google_csv", "linkedin_csv"})
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_FILE_IMPORTS_DISABLED = (
+    "file imports through MCP are disabled on this server; upload through the import API"
+)
+_FILE_URI_REFUSED = (
+    "file_uri must be a relative file name inside the server's import staging directory"
+)
+
+
+def _staged_import_path(file_uri: str | None) -> Path:
+    """Map an MCP ``file_uri`` to a real file inside IMPORT_STAGING_DIR.
+
+    The single gate for every file-based MCP import: nothing is opened or read
+    here, and no importer is built from an unchecked path. Refused: an unset
+    staging dir, a scheme, an absolute path, ``~``, ``..``, NUL, and anything
+    (symlinks included) that resolves outside the resolved staging dir.
+    """
+    from contact_ops.core.config import get_settings
+
+    staging = get_settings().IMPORT_STAGING_DIR
+    if not staging:
+        raise ToolError(VALIDATION_FAILED, _FILE_IMPORTS_DISABLED)
+    name = file_uri or ""
+    if (
+        not name.strip()
+        or "\x00" in name
+        or _SCHEME_RE.match(name)
+        or name.startswith(("~", "/", "\\"))
+        or PurePosixPath(name).is_absolute()
+        or PureWindowsPath(name).is_absolute()
+        or PureWindowsPath(name).drive
+        or ".." in re.split(r"[\\/]", name)
+    ):
+        raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED)
+    try:
+        root = Path(staging).resolve(strict=True)
+        candidate = (root / name).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED) from exc
+    if not candidate.is_relative_to(root) or candidate == root or not candidate.is_file():
+        raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED)
+    return candidate
+
+
 def _importer(req: ImportContactsInput):
-    if req.source == "vcard":
-        return VCardImporter(path=cast(str, req.file_uri), batch_size=req.batch_size)
-    if req.source == "google_csv":
-        return GoogleCSVImporter(path=cast(str, req.file_uri), batch_size=req.batch_size)
-    if req.source == "linkedin_csv":
-        return LinkedInCSVImporter(path=cast(str, req.file_uri), batch_size=req.batch_size)
+    if req.source in _FILE_SOURCES:
+        path = _staged_import_path(req.file_uri)
+        if req.source == "vcard":
+            return VCardImporter(path=path, batch_size=req.batch_size)
+        if req.source == "google_csv":
+            return GoogleCSVImporter(path=path, batch_size=req.batch_size)
+        return LinkedInCSVImporter(path=path, batch_size=req.batch_size)
     if req.source == "nextcloud":
         return NextcloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
     return ICloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
