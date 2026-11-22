@@ -186,9 +186,12 @@ export type Photo = {
   created_at?: string;
 };
 
+// Mirrors AppPasswordSummary in backend/contact_ops/mcp/tools/carddav_passwords.py.
 export type CardDavPassword = {
-  id: UUID;
-  label: string;
+  app_password_id: UUID;
+  device_label: string;
+  last_4_chars: string;
+  scopes?: string[];
   created_at: string;
   last_used_at?: string | null;
 };

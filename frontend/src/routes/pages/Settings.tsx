@@ -11,6 +11,7 @@ import { useConsent } from "@/lib/consent";
 import { useCardDavPasswords, useMcpMutation } from "@/hooks/useMcp";
 import { tools } from "@/lib/mcp";
 import { mutationErrorMessage } from "@/lib/mutationError";
+import type { CardDavPassword } from "@/lib/types";
 import { compactDate, initials } from "@/lib/utils";
 import {
   applyThemePreference,
@@ -68,14 +69,14 @@ export function SettingsRoute() {
     }
   };
 
-  const handleRevokeClick = (appPasswordId: string) => {
+  const handleRevokeClick = (password: CardDavPassword) => {
     setCarddavError(null);
     revoke.mutate(
-      { app_password_id: appPasswordId },
+      { app_password_id: password.app_password_id },
       {
         onError: (err) =>
           setCarddavError(
-            `Could not revoke this app password: ${mutationErrorMessage(err, "the server refused the request.")} It is still active.`
+            `Could not revoke the app password for ${password.device_label} (ending ${password.last_4_chars}): ${mutationErrorMessage(err, "the server refused the request.")} It is still active.`
           )
       }
     );
@@ -272,13 +273,13 @@ export function SettingsRoute() {
           ) : passwords.data?.items?.length ? (
             passwords.data.items.map((password) => (
               <div
-                key={password.id}
+                key={password.app_password_id}
                 className="flex items-center justify-between rounded-md border border-border p-3 transition-colors hover:bg-muted/50"
               >
                 <div className="min-w-0">
-                  <p className="truncate font-medium">{password.label}</p>
+                  <p className="truncate font-medium">{password.device_label}</p>
                   <p className="co-mono-numeric text-sm text-muted-foreground">
-                    Created {compactDate(password.created_at)}
+                    Ending {password.last_4_chars} · Created {compactDate(password.created_at)}
                     {password.last_used_at ? ` · Last used ${compactDate(password.last_used_at)}` : ""}
                   </p>
                 </div>
@@ -292,7 +293,7 @@ export function SettingsRoute() {
                     size="icon"
                     aria-label="Revoke password"
                     disabled={revoke.isPending}
-                    onClick={() => handleRevokeClick(password.id)}
+                    onClick={() => handleRevokeClick(password)}
                   >
                     <Trash2 className="h-4 w-4 text-destructive" strokeWidth={1.6} />
                   </Button>

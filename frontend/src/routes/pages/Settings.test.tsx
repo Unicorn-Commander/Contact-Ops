@@ -32,12 +32,16 @@ vi.mock("@/components/profile/WorkspaceMembersSection", () => ({
   WorkspaceMembersSection: () => null
 }));
 
+// The real AppPasswordSummary shape returned by list_carddav_app_passwords.
 const PASSWORD = {
-  id: "pw-1",
-  label: "Example phone",
+  app_password_id: "7f1c2a9e-0000-4000-8000-000000000001",
+  device_label: "Example phone",
   last_4_chars: "wxyz",
+  scopes: ["carddav:read"],
   created_at: "2026-01-01T00:00:00Z",
-  last_used_at: null
+  last_used_at: null,
+  last_used_user_agent: null,
+  last_used_ip: null
 };
 
 async function renderSettings() {
@@ -60,10 +64,14 @@ describe("Settings — CardDAV app passwords", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Revoke password" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not revoke this app password: revoke_carddav_app_password refused It is still active."
+      "Could not revoke the app password for Example phone (ending wxyz): revoke_carddav_app_password refused It is still active."
     );
-    expect(revoke).toHaveBeenCalledWith({ app_password_id: "pw-1" }, "test-token");
+    expect(revoke).toHaveBeenCalledWith(
+      { app_password_id: "7f1c2a9e-0000-4000-8000-000000000001" },
+      "test-token"
+    );
     expect(screen.getByText("Example phone")).toBeInTheDocument();
+    expect(screen.getByText(/Ending wxyz/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Revoke password" })).not.toBeDisabled();
     // Inline alert only: the hook's default toast is switched off here.
     expect(toastError).not.toHaveBeenCalled();
