@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import os
+import stat
 import types
 import uuid
 from pathlib import Path
@@ -210,3 +211,69 @@ def test_non_regular_file_is_refused(staging) -> None:
     os.mkfifo(staging.root / "pipe.vcf")
     with pytest.raises(ToolError):
         imports_tool._importer(_req("pipe.vcf"))
+
+
+# --- CNT49-S6: read once, capped at the REST import's 50 MiB ---------------
+
+
+def test_oversize_staged_file_is_refused(staging, monkeypatch) -> None:
+    big = staging.root / "big.vcf"
+    with big.open("wb") as handle:  # sparse: no 50 MiB written to disk
+        handle.truncate(imports_tool.MAX_STAGED_FILE_BYTES + 1)
+    with pytest.raises(ToolError) as exc:
+        imports_tool._importer(_req("big.vcf"))
+    assert exc.value.code == VALIDATION_FAILED
+    assert "50 MiB" in exc.value.message
+
+
+def test_staged_file_growing_past_cap_after_fstat_is_refused(staging, monkeypatch) -> None:
+    monkeypatch.setattr(imports_tool, "MAX_STAGED_FILE_BYTES", 16)
+    real_fstat = os.fstat
+
+    def small_fstat(fd):
+        info = real_fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            # Pretend the file was small at fstat time, then grew.
+            return os.stat_result((*info[:6], 1, *info[7:]))
+        return info
+
+    monkeypatch.setattr(imports_tool.os, "fstat", small_fstat)
+    with pytest.raises(ToolError) as exc:
+        imports_tool._importer(_req("contacts.vcf"))
+    assert "50 MiB" in exc.value.message
+
+
+def test_file_at_cap_is_accepted(staging, monkeypatch) -> None:
+    size = (staging.root / "contacts.vcf").stat().st_size
+    monkeypatch.setattr(imports_tool, "MAX_STAGED_FILE_BYTES", size)
+    assert imports_tool._importer(_req("contacts.vcf")).content
+
+
+@pytest.mark.asyncio
+async def test_import_contacts_reads_staged_file_once(staging, monkeypatch) -> None:
+    reads: list[str] = []
+    real_read = imports_tool._read_staged_file
+
+    def counting_read(path, file_uri):
+        reads.append(file_uri)
+        return real_read(path, file_uri)
+
+    monkeypatch.setattr(imports_tool, "_read_staged_file", counting_read)
+    job_id = uuid.UUID("00000000-0000-4000-8000-0000000000b6")
+
+    async def fake_create(ctx, *, source, source_uri, estimated_records):
+        return types.SimpleNamespace(job_id=job_id, estimated_records=estimated_records)
+
+    handed: dict[str, object] = {}
+
+    async def fake_job(**kwargs):
+        handed.update(kwargs)
+
+    monkeypatch.setattr(imports_tool, "create_import_job", fake_create)
+    monkeypatch.setattr(imports_tool, "_run_import_job", fake_job)
+    monkeypatch.setattr(imports_tool, "_TASKS", {})
+    out = await imports_tool.import_contacts(_ctx(), _req("contacts.vcf"))
+    await imports_tool._TASKS[job_id]
+    assert reads == ["contacts.vcf"]
+    assert out.estimated_records == len(handed["records"])
+    assert isinstance(handed["importer"], VCardImporter)

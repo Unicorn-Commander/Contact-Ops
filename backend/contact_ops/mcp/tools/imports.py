@@ -14,7 +14,12 @@ from typing import cast
 import sqlalchemy as sa
 from pydantic import BaseModel, Field, model_validator
 
-from contact_ops.importers.base import ProvenanceContext, SourceKind
+from contact_ops.importers.base import (
+    CanonicalImportRecord,
+    Importer,
+    ProvenanceContext,
+    SourceKind,
+)
 from contact_ops.importers.google_csv import GoogleCSVImporter
 from contact_ops.importers.job_runner import (
     _TASKS,
@@ -76,10 +81,11 @@ async def import_contacts(ctx: MCPContext, req: ImportContactsInput) -> ImportCo
     require_scopes(ctx, ("person:write", "person:bulk"))
     if req.tenant_id != ctx.tenant_id:
         raise ToolError(VALIDATION_FAILED, "tenant_id must match caller tenant")
+    # The staged file is read and parsed exactly ONCE here; the job gets the
+    # importer and the parsed records, never the path (no second read).
     importer = _importer(req)
-    estimated = None
-    if req.file_uri:
-        estimated = len(await importer.records())
+    records = await importer.records()
+    estimated = len(records)
     handle = await create_import_job(
         ctx,
         source=req.source,
@@ -89,6 +95,8 @@ async def import_contacts(ctx: MCPContext, req: ImportContactsInput) -> ImportCo
     _TASKS[handle.job_id] = asyncio.create_task(
         _run_import_job(
             req=req,
+            importer=importer,
+            records=records,
             job_id=handle.job_id,
             user_id=ctx.user_id,
             actor_chain=ctx.actor_chain,
@@ -134,6 +142,10 @@ _URL_REFUSED = (
 _ENV_ACCOUNT_REFUSED = (
     "imports from the server's own CardDAV account run only from the operator CLI"
 )
+# Same cap as the REST uploads (services.vcard_import.MAX_VCARD_SIZE_BYTES,
+# services.csv_import.MAX_CSV_SIZE_BYTES).
+MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024
+_FILE_TOO_LARGE = "file_uri exceeds 50 MiB; upload through the import API"
 _FILE_URI_REFUSED = (
     "file_uri must be a relative file name inside the server's import staging directory"
 )
@@ -207,8 +219,13 @@ def _read_staged_file(path: Path, file_uri: str) -> str:
             or (info.st_dev, info.st_ino) != (checked.st_dev, checked.st_ino)
         ):
             raise ToolError(VALIDATION_FAILED, _FILE_URI_REFUSED)
+        if info.st_size > MAX_STAGED_FILE_BYTES:
+            raise ToolError(VALIDATION_FAILED, _FILE_TOO_LARGE)
         with os.fdopen(fds.pop(), "rb") as handle:
-            data = handle.read()
+            # Bounded read: a file that grows after fstat is still capped.
+            data = handle.read(MAX_STAGED_FILE_BYTES + 1)
+        if len(data) > MAX_STAGED_FILE_BYTES:
+            raise ToolError(VALIDATION_FAILED, _FILE_TOO_LARGE)
     finally:
         for fd in fds:
             os.close(fd)
@@ -243,6 +260,8 @@ def _importer(req: ImportContactsInput):
 async def _run_import_job(
     *,
     req: ImportContactsInput,
+    importer: Importer,
+    records: list[CanonicalImportRecord],
     job_id: uuid.UUID,
     user_id: str,
     actor_chain: dict[str, object],
@@ -278,8 +297,6 @@ async def _run_import_job(
         await bind_session_context(db, str(req.tenant_id), uc_uid, settings)
         await bind_session_context(audit_db, str(req.tenant_id), uc_uid, settings)
         try:
-            importer = _importer(req)
-            records = await importer.records()
             ctx = MCPContext(
                 tenant_id=req.tenant_id,
                 user_id=user_id,
