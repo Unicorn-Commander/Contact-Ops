@@ -124,4 +124,35 @@ describe("Settings — CardDAV app passwords", () => {
     expect(screen.getByText("New app password generated")).toBeInTheDocument();
     expect(toastError).not.toHaveBeenCalled();
   });
+
+  it("CNT-1c: a refused list shows the error, not the empty state", async () => {
+    vi.spyOn(tools, "listCardDavPasswords").mockRejectedValue(
+      new MCPError("INTERNAL", "list_carddav_app_passwords refused")
+    );
+
+    await renderSettings();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load your CardDAV app passwords: list_carddav_app_passwords refused"
+    );
+    expect(screen.queryByText("No CardDAV app passwords have been created.")).not.toBeInTheDocument();
+  });
+
+  it("CNT-1c: a refused refetch keeps the last rows and shows the error", async () => {
+    const client = makeTestQueryClient();
+    const { SettingsRoute } = await import("@/routes/pages/Settings");
+    const list = vi.mocked(tools.listCardDavPasswords);
+    render(<SettingsRoute />, { wrapper: withQueryClient(client) });
+    await screen.findByText("Example phone");
+
+    list.mockRejectedValue(new MCPError("INTERNAL", "list_carddav_app_passwords refused"));
+    await client.refetchQueries();
+    expect(list).toHaveBeenCalledTimes(2);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load your CardDAV app passwords: list_carddav_app_passwords refused Showing the last list loaded."
+    );
+    expect(screen.getByText("Example phone")).toBeInTheDocument();
+    expect(screen.queryByText("No CardDAV app passwords have been created.")).not.toBeInTheDocument();
+  });
 });

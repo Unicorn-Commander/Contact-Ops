@@ -265,6 +265,16 @@ export function SettingsRoute() {
               </div>
             </div>
           ) : null}
+          {passwords.isError ? (
+            // React Query keeps the last successful rows on a failed refetch,
+            // so the list below still shows what was active; a failed list
+            // must never read as "no app passwords".
+            <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              Could not load your CardDAV app passwords:{" "}
+              {mutationErrorMessage(passwords.error, "the server refused the request.")}
+              {passwords.data?.items?.length ? " Showing the last list loaded." : ""}
+            </p>
+          ) : null}
           {passwords.isLoading ? (
             <div className="space-y-2">
               <Skeleton className="h-[60px] w-full rounded-md" />
@@ -300,7 +310,7 @@ export function SettingsRoute() {
                 </div>
               </div>
             ))
-          ) : (
+          ) : passwords.isError ? null : (
             <div className="flex flex-col items-center gap-2 py-8 text-center text-muted-foreground">
               <KeyRound className="h-8 w-8" strokeWidth={1.5} />
               <p className="text-sm">No CardDAV app passwords have been created.</p>
