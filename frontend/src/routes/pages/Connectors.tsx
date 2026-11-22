@@ -486,8 +486,16 @@ export function ConnectorsRoute() {
     async (connectorId: string, dryRun: boolean) => {
       setPullingId(connectorId);
       setForcePoll(true); // poll while the dispatched run propagates
+      setActionError(null);
       try {
         await pullConnectorNow.mutateAsync({ connector_id: connectorId, dry_run: dryRun });
+      } catch (error) {
+        // Caught here so the click handler's `void onPull(...)` can never
+        // become an unhandled rejection; a refused pull is shown, not dropped.
+        if (error instanceof UnauthorizedError) return;
+        setActionError(
+          `Couldn't start the pull: ${mutationErrorMessage(error, "the server refused the request.")}`
+        );
       } finally {
         // Even if the mutation errors, the runs table will tell the truth.
         setPullingId(null);
