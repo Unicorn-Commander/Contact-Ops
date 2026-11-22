@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { Archive, Briefcase, Building2, CalendarDays, ChevronLeft, Globe, MapPin, Plus, Save, Search, UsersRound } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
+import { toast } from "sonner";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -399,7 +400,11 @@ export function OrgDetailRoute() {
   const navigate = useNavigate();
   const org = useOrganization(id);
   const employees = usePeople({ current_org_id: id, limit: 50 });
-  const archive = useMcpMutation(tools.archiveOrganization);
+  // Navigation happens only on success, so a refused archive leaves the user
+  // on the (still active) organization.
+  const archive = useMcpMutation(tools.archiveOrganization, {
+    onError: (error) => toast.error(`Couldn't archive this organization: ${mutationErrorMessage(error)}`)
+  });
 
   if (org.isLoading) return <OrgDetailSkeleton />;
   if (!org.data)
@@ -442,7 +447,9 @@ export function OrgDetailRoute() {
           <Button
             variant="outline"
             disabled={archive.isPending}
-            onClick={() => void archive.mutateAsync({ org_id: id, reason: "other" }).then(() => navigate({ to: "/orgs" }))}
+            onClick={() =>
+              archive.mutate({ org_id: id, reason: "other" }, { onSuccess: () => void navigate({ to: "/orgs" }) })
+            }
           >
             <Archive className="h-4 w-4" strokeWidth={1.6} />
             Archive
