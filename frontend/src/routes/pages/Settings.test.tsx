@@ -80,13 +80,40 @@ describe("Settings — CardDAV app passwords", () => {
     await userEvent.click(screen.getByRole("button", { name: "Generate" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not generate an app password: Your sign-in is missing the permission carddav:write."
+      "Could not generate a new app password: Your sign-in is missing the permission carddav:write."
     );
-    expect(screen.getByRole("alert")).toHaveTextContent("No password was created.");
+    expect(screen.getByRole("alert")).toHaveTextContent("No new password was created.");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("still the one to copy");
     expect(screen.queryByText("New app password generated")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy app password" })).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Generate" })).not.toBeDisabled());
     expect(toastError).not.toHaveBeenCalled();
     expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("CNT-2b: a refused second generate keeps the first plaintext on screen", async () => {
+    vi.spyOn(tools, "generateCardDavPassword")
+      .mockResolvedValueOnce({
+        device_label: "Example laptop",
+        app_password_plaintext: "first-plaintext-abcd",
+        last_4_chars: "abcd"
+      } as never)
+      .mockRejectedValueOnce(new MCPError("RATE_LIMITED", "too many app passwords"));
+
+    await renderSettings();
+    await screen.findByText("Example phone");
+    await userEvent.click(screen.getByRole("button", { name: "Generate" }));
+    expect(await screen.findByText("first-plaintext-abcd")).toBeInTheDocument();
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Generate" })).not.toBeDisabled());
+    await userEvent.click(screen.getByRole("button", { name: "Generate" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not generate a new app password:");
+    expect(alert).toHaveTextContent("No new password was created.");
+    expect(alert).toHaveTextContent("The password shown below is still the one to copy.");
+    expect(screen.getByText("first-plaintext-abcd")).toBeInTheDocument();
+    expect(screen.getByText("New app password generated")).toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
   });
 });

@@ -58,9 +58,12 @@ export function SettingsRoute() {
       })) as { device_label: string; app_password_plaintext: string; last_4_chars: string };
       setNewCredential(result);
     } catch (err) {
-      setNewCredential(null);
+      // Keep any callout from an earlier successful generate: the server still
+      // holds that password, and this is the user's only chance to copy it.
+      const stillShown = newCredential !== null;
       setCarddavError(
-        `Could not generate an app password: ${mutationErrorMessage(err, "the server refused the request.")} No password was created.`
+        `Could not generate a new app password: ${mutationErrorMessage(err, "the server refused the request.")} No new password was created.` +
+          (stillShown ? " The password shown below is still the one to copy." : "")
       );
     }
   };
