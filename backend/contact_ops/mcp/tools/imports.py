@@ -30,7 +30,6 @@ from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.tools.common import ToolOutput, register
-from contact_ops.security.ssrf import SSRFBlocked, enforce_outbound_url
 
 
 class ImportContactsInput(BaseModel):
@@ -128,6 +127,10 @@ _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _FILE_IMPORTS_DISABLED = (
     "file imports through MCP are disabled on this server; upload through the import API"
 )
+_URL_REFUSED = (
+    "url is not accepted: import_contacts takes no per-call CardDAV credentials and never "
+    "sends the server's own CardDAV account to a caller-supplied url"
+)
 _FILE_URI_REFUSED = (
     "file_uri must be a relative file name inside the server's import staging directory"
 )
@@ -177,17 +180,10 @@ def _importer(req: ImportContactsInput):
             return GoogleCSVImporter(path=path, batch_size=req.batch_size)
         return LinkedInCSVImporter(path=path, batch_size=req.batch_size)
     if req.url is not None:
-        # Refuse a hostile CardDAV URL here so the caller gets VALIDATION_FAILED
-        # instead of a failed background job; the importers enforce it again
-        # on every request (redirect hops included).
-        from contact_ops.core.config import get_settings
-
-        try:
-            enforce_outbound_url(req.url, get_settings())
-        except SSRFBlocked as exc:
-            raise ToolError(
-                VALIDATION_FAILED, f"url refused by the outbound URL guard: {exc.reason}"
-            ) from exc
+        # A caller URL would be sent the server's ambient CardDAV account
+        # (NEXTCLOUD_CARDDAV_* / ICLOUD_*), and this tool takes no per-call
+        # credentials, so a url is refused outright (no DNS, no request).
+        raise ToolError(VALIDATION_FAILED, _URL_REFUSED)
     if req.source == "nextcloud":
         return NextcloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
     return ICloudCardDAVImporter(url=req.url, batch_size=req.batch_size)

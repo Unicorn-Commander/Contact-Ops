@@ -126,7 +126,11 @@ def _importer(source: SourceKind, args: argparse.Namespace) -> Importer:
         _require_file(args.path)
         return LinkedInCSVImporter(path=args.path, batch_size=args.batch_size)
     if source == "nextcloud":
-        return NextcloudCardDAVImporter(url=args.url, batch_size=args.batch_size)
+        # The CLI's --url is typed by the operator, so it may use the ambient
+        # NEXTCLOUD_CARDDAV_* account (MCP caller URLs may not).
+        return NextcloudCardDAVImporter(
+            url=args.url, batch_size=args.batch_size, operator_supplied=True
+        )
     return ICloudCardDAVImporter(url=args.url, batch_size=args.batch_size)
 
 

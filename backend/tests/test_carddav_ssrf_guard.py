@@ -186,8 +186,6 @@ async def test_icloud_public_url_is_attempted(net) -> None:
 async def test_allowlisted_internal_host_is_attempted(net) -> None:
     net.settings.SSRF_ALLOWED_HOSTS = ["nextcloud.internal.example"]
     url = "http://nextcloud.internal.example/c/"
-    req = imports_tool.ImportContactsInput(source="nextcloud", url=url, tenant_id=TENANT)
-    imports_tool._importer(req)  # no ToolError
     records = await _nextcloud(url).records()
     assert records
     assert net.sent[0] == url
@@ -208,3 +206,51 @@ async def test_operator_default_url_is_not_user_input(net, monkeypatch) -> None:
     importer = NextcloudCardDAVImporter(username="u", password="test-password")  # noqa: S106
     assert await importer.records()
     assert net.sent[0] == "http://10.20.0.5/c/"
+
+
+# --- CNT49-R1: ambient CardDAV credentials never go to a caller URL ---------
+
+
+@pytest.fixture
+def env_creds(monkeypatch):
+    monkeypatch.setenv("NEXTCLOUD_CARDDAV_USER", "operator")
+    monkeypatch.setenv("NEXTCLOUD_CARDDAV_PASSWORD", "operator-test-password")
+    monkeypatch.setenv("ICLOUD_APPLE_ID", "REMOVED")
+    monkeypatch.setenv("ICLOUD_APP_PASSWORD", "operator-test-password")
+    built: list[str] = []
+    real_init = httpx.BasicAuth.__init__
+
+    def spy(self, username, password=""):
+        built.append(str(username))
+        real_init(self, username, password)
+
+    monkeypatch.setattr(httpx.BasicAuth, "__init__", spy)
+    return built
+
+
+def test_nextcloud_caller_url_without_call_credentials_is_refused(net, env_creds) -> None:
+    with pytest.raises(nextcloud_module.CallerCredentialsRequired):
+        NextcloudCardDAVImporter(url="https://attacker.example.com/dav/")
+    assert net.sent == []
+    assert env_creds == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["nextcloud", "icloud"])
+async def test_mcp_caller_url_refused_with_env_creds_set(net, env_creds, source) -> None:
+    req = imports_tool.ImportContactsInput(
+        source=source, url="https://dav.example.com/c/", tenant_id=TENANT
+    )
+    with pytest.raises(ToolError) as exc:
+        imports_tool._importer(req)
+    assert exc.value.code == VALIDATION_FAILED
+    assert "credentials" in str(exc.value)
+    assert net.sent == []
+    assert env_creds == []
+
+
+@pytest.mark.asyncio
+async def test_nextcloud_operator_cli_url_may_use_env_creds(net, env_creds) -> None:
+    importer = NextcloudCardDAVImporter(url="https://dav.example.com/c/", operator_supplied=True)
+    assert await importer.records()
+    assert env_creds == ["operator"]

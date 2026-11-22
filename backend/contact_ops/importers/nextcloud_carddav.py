@@ -20,6 +20,10 @@ DEFAULT_NEXTCLOUD_URL = (
 )
 
 
+class CallerCredentialsRequired(ValueError):  # noqa: N818 - reads as a refusal
+    """A caller-supplied CardDAV URL came without call-supplied credentials."""
+
+
 class NextcloudCardDAVImporter(Importer):
     def __init__(
         self,
@@ -28,14 +32,26 @@ class NextcloudCardDAVImporter(Importer):
         batch_size: int = 50,
         username: str | None = None,
         password: str | None = None,
+        operator_supplied: bool = False,
     ) -> None:
         # A caller-supplied URL (MCP import_contacts) is hostile input; the
-        # operator-configured env/default URL is not.
-        self._user_url = url is not None
+        # operator-configured env/default URL is not. ``operator_supplied``
+        # marks a ``url`` that the operator typed (the CLI), never a tenant's.
+        self._user_url = url is not None and not operator_supplied
         configured_url = url or os.environ.get("NEXTCLOUD_CARDDAV_URL") or DEFAULT_NEXTCLOUD_URL
         self.url = configured_url.rstrip("/") + "/"
-        self.username = username or os.environ.get("NEXTCLOUD_CARDDAV_USER")
-        self.password = password or os.environ.get("NEXTCLOUD_CARDDAV_PASSWORD")
+        if self._user_url:
+            # The ambient NEXTCLOUD_CARDDAV_* account belongs to the operator's
+            # configured server; sending it to a caller's URL would hand the
+            # server's password to whoever runs that host. Refuse instead.
+            if not username or not password:
+                raise CallerCredentialsRequired(
+                    "a caller-supplied CardDAV url needs credentials supplied with the call"
+                )
+            self.username, self.password = username, password
+        else:
+            self.username = username or os.environ.get("NEXTCLOUD_CARDDAV_USER")
+            self.password = password or os.environ.get("NEXTCLOUD_CARDDAV_PASSWORD")
         super().__init__(source_uri=self.url, batch_size=batch_size)
 
     @property
