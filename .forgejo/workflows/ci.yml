@@ -79,3 +79,8 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      # Guard: the /api/ nginx location must forward the full path (no URI part
+      # on proxy_pass) and keep every header it sets today. Runs `nginx -t`
+      # inside an nginx image when the runner has Docker, otherwise falls back
+      # to the zero-dep config checks.
+      - run: bash scripts/check-nginx-api-proxy.sh
