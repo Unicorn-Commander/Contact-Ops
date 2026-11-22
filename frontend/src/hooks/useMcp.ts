@@ -181,7 +181,8 @@ export function useMcpMutation<TArgs extends Record<string, unknown>>(
   mutationFn: (args: TArgs, token: string) => Promise<unknown>,
   options: McpMutationOptions = {}
 ) {
-  const token = useAccessToken();
+  const auth = useAuth();
+  const token = auth.user?.access_token ?? "";
   const queryClient = useQueryClient();
   const { onError, errorFallback } = options;
   return useMutation({
@@ -190,6 +191,9 @@ export function useMcpMutation<TArgs extends Record<string, unknown>>(
       await queryClient.invalidateQueries();
     },
     onError: (error: unknown) => {
+      // A 401 means the session is dead: send the user to sign in, the same
+      // way useAuthedQuery does for reads. Callers may then skip their toast.
+      if (error instanceof UnauthorizedError) void auth.signinRedirect();
       if (onError === false) return;
       if (onError) {
         onError(error);

@@ -12,12 +12,14 @@ import { MCPError, UnauthorizedError, tools } from "@/lib/mcp";
 const toastError = vi.hoisted(() => vi.fn());
 const navigate = vi.hoisted(() => vi.fn());
 const params = vi.hoisted(() => ({ id: "" }));
+// ONE shared redirect spy, so the 401 path can assert the sign-in redirect.
+const signinRedirect = vi.hoisted(() => vi.fn());
 
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { error: toastError, success: vi.fn() })
 }));
 vi.mock("react-oidc-context", () => ({
-  useAuth: () => ({ user: { access_token: "test-token", profile: {} }, signinRedirect: vi.fn() })
+  useAuth: () => ({ user: { access_token: "test-token", profile: {} }, signinRedirect })
 }));
 vi.mock("@tanstack/react-router", () => ({
   useParams: () => params,
@@ -37,6 +39,7 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
   beforeEach(() => {
     toastError.mockReset();
     navigate.mockReset();
+    signinRedirect.mockReset();
     // Drive the real read hooks through the tool layer (no useMcp mock).
     vi.spyOn(tools, "getPerson").mockResolvedValue({
       person_id: "person-1",
@@ -120,19 +123,19 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     expect(screen.getByRole("heading", { name: "Example Org" })).toBeInTheDocument();
   });
 
-  it("CNT-7b: a 401 on archive or category change shows no toast (the auth redirect handles it)", async () => {
+  it("CNT-7b/7c: a 401 on archive or category change redirects to sign-in, no toast", async () => {
     params.id = "person-1";
     vi.spyOn(tools, "archivePerson").mockRejectedValue(new UnauthorizedError());
     const setCategory = vi.spyOn(tools, "setRelationshipCategory").mockRejectedValue(new UnauthorizedError());
     const { PersonDetailRoute } = await import("@/routes/pages/People");
     const view = render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
     await screen.findByRole("heading", { name: "Ada Example" });
-    await screen.findByRole("heading", { name: "Ada Example" });
 
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
     await userEvent.click(screen.getByRole("button", { name: /Relationship/ }));
     await userEvent.click(await screen.findByRole("menuitem", { name: "Mentor" }));
     await waitFor(() => expect(setCategory).toHaveBeenCalled());
+    await waitFor(() => expect(signinRedirect).toHaveBeenCalledTimes(2));
     view.unmount();
 
     params.id = "org-1";
@@ -142,6 +145,7 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     await screen.findByRole("heading", { name: "Example Org" });
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(archiveOrg).toHaveBeenCalled());
+    await waitFor(() => expect(signinRedirect).toHaveBeenCalledTimes(3));
 
     expect(toastError).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();

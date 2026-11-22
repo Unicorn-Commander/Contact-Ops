@@ -490,13 +490,13 @@ export function PersonDetailRoute() {
   // refused archive leaves the user on the (still active) person.
   const archive = useMcpMutation(tools.archivePerson, {
     onError: (error) => {
-      if (error instanceof UnauthorizedError) return; // the auth redirect handles a 401
+      if (error instanceof UnauthorizedError) return; // useMcpMutation already redirects on a 401
       toast.error(`Couldn't archive this person: ${mutationErrorMessage(error)}`);
     }
   });
   const setCategory = useMcpMutation(tools.setRelationshipCategory, {
     onError: (error) => {
-      if (error instanceof UnauthorizedError) return; // the auth redirect handles a 401
+      if (error instanceof UnauthorizedError) return; // useMcpMutation already redirects on a 401
       toast.error(`Couldn't change the relationship category: ${mutationErrorMessage(error)}`);
     }
   });

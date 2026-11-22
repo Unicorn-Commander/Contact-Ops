@@ -404,7 +404,7 @@ export function OrgDetailRoute() {
   // on the (still active) organization.
   const archive = useMcpMutation(tools.archiveOrganization, {
     onError: (error) => {
-      if (error instanceof UnauthorizedError) return; // the auth redirect handles a 401
+      if (error instanceof UnauthorizedError) return; // useMcpMutation already redirects on a 401
       toast.error(`Couldn't archive this organization: ${mutationErrorMessage(error)}`);
     }
   });
