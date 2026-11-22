@@ -16,13 +16,16 @@
 #   2. every header the block sets today is still present with its exact value
 #      (hard fail; a renamed value, e.g. Connection 'upgrade' -> close, fails);
 #   3. if an nginx binary is reachable (system `nginx` or a `docker` CLI with a
-#      pullable image), run `nginx -t` on the real config and hard-fail on any
-#      syntax error. When neither is available the step is SKIPPED (not a fail)
-#      so the guard still runs on runners without nginx/docker. The generated
-#      main.conf only references CONTAINER-visible paths (/work/...): the
-#      scratch dir is mounted at /work, so include and every temp path
-#      resolve inside the image (a host-side /tmp path would be absent in the
-#      container and nginx -t would fail on a VALID config).
+#      pullable image), run `nginx -t` on the real config and hard-fail unless
+#      nginx itself reports "syntax is ok" (its parse verdict, printed after a
+#      clean parse and before it probes the listen socket or opens the logs,
+#      so a rootless bind() failure still passes). When neither is available,
+#      or docker runs but nginx never starts (no "nginx:" line), the step is
+#      SKIPPED (not a fail) so the guard still runs on runners without
+#      nginx/docker. The generated main.conf only references CONTAINER-visible
+#      paths (/work/...): the scratch dir is mounted at /work, so include and
+#      every temp path resolve inside the image (a host-side /tmp path would be
+#      absent in the container and nginx -t would fail on a VALID config).
 #
 # Run from frontend/:  bash scripts/check-nginx-api-proxy.sh
 set -euo pipefail
@@ -33,10 +36,6 @@ CONF="${1:-nginx.conf}"
 
 fail=0
 err() { printf '%s\n' "$1" >&2; fail=1; }
-
-# [emerg] lines that mean the host, not the config, is the problem (see the
-# note in nginx_t below). A real config error matches none of these.
-infra='bind\(\)|open\(\)|mkdir\(\)|access_log|error_log|client_body_temp|proxy_temp|fastcgi_temp|uwsgi_temp|scgi_temp|no global prefix|runs as superuser|make temporary file'
 
 # Pull the `location /api/ { ... }` block out of the file (brace-balanced).
 api_block="$(awk '
@@ -179,14 +178,20 @@ http {
 NG
     out="$(docker run --rm -i -v "$work:/work" "$img" \
           nginx -t -c /work/main.conf 2>&1)" || true
-    # Same rule as the system-nginx branch: nginx -t exits non-zero even when
-    # the config is valid but it cannot open the logs / temp dirs or bind the
-    # listen socket. Only a REAL config problem (an [emerg] that is not one
-    # of those infrastructure failures) fails the check.
-    if printf '%s\n' "$out" | grep -q '\[emerg\]' \
-       && ! printf '%s\n' "$out" | grep -Eq "$infra"; then
+    # Same verdict as the system-nginx branch: pass only on nginx's own
+    # "syntax is ok". This also closes the error-swallowing bug: `docker run`
+    # can fail without printing any [emerg] at all (daemon or runtime error,
+    # a mount error, the image entrypoint dying), and the old
+    # `|| true` + else-branch then printed OK when nginx never ran. So:
+    #   * no "nginx:" line in the output -> nginx never started -> SKIPPED;
+    #   * a "nginx:" line but no "syntax is ok" -> real config error -> fail;
+    #   * "syntax is ok" -> pass (bind() Permission denied tolerated).
+    if ! printf '%s\n' "$out" | grep -q 'nginx:'; then
       printf '%s\n' "$out" >&2
-      err "nginx -t (docker $img) FAILED"
+      echo "3. nginx -t: SKIPPED (docker run did not reach nginx)"
+    elif ! printf '%s\n' "$out" | grep -q 'syntax is ok'; then
+      printf '%s\n' "$out" >&2
+      err "nginx -t (docker $img) FAILED: config error (see above)"
     else
       echo "3. nginx -t (docker $img): OK"
     fi
