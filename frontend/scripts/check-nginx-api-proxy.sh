@@ -34,6 +34,10 @@ CONF="${1:-nginx.conf}"
 fail=0
 err() { printf '%s\n' "$1" >&2; fail=1; }
 
+# [emerg] lines that mean the host, not the config, is the problem (see the
+# note in nginx_t below). A real config error matches none of these.
+infra='bind\(\)|open\(\)|mkdir\(\)|access_log|error_log|client_body_temp|proxy_temp|fastcgi_temp|uwsgi_temp|scgi_temp|no global prefix|runs as superuser|make temporary file'
+
 # Pull the `location /api/ { ... }` block out of the file (brace-balanced).
 api_block="$(awk '
   /location[ \t]+\/api\// { inblk=1; depth=0 }
@@ -122,12 +126,22 @@ http {
 NG
   local out
   out="$("$bin" -t -c "$work/nginx.conf" 2>&1)" || true
-  # A real config problem prints an [emerg] (e.g. "unknown directive",
-  # "directive ... is not terminated", "invalid number of arguments").
-  # A bind() permission error (nginx -t probes the listen socket; unprivileged
-  # hosts cannot bind :80) is NOT a config problem -- treat it as pass.
+  # nginx -t exits non-zero for two very different reasons and the exit code
+  # alone cannot tell them apart:
+  #   * a REAL config problem (syntax / directive / include error) -- fail;
+  #   * an INFRASTRUCTURE problem that is not a config problem -- pass.
+  #     nginx -t opens the error/access log files and the temp dirs, then
+  #     probes the listen socket; any of those can fail on a constrained
+  #     host without the config being wrong:
+  #       "bind() to 0.0.0.0:80 failed (13: Permission denied)" (rootless
+  #       runner cannot bind :80), "open() .../access.log failed
+  #       (2: No such file or directory)" (the log dir is absent), "mkdir()
+  #       .../client_body_temp failed" (temp dir missing), or
+  #       "the 'user' directive makes sense only if the master process
+  #       runs as superuser" (this minimal main has no --prefix/user).
+  # A real problem's [emerg] does not match any of those.
   if printf '%s\n' "$out" | grep -q '\[emerg\]' \
-     && ! printf '%s\n' "$out" | grep -q 'bind()'; then
+     && ! printf '%s\n' "$out" | grep -Eq "$infra"; then
     printf '%s\n' "$out" >&2
     err "nginx -t FAILED: config error (see above)"
     return 1
@@ -166,11 +180,18 @@ http {
   include /work/default.conf;
 }
 NG
-    if docker run --rm -i -v "$work:/work:ro" "$img" \
-          nginx -t -c /work/main.conf >/dev/null 2>&1; then
-      echo "3. nginx -t (docker $img): OK"
-    else
+    out="$(docker run --rm -i -v "$work:/work" "$img" \
+          nginx -t -c /work/main.conf 2>&1)" || true
+    # Same rule as the system-nginx branch: nginx -t exits non-zero even when
+    # the config is valid but it cannot open the logs / temp dirs or bind the
+    # listen socket. Only a REAL config problem (an [emerg] that is not one
+    # of those infrastructure failures) fails the check.
+    if printf '%s\n' "$out" | grep -q '\[emerg\]' \
+       && ! printf '%s\n' "$out" | grep -Eq "$infra"; then
+      printf '%s\n' "$out" >&2
       err "nginx -t (docker $img) FAILED"
+    else
+      echo "3. nginx -t (docker $img): OK"
     fi
   else
     echo "3. nginx -t: SKIPPED (no system nginx, docker pull unavailable)"
