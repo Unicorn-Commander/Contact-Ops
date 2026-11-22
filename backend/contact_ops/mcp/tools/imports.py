@@ -27,8 +27,8 @@ from contact_ops.importers.mcp_writer import MCPImporterWriter
 from contact_ops.importers.nextcloud_carddav import NextcloudCardDAVImporter
 from contact_ops.importers.vcard import VCardImporter
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
-from contact_ops.mcp.rbac import require_role, require_scopes
+from contact_ops.mcp.errors import INSUFFICIENT_ROLE, VALIDATION_FAILED, ToolError
+from contact_ops.mcp.rbac import get_role, require_role, require_scopes
 from contact_ops.mcp.tools.common import ToolOutput, register
 
 
@@ -76,6 +76,7 @@ async def import_contacts(ctx: MCPContext, req: ImportContactsInput) -> ImportCo
     require_scopes(ctx, ("person:write", "person:bulk"))
     if req.tenant_id != ctx.tenant_id:
         raise ToolError(VALIDATION_FAILED, "tenant_id must match caller tenant")
+    _require_operator_for_env_account(ctx, req)
     importer = _importer(req)
     estimated = None
     if req.file_uri:
@@ -134,6 +135,25 @@ _URL_REFUSED = (
 _FILE_URI_REFUSED = (
     "file_uri must be a relative file name inside the server's import staging directory"
 )
+
+
+def _require_operator_for_env_account(ctx: MCPContext, req: ImportContactsInput) -> None:
+    """A CardDAV import with no url reads the OPERATOR's env account.
+
+    NEXTCLOUD_CARDDAV_* / ICLOUD_* name the server operator's own address
+    book; copying it into a tenant is a platform action, so it needs the
+    Keycloak realm ADMIN role (``require_role(ctx, "ADMIN")``, the platform
+    role used for cross-tenant tenancy tools). Tenant STAFF/MANAGER is refused
+    before any importer is built or any request is sent.
+    """
+    if req.source in _FILE_SOURCES or req.url is not None:
+        return
+    if get_role(ctx.claims) != "ADMIN":
+        raise ToolError(
+            INSUFFICIENT_ROLE,
+            "importing the server's configured CardDAV account requires platform ADMIN",
+            retryable=False,
+        )
 
 
 def _staged_import_path(file_uri: str | None) -> Path:

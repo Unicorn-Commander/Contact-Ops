@@ -254,3 +254,43 @@ async def test_nextcloud_operator_cli_url_may_use_env_creds(net, env_creds) -> N
     importer = NextcloudCardDAVImporter(url="https://dav.example.com/c/", operator_supplied=True)
     assert await importer.records()
     assert env_creds == ["operator"]
+
+
+# --- CNT49-R4: the operator's env CardDAV account needs platform ADMIN -----
+
+
+def _ctx(role: str):
+    from contact_ops.mcp.registry import MCPContext
+
+    return MCPContext(
+        tenant_id=TENANT,
+        user_id="staff-user",
+        actor_chain={"sub": "staff-user"},
+        human_authority=str(TENANT),
+        db=None,  # type: ignore[arg-type]  # refused before any DB access
+        audit_db=None,  # type: ignore[arg-type]
+        request_id="req-r4",
+        claims={"realm_access": {"roles": [role]}, "scope": "person:write person:bulk"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["STAFF", "MANAGER"])
+@pytest.mark.parametrize("source", ["nextcloud", "icloud"])
+async def test_tenant_staff_env_account_import_refused(
+    net, env_creds, monkeypatch, role, source
+) -> None:
+    built: list[str] = []
+    monkeypatch.setattr(imports_tool, "_importer", lambda req: built.append(req.source))
+    req = imports_tool.ImportContactsInput(source=source, tenant_id=TENANT)
+    with pytest.raises(ToolError) as exc:
+        await imports_tool.import_contacts(_ctx(role), req)
+    assert exc.value.code == "INSUFFICIENT_ROLE"
+    assert built == []
+    assert net.sent == []
+    assert env_creds == []
+
+
+def test_platform_admin_may_import_env_account() -> None:
+    req = imports_tool.ImportContactsInput(source="nextcloud", tenant_id=TENANT)
+    imports_tool._require_operator_for_env_account(_ctx("ADMIN"), req)  # no raise
