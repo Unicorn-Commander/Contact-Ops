@@ -118,17 +118,36 @@ def _nextcloud(url: str) -> NextcloudCardDAVImporter:
     return NextcloudCardDAVImporter(url=url, username="u", password="test-password")  # noqa: S106
 
 
-def _icloud(url: str) -> ICloudCardDAVImporter:
-    return ICloudCardDAVImporter(url=url, apple_id="a", app_password="test-password")  # noqa: S106
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("make", [_nextcloud, _icloud], ids=["nextcloud", "icloud"])
 @pytest.mark.parametrize("url", BLOCKED_URLS)
-async def test_carddav_refuses_internal_url_before_any_request(net, make, url) -> None:
+async def test_carddav_refuses_internal_url_before_any_request(net, url) -> None:
     with pytest.raises(SSRFBlocked):
-        await make(url).records()
+        await _nextcloud(url).records()
     assert net.sent == []
+
+
+# --- CNT49-R6: icloud refuses a caller url instead of ignoring it ---------
+
+
+@pytest.mark.parametrize("url", ["https://contacts.icloud.com/", "http://127.0.0.1/", ""])
+def test_icloud_refuses_any_caller_url(net, url) -> None:
+    with pytest.raises(ValueError, match="url is not accepted"):
+        ICloudCardDAVImporter(url=url, apple_id="a", app_password="test-password")  # noqa: S106
+    assert net.sent == []
+
+
+def test_ssrf_refusal_log_has_scheme_and_host_only(monkeypatch) -> None:
+    events: list[dict] = []
+    monkeypatch.setattr(ssrf.logger, "warning", lambda event, **kw: events.append(kw))
+    monkeypatch.setattr(ssrf, "_resolve_all_ips", _fake_resolve)
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
+    with pytest.raises(SSRFBlocked):
+        ssrf.enforce_outbound_url("http://alice:s3cret@10.0.0.1/p?token=abc", settings)
+    assert events
+    logged = repr(events)
+    assert events[0]["scheme"] == "http" and events[0]["host"] == "10.0.0.1"
+    for leak in ("alice", "s3cret", "token", "/p"):
+        assert leak not in logged
 
 
 @pytest.mark.asyncio
@@ -152,33 +171,10 @@ async def test_nextcloud_does_not_follow_redirect_to_loopback(net) -> None:
 
 
 @pytest.mark.asyncio
-async def test_icloud_refuses_redirect_hop_to_loopback(net) -> None:
-    net.redirect_to = "http://127.0.0.1:8080/admin/"
-    with pytest.raises(SSRFBlocked):
-        await _icloud("https://contacts.icloud.com/").records()
-    assert net.sent == ["https://contacts.icloud.com/.well-known/carddav"]
-
-
-@pytest.mark.asyncio
-async def test_icloud_refuses_redirect_hop_to_metadata_by_name(net) -> None:
-    net.redirect_to = "http://metadata.example.com/latest/"
-    with pytest.raises(SSRFBlocked):
-        await _icloud("https://contacts.icloud.com/").records()
-    assert len(net.sent) == 1
-
-
-@pytest.mark.asyncio
 async def test_nextcloud_public_url_is_attempted(net) -> None:
     records = await _nextcloud("https://dav.example.com/c/").records()
     assert records[0].display_name == "Remote Person"
     assert net.sent and all(u.startswith("https://dav.example.com/") for u in net.sent)
-
-
-@pytest.mark.asyncio
-async def test_icloud_public_url_is_attempted(net) -> None:
-    records = await _icloud("https://contacts.icloud.com/").records()
-    assert records[0].emails[0].address == "REMOVED"
-    assert net.sent
 
 
 @pytest.mark.asyncio
@@ -416,7 +412,7 @@ async def test_pinned_backend_passes_allowlisted_host_by_name(monkeypatch) -> No
     assert inner.connected == ["nextcloud.internal.example"]
 
 
-def test_carddav_importers_use_pinned_transport(monkeypatch) -> None:
+def test_nextcloud_caller_url_uses_pinned_transport(monkeypatch) -> None:
     seen: list[object] = []
 
     def factory(**kwargs):
@@ -427,14 +423,10 @@ def test_carddav_importers_use_pinned_transport(monkeypatch) -> None:
     monkeypatch.setattr(httpx, "AsyncClient", factory)
     import asyncio as _asyncio
 
-    for importer in (
-        _nextcloud("https://dav.example.com/c/"),
-        _icloud("https://contacts.icloud.com/"),
-    ):
-        with pytest.raises(RuntimeError, match="stop"):
-            _asyncio.run(importer.records())
-    assert len(seen) == 2
-    assert all(isinstance(t, ssrf.PinnedAsyncTransport) for t in seen)
+    with pytest.raises(RuntimeError, match="stop"):
+        _asyncio.run(_nextcloud("https://dav.example.com/c/").records())
+    assert len(seen) == 1
+    assert isinstance(seen[0], ssrf.PinnedAsyncTransport)
 
 
 class _SniStream(httpcore.AsyncNetworkStream):

@@ -44,7 +44,6 @@ async def test_nextcloud_carddav_fetches_vcards(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_icloud_carddav_fetches_vcards_after_discovery(monkeypatch) -> None:
     importer = ICloudCardDAVImporter(
-        url="https://contacts.example/",
         apple_id="a",
         app_password="test-password",  # noqa: S106
     )

@@ -271,12 +271,11 @@ async def validate_outbound_url(url: str, settings) -> str:
         return url
 
     shadow = getattr(settings, "SSRF_SHADOW", True)
-    host = urlsplit(url).hostname
     if shadow:
-        logger.info("ssrf_would_block", url=url, host=host, reason=reason)
+        logger.info("ssrf_would_block", **_log_target(url), reason=reason)
         return url
 
-    logger.warning("ssrf_blocked", url=url, host=host, reason=reason)
+    logger.warning("ssrf_blocked", **_log_target(url), reason=reason)
     raise SSRFBlocked(reason, url=url)
 
 
@@ -297,12 +296,11 @@ async def check_outbound(url: str, settings) -> tuple[bool, str | None]:
         return True, None
 
     shadow = getattr(settings, "SSRF_SHADOW", True)
-    host = urlsplit(url).hostname
     if shadow:
-        logger.info("ssrf_would_block", url=url, host=host, reason=reason)
+        logger.info("ssrf_would_block", **_log_target(url), reason=reason)
         return True, reason
 
-    logger.warning("ssrf_blocked", url=url, host=host, reason=reason)
+    logger.warning("ssrf_blocked", **_log_target(url), reason=reason)
     return False, reason
 
 
@@ -323,7 +321,7 @@ def enforce_outbound_url(url: str, settings) -> str:
     reason = _evaluate(url, policy)
     if reason is None:
         return url
-    logger.warning("ssrf_blocked", url=url, host=_safe_host(url), reason=reason, enforced="always")
+    logger.warning("ssrf_blocked", **_log_target(url), reason=reason, enforced="always")
     raise SSRFBlocked(reason, url=url)
 
 
@@ -427,11 +425,13 @@ class PinnedAsyncTransport(httpx.AsyncHTTPTransport):
         )
 
 
-def _safe_host(url: str) -> str | None:
+def _log_target(url: str) -> dict[str, str | None]:
+    """Scheme + host only: never log a path, query or ``user:pass@`` userinfo."""
     try:
-        return urlsplit(url).hostname
+        parts = urlsplit(url)
+        return {"scheme": parts.scheme or None, "host": parts.hostname}
     except ValueError:
-        return None
+        return {"scheme": None, "host": None}
 
 
 def build_ssrf_safe_client(settings, **kwargs) -> httpx.AsyncClient:
