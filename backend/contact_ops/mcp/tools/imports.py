@@ -16,7 +16,6 @@ from pydantic import BaseModel, Field, model_validator
 
 from contact_ops.importers.base import ProvenanceContext, SourceKind
 from contact_ops.importers.google_csv import GoogleCSVImporter
-from contact_ops.importers.icloud_carddav import ICloudCardDAVImporter
 from contact_ops.importers.job_runner import (
     _TASKS,
     cancel_job,
@@ -26,11 +25,10 @@ from contact_ops.importers.job_runner import (
 )
 from contact_ops.importers.linkedin_csv import LinkedInCSVImporter
 from contact_ops.importers.mcp_writer import MCPImporterWriter
-from contact_ops.importers.nextcloud_carddav import NextcloudCardDAVImporter
 from contact_ops.importers.vcard import VCardImporter
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.errors import INSUFFICIENT_ROLE, VALIDATION_FAILED, ToolError
-from contact_ops.mcp.rbac import get_role, require_role, require_scopes
+from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
+from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.tools.common import ToolOutput, register
 
 
@@ -78,7 +76,6 @@ async def import_contacts(ctx: MCPContext, req: ImportContactsInput) -> ImportCo
     require_scopes(ctx, ("person:write", "person:bulk"))
     if req.tenant_id != ctx.tenant_id:
         raise ToolError(VALIDATION_FAILED, "tenant_id must match caller tenant")
-    _require_operator_for_env_account(ctx, req)
     importer = _importer(req)
     estimated = None
     if req.file_uri:
@@ -134,28 +131,12 @@ _URL_REFUSED = (
     "url is not accepted: import_contacts takes no per-call CardDAV credentials and never "
     "sends the server's own CardDAV account to a caller-supplied url"
 )
+_ENV_ACCOUNT_REFUSED = (
+    "imports from the server's own CardDAV account run only from the operator CLI"
+)
 _FILE_URI_REFUSED = (
     "file_uri must be a relative file name inside the server's import staging directory"
 )
-
-
-def _require_operator_for_env_account(ctx: MCPContext, req: ImportContactsInput) -> None:
-    """A CardDAV import with no url reads the OPERATOR's env account.
-
-    NEXTCLOUD_CARDDAV_* / ICLOUD_* name the server operator's own address
-    book; copying it into a tenant is a platform action, so it needs the
-    Keycloak realm ADMIN role (``require_role(ctx, "ADMIN")``, the platform
-    role used for cross-tenant tenancy tools). Tenant STAFF/MANAGER is refused
-    before any importer is built or any request is sent.
-    """
-    if req.source in _FILE_SOURCES or req.url is not None:
-        return
-    if get_role(ctx.claims) != "ADMIN":
-        raise ToolError(
-            INSUFFICIENT_ROLE,
-            "importing the server's configured CardDAV account requires platform ADMIN",
-            retryable=False,
-        )
 
 
 def _staged_import_path(file_uri: str | None) -> Path:
@@ -251,9 +232,12 @@ def _importer(req: ImportContactsInput):
         # (NEXTCLOUD_CARDDAV_* / ICLOUD_*), and this tool takes no per-call
         # credentials, so a url is refused outright (no DNS, no request).
         raise ToolError(VALIDATION_FAILED, _URL_REFUSED)
-    if req.source == "nextcloud":
-        return NextcloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
-    return ICloudCardDAVImporter(url=req.url, batch_size=req.batch_size)
+    # With no url the importers read the OPERATOR's env account
+    # (NEXTCLOUD_CARDDAV_* / ICLOUD_*). The MCP role claim can carry a tenant
+    # membership role, so no role check here proves platform authority: the
+    # env-account import is refused over MCP for everyone and stays on the
+    # operator CLI (cli/import_contacts.py). Nothing is built or sent.
+    raise ToolError(VALIDATION_FAILED, _ENV_ACCOUNT_REFUSED)
 
 
 async def _run_import_job(

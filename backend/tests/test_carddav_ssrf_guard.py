@@ -251,10 +251,10 @@ async def test_nextcloud_operator_cli_url_may_use_env_creds(net, env_creds) -> N
     assert env_creds == ["operator"]
 
 
-# --- CNT49-R4: the operator's env CardDAV account needs platform ADMIN -----
+# --- CNT49-S1: the operator's env CardDAV account is refused over MCP -----
 
 
-def _ctx(role: str):
+def _ctx(claims: dict):
     from contact_ops.mcp.registry import MCPContext
 
     return MCPContext(
@@ -264,31 +264,54 @@ def _ctx(role: str):
         human_authority=str(TENANT),
         db=None,  # type: ignore[arg-type]  # refused before any DB access
         audit_db=None,  # type: ignore[arg-type]
-        request_id="req-r4",
-        claims={"realm_access": {"roles": [role]}, "scope": "person:write person:bulk"},
+        request_id="req-s1",
+        claims={**claims, "scope": "person:write person:bulk"},
     )
 
 
+def _workspace_admin_claims() -> dict:
+    # What jwt_validation produces for a tenant/workspace admin: the
+    # membership role "admin" is appended to realm_access.roles as ADMIN.
+    from contact_ops.middleware.jwt_validation import _append_effective_human_role
+
+    claims: dict = {"realm_access": {"roles": ["STAFF"]}}
+    assert _append_effective_human_role(claims, "admin") == "ADMIN"
+    return claims
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["STAFF", "MANAGER"])
+@pytest.mark.parametrize(
+    "claims",
+    [
+        pytest.param(_workspace_admin_claims(), id="workspace-admin"),
+        pytest.param({"realm_access": {"roles": ["ADMIN"]}}, id="realm-admin"),
+        pytest.param({"realm_access": {"roles": ["STAFF"]}}, id="staff"),
+        pytest.param({"realm_access": {"roles": ["MANAGER"]}}, id="manager"),
+    ],
+)
 @pytest.mark.parametrize("source", ["nextcloud", "icloud"])
-async def test_tenant_staff_env_account_import_refused(
-    net, env_creds, monkeypatch, role, source
+async def test_env_account_import_refused_over_mcp_for_everyone(
+    net, env_creds, monkeypatch, claims, source
 ) -> None:
-    built: list[str] = []
-    monkeypatch.setattr(imports_tool, "_importer", lambda req: built.append(req.source))
+    created: list[object] = []
+
+    async def no_job(*args, **kwargs):
+        created.append(kwargs)
+        raise AssertionError("no import job may be created")
+
+    monkeypatch.setattr(imports_tool, "create_import_job", no_job)
     req = imports_tool.ImportContactsInput(source=source, tenant_id=TENANT)
     with pytest.raises(ToolError) as exc:
-        await imports_tool.import_contacts(_ctx(role), req)
-    assert exc.value.code == "INSUFFICIENT_ROLE"
-    assert built == []
+        await imports_tool.import_contacts(_ctx(claims), req)
+    assert exc.value.code == VALIDATION_FAILED
+    assert "operator CLI" in exc.value.message
+    assert created == []
     assert net.sent == []
     assert env_creds == []
 
 
-def test_platform_admin_may_import_env_account() -> None:
-    req = imports_tool.ImportContactsInput(source="nextcloud", tenant_id=TENANT)
-    imports_tool._require_operator_for_env_account(_ctx("ADMIN"), req)  # no raise
+def test_require_operator_helper_is_gone() -> None:
+    assert not hasattr(imports_tool, "_require_operator_for_env_account")
 
 
 # --- CNT49-R3: everything that is not is_global is refused ----------------
