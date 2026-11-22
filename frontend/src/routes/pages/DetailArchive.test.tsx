@@ -24,27 +24,12 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => navigate,
   Link: ({ children }: { children: React.ReactNode }) => <a href="#">{children}</a>
 }));
-vi.mock("@/hooks/useMcp", async (importActual) => ({
-  ...(await importActual<typeof import("@/hooks/useMcp")>()),
-  usePerson: () => ({
-    isLoading: false,
-    data: { person_id: "person-1", display_name: "Ada Example", relationship_category: null, emails: [], phones: [] }
-  }),
-  usePhotos: () => ({ isLoading: false, data: { items: [] } }),
-  useOrganization: () => ({
-    isLoading: false,
-    data: { organization: { org_id: "org-1", display_name: "Example Org" }, employee_count: 0 }
-  }),
-  usePeople: () => ({ isLoading: false, data: { items: [] } })
-}));
-// Detail-page children with their own data hooks and tests.
+// @/routes is the router module that imports these pages back (a cycle that
+// leaves AuditList undefined at render); stub just that export.
 vi.mock("@/routes", () => ({ AuditList: () => null }));
+// Children that open their own mutation suites and have their own tests.
 vi.mock("@/components/domain/ContactDetailsEditor", () => ({ ContactDetailsEditor: () => null }));
 vi.mock("@/components/domain/PersonNamesEditor", () => ({ PersonNamesEditor: () => null }));
-vi.mock("@/components/domain/Lists", () => ({
-  ContactMethodList: () => null,
-  EmploymentTimeline: () => null
-}));
 
 const refused = (message: string) => new MCPError("FORBIDDEN", message);
 
@@ -52,6 +37,21 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
   beforeEach(() => {
     toastError.mockReset();
     navigate.mockReset();
+    // Drive the real read hooks through the tool layer (no useMcp mock).
+    vi.spyOn(tools, "getPerson").mockResolvedValue({
+      person_id: "person-1",
+      display_name: "Ada Example",
+      relationship_category: null,
+      emails: [],
+      phones: []
+    } as never);
+    vi.spyOn(tools, "listPhotos").mockResolvedValue({ items: [], count: 0 } as never);
+    vi.spyOn(tools, "getOrganization").mockResolvedValue({
+      organization: { org_id: "org-1", display_name: "Example Org" },
+      employee_count: 0
+    } as never);
+    // usePeople reads through search_people (useMcp.ts), not list_people.
+    vi.spyOn(tools, "searchPeople").mockResolvedValue({ items: [], count: 0 } as never);
   });
 
   it("a refused person archive shows one error and stays on the person", async () => {
@@ -59,6 +59,7 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     const archive = vi.spyOn(tools, "archivePerson").mockRejectedValue(refused("archive_person refused"));
     const { PersonDetailRoute } = await import("@/routes/pages/People");
     render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+    await screen.findByRole("heading", { name: "Ada Example" });
 
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
 
@@ -74,6 +75,7 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     vi.spyOn(tools, "archivePerson").mockResolvedValue({ ok: true });
     const { PersonDetailRoute } = await import("@/routes/pages/People");
     render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+    await screen.findByRole("heading", { name: "Ada Example" });
 
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
 
@@ -88,6 +90,7 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
       .mockRejectedValue(refused("set_relationship_category refused"));
     const { PersonDetailRoute } = await import("@/routes/pages/People");
     render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+    await screen.findByRole("heading", { name: "Ada Example" });
 
     await userEvent.click(screen.getByRole("button", { name: /Relationship/ }));
     await userEvent.click(await screen.findByRole("menuitem", { name: "Mentor" }));
@@ -106,6 +109,7 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
       .mockRejectedValue(refused("archive_organization refused"));
     const { OrgDetailRoute } = await import("@/routes/pages/Orgs");
     render(<OrgDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+    await screen.findByRole("heading", { name: "Example Org" });
 
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
 
@@ -122,6 +126,8 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     const setCategory = vi.spyOn(tools, "setRelationshipCategory").mockRejectedValue(new UnauthorizedError());
     const { PersonDetailRoute } = await import("@/routes/pages/People");
     const view = render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+    await screen.findByRole("heading", { name: "Ada Example" });
+    await screen.findByRole("heading", { name: "Ada Example" });
 
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
     await userEvent.click(screen.getByRole("button", { name: /Relationship/ }));
@@ -133,6 +139,7 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     const archiveOrg = vi.spyOn(tools, "archiveOrganization").mockRejectedValue(new UnauthorizedError());
     const { OrgDetailRoute } = await import("@/routes/pages/Orgs");
     render(<OrgDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
+    await screen.findByRole("heading", { name: "Example Org" });
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(archiveOrg).toHaveBeenCalled());
 
