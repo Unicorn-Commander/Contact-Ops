@@ -41,6 +41,7 @@ bypass, which is correct-and-shippable now.
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from urllib.parse import urlsplit
 
@@ -82,15 +83,14 @@ def _is_blocked_ip(ip: ipaddress._BaseAddress) -> str | None:
     """Return a reason string if ``ip`` is non-public, else None.
 
     Rejects RFC-1918 / loopback / link-local / reserved / multicast /
-    unspecified ranges plus the explicit cloud-metadata addresses. An
-    IPv4-mapped IPv6 address (``::ffff:a.b.c.d``) is unwrapped first so a
-    private v4 target can't sneak in wearing a v6 costume.
+    unspecified ranges plus the explicit cloud-metadata addresses, and then
+    EVERY address that is not ``is_global`` (CGNAT 100.64.0.0/10 - where the
+    suite's Tailscale hosts live - 192.0.0.0/24, 198.18.0.0/15, docs ranges,
+    ...). An IPv4-mapped (``::ffff:a.b.c.d``) or NAT64 (``64:ff9b::/96``)
+    IPv6 address is unwrapped first so a private v4 target can't sneak in
+    wearing a v6 costume.
     """
-    # Unwrap IPv4-mapped / IPv4-compatible IPv6 so e.g. ::ffff:169.254.169.254
-    # is evaluated as the v4 address it really targets.
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        ip = mapped
+    ip = _unwrap_v4(ip)
 
     if str(ip) in _METADATA_ADDRS:
         return "cloud_metadata"
@@ -106,7 +106,46 @@ def _is_blocked_ip(ip: ipaddress._BaseAddress) -> str | None:
         return "reserved"
     if ip.is_private:
         return "private"
+    if not ip.is_global:
+        return "non_global"
     return None
+
+
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _unwrap_v4(ip: ipaddress._BaseAddress) -> ipaddress._BaseAddress:
+    """Return the IPv4 address an IPv6 address embeds, else ``ip`` unchanged."""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return ip
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip in _NAT64_PREFIX:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip
+
+
+def _parse_ip_literal(host: str) -> ipaddress._BaseAddress | None:
+    """Parse a host that is an IP literal in ANY form a resolver accepts.
+
+    Besides dotted quads and bracketed IPv6 this catches the legacy inet_aton
+    spellings (``2130706433``, ``0x7f.1``, ``0177.0.0.1``, ``127.1``) that
+    getaddrinfo would quietly turn into 127.0.0.1.
+    """
+    stripped = host.strip("[]")
+    try:
+        return ipaddress.ip_address(stripped.split("%", 1)[0])
+    except ValueError:
+        pass
+    if _INET_ATON_RE.match(stripped):
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(stripped))
+        except OSError:
+            return None
+    return None
+
+
+_INET_ATON_RE = re.compile(r"^(0[xX][0-9a-fA-F]*|[0-9]+)(\.(0[xX][0-9a-fA-F]*|[0-9]+)){0,3}$")
 
 
 def _resolve_all_ips(host: str) -> list[ipaddress._BaseAddress]:
@@ -119,11 +158,9 @@ def _resolve_all_ips(host: str) -> list[ipaddress._BaseAddress]:
     A bare IP literal is parsed directly (getaddrinfo would echo it, but parsing
     avoids a needless syscall and normalizes bracketed v6).
     """
-    stripped = host.strip("[]")
-    try:
-        return [ipaddress.ip_address(stripped)]
-    except ValueError:
-        pass
+    literal = _parse_ip_literal(host)
+    if literal is not None:
+        return [literal]
 
     results: list[ipaddress._BaseAddress] = []
     # AF_UNSPEC → both A and AAAA. Raises socket.gaierror on NXDOMAIN/timeout.

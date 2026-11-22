@@ -54,11 +54,9 @@ BLOCKED_URLS = [
 
 
 def _fake_resolve(host: str):
-    stripped = host.strip("[]")
-    try:
-        return [ipaddress.ip_address(stripped)]
-    except ValueError:
-        pass
+    literal = ssrf._parse_ip_literal(host)
+    if literal is not None:
+        return [literal]
     import socket
 
     if host not in DNS:
@@ -294,3 +292,34 @@ async def test_tenant_staff_env_account_import_refused(
 def test_platform_admin_may_import_env_account() -> None:
     req = imports_tool.ImportContactsInput(source="nextcloud", tenant_id=TENANT)
     imports_tool._require_operator_for_env_account(_ctx("ADMIN"), req)  # no raise
+
+
+# --- CNT49-R3: everything that is not is_global is refused ----------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://100.64.0.1/",
+        "http://192.0.2.12/",  # Tailscale CGNAT range
+        "http://[::ffff:10.0.0.1]/",
+        "http://[::ffff:100.64.0.1]/",
+        "http://[64:ff9b::a00:1]/",  # NAT64 wrapping 10.0.0.1
+        "http://2130706433/",  # 127.0.0.1 as one integer
+        "http://0x7f.1/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
+        "http://192.0.0.1/",
+        "http://198.18.0.1/",
+        "http://[2001:db8::1]/",
+    ],
+)
+def test_non_global_addresses_refused(url) -> None:
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
+    with pytest.raises(SSRFBlocked):
+        ssrf.enforce_outbound_url(url, settings)
+
+
+def test_global_address_still_allowed() -> None:
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[], SSRF_HTTPS_ONLY=False)
+    assert ssrf.enforce_outbound_url("http://93.184.215.14/", settings)
