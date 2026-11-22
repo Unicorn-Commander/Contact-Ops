@@ -416,6 +416,43 @@ async def test_pinned_backend_connects_to_checked_ip_not_hostname(monkeypatch) -
     assert inner.connected == ["93.184.215.14"]
 
 
+class _FirstRefusesBackend(_RecordingBackend):
+    """Refuses the first address it is asked for, connects to the next."""
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.connected.append(host)
+        if len(self.connected) == 1:
+            raise httpcore.ConnectError("test backend: connection refused")
+        return types.SimpleNamespace(host=host)
+
+
+@pytest.mark.asyncio
+async def test_pinned_backend_tries_next_checked_address(monkeypatch) -> None:
+    dns = {"multi.example.com": ["93.184.215.14", "93.184.215.16"]}
+    monkeypatch.setattr(
+        ssrf, "_resolve_all_ips", lambda h: [ipaddress.ip_address(a) for a in dns[h]]
+    )
+    settings = types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[])
+    inner = _FirstRefusesBackend()
+    backend = ssrf._PinnedNetworkBackend(settings, inner)
+    stream = await backend.connect_tcp("multi.example.com", 443)
+    assert inner.connected == ["93.184.215.14", "93.184.215.16"]
+    assert stream.host == "93.184.215.16"
+
+
+@pytest.mark.asyncio
+async def test_pinned_backend_raises_when_every_checked_address_refuses(monkeypatch) -> None:
+    dns = {"multi.example.com": ["93.184.215.14", "93.184.215.16"]}
+    monkeypatch.setattr(
+        ssrf, "_resolve_all_ips", lambda h: [ipaddress.ip_address(a) for a in dns[h]]
+    )
+    inner = _RecordingBackend()
+    backend = ssrf._PinnedNetworkBackend(types.SimpleNamespace(SSRF_ALLOWED_HOSTS=[]), inner)
+    with pytest.raises(httpcore.ConnectError, match="no real sockets"):
+        await backend.connect_tcp("multi.example.com", 443)
+    assert inner.connected == ["93.184.215.14", "93.184.215.16"]
+
+
 @pytest.mark.asyncio
 async def test_pinned_backend_refuses_mixed_answer(monkeypatch) -> None:
     monkeypatch.setattr(ssrf, "_resolve_all_ips", _fake_resolve)

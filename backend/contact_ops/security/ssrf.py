@@ -364,9 +364,9 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
 
     httpcore hands ``connect_tcp`` the origin hostname. This backend resolves
     it exactly once, refuses the connection if ANY resolved address fails
-    :func:`_is_blocked_ip`, and then opens the socket to that checked IP
-    literal, so a second (rebinding) DNS answer can never be connected to.
-    TLS is untouched: httpcore still runs ``start_tls`` with
+    :func:`_is_blocked_ip`, and then dials the checked IP literals in order
+    (first that connects wins), so a second (rebinding) DNS answer can never
+    be connected to. TLS is untouched: httpcore still runs ``start_tls`` with
     ``server_hostname`` = the original host, so SNI and certificate
     verification are for the hostname, and the Host header is unchanged.
     A host named in ``SSRF_ALLOWED_HOSTS`` is passed through unchecked.
@@ -384,29 +384,44 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options=None,
     ) -> httpcore.AsyncNetworkStream:
-        target = host
-        if host.lower() not in self._allowed:
+        if host.lower() in self._allowed:
+            return await self._inner.connect_tcp(
+                host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+        try:
+            ips = await asyncio.to_thread(_resolve_all_ips, host)
+        except Exception as exc:  # noqa: BLE001 - any resolution failure fails closed
+            raise httpcore.ConnectError(f"ssrf_blocked:dns_resolution_failed:{host}") from exc
+        if not ips:
+            raise httpcore.ConnectError(f"ssrf_blocked:dns_no_records:{host}")
+        for ip in ips:
+            reason = _is_blocked_ip(ip)
+            if reason is not None:
+                logger.warning(
+                    "ssrf_blocked", host=host, reason=f"blocked_ip:{reason}", stage="connect"
+                )
+                raise httpcore.ConnectError(f"ssrf_blocked:blocked_ip:{reason}:{host}")
+        # Every address passed the check above: dial them in resolver order,
+        # first that connects wins (a dead first record must not fail the
+        # import). Only these checked literals are ever dialled.
+        last_exc: Exception | None = None
+        for ip in ips:
             try:
-                ips = await asyncio.to_thread(_resolve_all_ips, host)
-            except Exception as exc:  # noqa: BLE001 - any resolution failure fails closed
-                raise httpcore.ConnectError(f"ssrf_blocked:dns_resolution_failed:{host}") from exc
-            if not ips:
-                raise httpcore.ConnectError(f"ssrf_blocked:dns_no_records:{host}")
-            for ip in ips:
-                reason = _is_blocked_ip(ip)
-                if reason is not None:
-                    logger.warning(
-                        "ssrf_blocked", host=host, reason=f"blocked_ip:{reason}", stage="connect"
-                    )
-                    raise httpcore.ConnectError(f"ssrf_blocked:blocked_ip:{reason}:{host}")
-            target = str(ips[0])
-        return await self._inner.connect_tcp(
-            target,
-            port,
-            timeout=timeout,
-            local_address=local_address,
-            socket_options=socket_options,
-        )
+                return await self._inner.connect_tcp(
+                    str(ip),
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     async def connect_unix_socket(self, path, timeout=None, socket_options=None):
         raise httpcore.ConnectError("ssrf_blocked:unix_socket")
