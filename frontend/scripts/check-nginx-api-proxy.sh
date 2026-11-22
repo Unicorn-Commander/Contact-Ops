@@ -22,10 +22,15 @@
 #      so a rootless bind() failure still passes). When neither is available,
 #      or docker runs but nginx never starts (no "nginx:" line), the step is
 #      SKIPPED (not a fail) so the guard still runs on runners without
-#      nginx/docker. The generated main.conf only references CONTAINER-visible
-#      paths (/work/...): the scratch dir is mounted at /work, so include and
-#      every temp path resolve inside the image (a host-side /tmp path would be
-#      absent in the container and nginx -t would fail on a VALID config).
+#      nginx/docker. The docker branch feeds the scratch files to the image over
+#      STDIN (tar | docker run -i ... sh -c 'tar -C /work -xf -') and the
+#      generated main.conf references only container paths (/work/...): no
+#      bind mount, so the files are inside the container no matter where the
+#      daemon runs -- a bind mount of the host-side scratch dir is resolved by
+#      the daemon ON THE HOST, and when this script itself runs inside a CI
+#      job container (docker-in-docker) that host path does not exist, the
+#      mount is empty, and nginx -t fails on a VALID config with
+#      open() "/work/main.conf" failed.
 #
 # Run from frontend/:  bash scripts/check-nginx-api-proxy.sh
 set -euo pipefail
@@ -162,9 +167,9 @@ elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     work="${TMPDIR:-/tmp}/nginx-docker-$$"
     mkdir -p "$work"
     cp "$CONF" "$work/default.conf"
-    # Container-visible paths only: $work is mounted as /work, so the generated
-    # main.conf must reference /work/... (include + temp paths), never the
-    # host-side $work path, which does not exist inside the container.
+    # Container-visible paths only: the files land in the container's /work
+    # (see the tar below), so main.conf must reference /work/... (include +
+    # temp paths), never the host-side $work path.
     cat > "$work/main.conf" <<NG
 worker_processes 1;
 pid /work/nginx.pid;
@@ -179,8 +184,20 @@ http {
   include /work/default.conf;
 }
 NG
-    out="$(docker run --rm -i -v "$work:/work" "$img" \
-          nginx -t -c /work/main.conf 2>&1)" || true
+    # Feed the scratch dir to the image over STDIN (tar | docker run -i ...
+    # sh -c 'tar -C /work -xf -') instead of bind-mounting it: a -v mount of a
+    # host-side path is resolved by the daemon ON THE HOST, and in CI this
+    # script runs inside a job container (docker-in-docker), so the host-side
+    # scratch dir does not exist on the daemon's host, the mount comes up
+    # EMPTY, and nginx -t fails on a VALID config with
+    #   open() "/work/main.conf" failed (2: No such file or directory).
+    # Stdin works from any location: whatever the daemon runs, the bytes are
+    # in the container's /work before nginx starts. sh is present in
+    # nginx:1.27-alpine (busybox); the image entrypoint is bypassed by the
+    # explicit sh -c command.
+    out="$(tar -C "$work" -cf - . | docker run --rm -i "$img" \
+          sh -c 'mkdir -p /work && tar -C /work -xf - && nginx -t -c /work/main.conf' \
+          2>&1)" || true
     # Same verdict as the system-nginx branch: pass only on nginx's own
     # "syntax is ok". This also closes the error-swallowing bug: `docker run`
     # can fail without printing any [emerg] at all (daemon or runtime error,
