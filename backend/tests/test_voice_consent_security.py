@@ -23,6 +23,7 @@ from uuid import UUID
 
 import jwt
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import contact_ops.services.voice_consent as voice_consent
@@ -202,6 +203,14 @@ class TestMissingSecret:
         # test_provisioning_admission) because an earlier test file may import
         # contact_ops.main which configures structlog and can interfere with
         # caplog's handler chain.
+        #
+        # In prod (non-standalone) Settings validation also requires a
+        # CONNECTOR_ENCRYPTION_KEY, so set a freshly generated Fernet key just
+        # for the boot check (never a value from the repo).
+        if prod:
+            monkeypatch.setenv(
+                "CONNECTOR_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii")
+            )
         monkeypatch.setenv("ENV", "prod" if prod else "test")
         monkeypatch.delenv("VOICE_CONSENT_JWT_SECRET", raising=False)
         get_settings.cache_clear()
