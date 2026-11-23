@@ -44,12 +44,27 @@ from jose import jwt
 from sqlalchemy import and_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from contact_ops.core.config import get_settings
 from contact_ops.models.voice_consent import VoiceConsent
 
 logger = logging.getLogger(__name__)
 
-CONSENT_TOKEN_SECRET_SETTING = "voice_consent_jwt_secret"  # noqa: S105
-"""Settings key for the JWT signing secret. Injected via ``Settings`` or env."""
+CONSENT_TOKEN_SECRET_SETTING = "VOICE_CONSENT_JWT_SECRET"
+"""Env var name (and ``Settings`` field) for the JWT signing secret.
+
+The secret is read from the environment only. There is no default: with it
+unset, no consent token can be issued or verified (``enroll_voice`` answers
+``CONSENT_TOKEN_INVALID``), and a ``prod`` build refuses to start.
+"""
+
+MIN_CONSENT_TOKEN_SECRET_BYTES = 32
+"""Minimum length for the consent token secret. HMAC-SHA256 needs at least
+32 bytes of key material (RFC 7518 §3.2); shorter keys are refused."""
+
+
+class ConsentTokenSecretError(RuntimeError):
+    """Raised when the consent token secret is unset or too short."""
+
 
 DEFAULT_CONSENT_TOKEN_TTL_SECONDS = 60
 """Consent tokens expire after 60 seconds (short window limits replay risk)."""
@@ -68,11 +83,34 @@ class VoiceConsentService:
     All methods require a tenant-scoped DB session.
     """
 
-    def __init__(
-        self,
-        jwt_secret: str = "dev-consent-secret-not-for-prod",  # noqa: S107
-    ) -> None:
-        self._jwt_secret = jwt_secret
+    def __init__(self) -> None:
+        self._jwt_secret: str | None = None
+        self._secret_resolved = False
+
+    def _ensure_secret(self) -> str:
+        """Resolve the signing secret lazily from ``Settings``.
+
+        The lookup happens on first use (not at import time) so that tests
+        and tooling can construct the service before the environment is
+        complete. Raises :class:`ConsentTokenSecretError` when the secret is
+        unset or under ``MIN_CONSENT_TOKEN_SECRET_BYTES`` bytes. The message
+        never contains the key material.
+        """
+        if not self._secret_resolved:
+            from contact_ops.core.config import get_settings
+
+            settings = get_settings()
+            secret = (settings.VOICE_CONSENT_JWT_SECRET or "").strip()
+            if len(secret.encode("utf-8")) < MIN_CONSENT_TOKEN_SECRET_BYTES:
+                raise ConsentTokenSecretError(
+                    "VOICE_CONSENT_JWT_SECRET is unset or shorter than "
+                    f"{MIN_CONSENT_TOKEN_SECRET_BYTES} bytes; consent token "
+                    "issuance and verification are disabled"
+                )
+            self._jwt_secret = secret
+            self._secret_resolved = True
+        assert self._jwt_secret is not None
+        return self._jwt_secret
 
     async def has_active_consent(
         self,
@@ -244,6 +282,10 @@ class VoiceConsentService:
 
         Returns:
             Signed JWT string, valid for ``DEFAULT_CONSENT_TOKEN_TTL_SECONDS``.
+
+        Raises:
+            ConsentTokenSecretError: When the signing secret is unset or too
+                short; no token is issued.
         """
         now = datetime.now(UTC)
         payload = {
@@ -256,7 +298,7 @@ class VoiceConsentService:
             "exp": now + timedelta(seconds=DEFAULT_CONSENT_TOKEN_TTL_SECONDS),
             "iat": now,
         }
-        return jwt.encode(payload, self._jwt_secret, algorithm="HS256")
+        return jwt.encode(payload, self._ensure_secret(), algorithm="HS256")
 
     def verify_consent_token(
         self,
@@ -267,10 +309,12 @@ class VoiceConsentService:
         Raises:
             jose.JWTError: If the token is expired, invalidly signed, or
                             has the wrong audience.
+            ConsentTokenSecretError: When the signing secret is unset or too
+                short; no token can be verified.
         """
         return jwt.decode(
             token,
-            self._jwt_secret,
+            self._ensure_secret(),
             algorithms=["HS256"],
             audience=CONSENT_TOKEN_AUDIENCE,
         )
@@ -310,6 +354,12 @@ def get_voice_consent_service() -> VoiceConsentService:
     global _SERVICE_SINGLETON
     if _SERVICE_SINGLETON is None:
         _SERVICE_SINGLETON = VoiceConsentService()
+        # In production the consent feature must never silently degrade to
+        # "no tokens at all": refuse to boot until the operator sets a real
+        # secret (same posture as the STANDALONE_MODE prod guard in config).
+        settings = get_settings()
+        if settings.ENV == "prod":
+            _SERVICE_SINGLETON._ensure_secret()
     return _SERVICE_SINGLETON
 
 
@@ -320,8 +370,11 @@ def reset_voice_consent_service() -> None:
 
 __all__ = [
     "CONSENT_TOKEN_AUDIENCE",
+    "CONSENT_TOKEN_SECRET_SETTING",
+    "ConsentTokenSecretError",
     "CURRENT_CONSENT_TEXT_VERSION",
     "DEFAULT_CONSENT_TOKEN_TTL_SECONDS",
+    "MIN_CONSENT_TOKEN_SECRET_BYTES",
     "VoiceConsentService",
     "get_voice_consent_service",
     "reset_voice_consent_service",

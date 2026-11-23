@@ -19,6 +19,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from contact_ops.core.config import get_settings
 from contact_ops.mcp.errors import (
     INSUFFICIENT_ROLE,
     TENANT_MISMATCH,
@@ -31,6 +32,10 @@ from contact_ops.mcp.tools.voice_match_admin import (
     register_voice_match_admin_tools,
 )
 
+# Generated test secret (not a real one) so consent tokens can be issued and
+# verified in these handler tests.
+_TEST_CONSENT_SECRET = "test-voice-consent-secret-not-a-real-value-0123456789"
+
 # Re-register for tests
 try:
     register_voice_match_admin_tools()
@@ -39,7 +44,9 @@ except (ValueError, KeyError):
 
 
 @pytest.fixture
-def ctx() -> MCPContext:
+def ctx(monkeypatch: pytest.MonkeyPatch) -> MCPContext:
+    monkeypatch.setenv("VOICE_CONSENT_JWT_SECRET", _TEST_CONSENT_SECRET)
+    get_settings.cache_clear()
     return MCPContext(
         tenant_id=uuid.uuid4(),
         user_id="test-user",

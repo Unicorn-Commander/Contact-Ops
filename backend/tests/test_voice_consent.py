@@ -13,27 +13,39 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import jwt
 import pytest
 from jose import JWTError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from contact_ops.core.config import Settings, get_settings
 from contact_ops.models.voice_consent import VoiceConsent
 from contact_ops.services.voice_consent import (
     CONSENT_TOKEN_AUDIENCE,
     CURRENT_CONSENT_TEXT_VERSION,
     DEFAULT_CONSENT_TOKEN_TTL_SECONDS,
+    MIN_CONSENT_TOKEN_SECRET_BYTES,
+    ConsentTokenSecretError,
     VoiceConsentService,
     get_voice_consent_service,
     reset_voice_consent_service,
 )
 
+# A generated test secret (not a real one). Long enough to pass the 32-byte
+# minimum. Exposed to Settings via the env var the service reads.
+_TEST_SECRET = "test-voice-consent-secret-not-a-real-value-0123456789"
+assert len(_TEST_SECRET.encode("utf-8")) >= MIN_CONSENT_TOKEN_SECRET_BYTES
+
 
 @pytest.fixture(autouse=True)
-def _reset() -> None:
+def _reset(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_voice_consent_service()
+    monkeypatch.setenv("VOICE_CONSENT_JWT_SECRET", _TEST_SECRET)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 class TestVoiceConsentService:
@@ -41,7 +53,7 @@ class TestVoiceConsentService:
 
     @pytest.fixture
     def service(self) -> VoiceConsentService:
-        return VoiceConsentService(jwt_secret="test-secret")
+        return VoiceConsentService()
 
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
@@ -248,7 +260,7 @@ class TestVoiceConsentService:
             "exp": datetime.now(UTC) - timedelta(hours=1),
             "iat": datetime.now(UTC) - timedelta(hours=2),
         }
-        token = jwt.encode(expired_payload, "test-secret", algorithm="HS256")
+        token = jwt.encode(expired_payload, _TEST_SECRET, algorithm="HS256")
 
         with pytest.raises(JWTError):
             service.verify_consent_token(token)
@@ -270,7 +282,7 @@ class TestVoiceConsentService:
             "exp": datetime.now(UTC) + timedelta(hours=1),
             "iat": datetime.now(UTC),
         }
-        token = jwt.encode(bad_aud_payload, "test-secret", algorithm="HS256")
+        token = jwt.encode(bad_aud_payload, _TEST_SECRET, algorithm="HS256")
 
         with pytest.raises(JWTError):
             service.verify_consent_token(token)
