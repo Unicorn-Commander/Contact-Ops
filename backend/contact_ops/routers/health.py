@@ -9,6 +9,7 @@ Provides endpoints for Kubernetes probes and monitoring:
 
 from __future__ import annotations
 
+import re
 import time as _time
 from datetime import UTC, datetime
 from typing import Any
@@ -141,6 +142,68 @@ async def rls_health_check(request: Request, response: Response) -> dict[str, An
 # Per-service check helpers
 # ---------------------------------------------------------------------------
 
+# Matches the userinfo component of any URL/DSN: ``scheme://user:pass@``.
+# Userinfo never legitimately appears in a health-check message, so it is
+# always stripped before the text reaches a log line. The userinfo run is every
+# character up to the authority terminator (``/``, ``?`` or ``#``); the
+# credentials end at the LAST ``@`` in that run, so a password that itself
+# contains ``@`` (or its ``%40`` form) is fully removed rather than leaving a
+# tail in the userinfo position. The run deliberately allows the literal space
+# and ``+`` that SQLAlchemy's ``URL.render_as_string(hide_password=False)``
+# leaves unescaped in userinfo (it quotes with ``safe=" +"``).
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#]*@")
+
+
+def _redact_url_userinfo(message: str) -> str:
+    """Strip ``user:password@`` userinfo from any URL/DSN embedded in *message*.
+
+    Connection failures can echo back the DSN they were handed (Redis, Postgres,
+    FalkorDB, ...). The userinfo half of those URLs can carry credentials, so it
+    must never be logged. The host and port are kept for diagnosability. A
+    password containing a raw ``/`` is a documented limitation (the ``/`` ends
+    the authority match); SQLAlchemy percent-encodes it to ``%2F``, which is
+    stripped.
+    """
+    return _URL_USERINFO_RE.sub(r"\1", message)
+
+
+def _classify_reason(exc: BaseException) -> str:
+    """Map an exception to a fixed, non-secret reason word.
+
+    The readiness body must never carry exception text, so callers surface only
+    one of these fixed tokens. Classification uses the exception type only, so
+    a secret-bearing message can never influence the returned reason.
+    """
+    # In Python 3.11+ asyncio.TimeoutError and socket.timeout are aliases of the
+    # builtin TimeoutError; library-specific timeout types (httpx, redis) are
+    # caught by the class-name check below.
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "timedout" in name:
+        return "timeout"
+    if "auth" in name:
+        return "auth_failed"
+    return "connect_failed"
+
+
+def _unhealthy(exc: BaseException, latency_ms: float) -> dict[str, Any]:
+    """Build an unhealthy check body carrying no exception text."""
+    return {
+        "status": "unhealthy",
+        "reason": _classify_reason(exc),
+        "latency_ms": latency_ms,
+    }
+
+
+def _log_check_failure(event: str, exc: BaseException) -> None:
+    """Log a failed dependency check with the message redacted and class kept."""
+    logger.error(
+        event,
+        error=_redact_url_userinfo(str(exc)),
+        error_class=type(exc).__name__,
+    )
+
 
 async def _check_postgres(db_engine) -> dict[str, Any]:
     start = _time.monotonic()
@@ -153,8 +216,8 @@ async def _check_postgres(db_engine) -> dict[str, Any]:
         return {"status": "healthy", "latency_ms": latency_ms}
     except Exception as exc:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
-        logger.error("database_health_check_failed", error=str(exc))
-        return {"status": "unhealthy", "error": str(exc), "latency_ms": latency_ms}
+        _log_check_failure("database_health_check_failed", exc)
+        return _unhealthy(exc, latency_ms)
 
 
 async def _check_schema(db_engine) -> dict[str, Any]:
@@ -171,15 +234,15 @@ async def _check_schema(db_engine) -> dict[str, Any]:
             }
         return {
             "status": "unhealthy",
+            "reason": "revision_mismatch",
             "expected": version.expected,
             "actual": version.actual,
-            "error": "alembic revision mismatch",
             "latency_ms": latency_ms,
         }
     except Exception as exc:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
-        logger.error("schema_health_check_failed", error=str(exc))
-        return {"status": "unhealthy", "error": str(exc), "latency_ms": latency_ms}
+        _log_check_failure("schema_health_check_failed", exc)
+        return _unhealthy(exc, latency_ms)
 
 
 async def _check_redis(redis_url: str) -> dict[str, Any]:
@@ -194,8 +257,8 @@ async def _check_redis(redis_url: str) -> dict[str, Any]:
         return {"status": "healthy", "latency_ms": latency_ms}
     except Exception as exc:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
-        logger.error("redis_health_check_failed", error=str(exc))
-        return {"status": "unhealthy", "error": str(exc), "latency_ms": latency_ms}
+        _log_check_failure("redis_health_check_failed", exc)
+        return _unhealthy(exc, latency_ms)
 
 
 async def _check_qdrant(qdrant_url: str) -> dict[str, Any]:
@@ -206,15 +269,11 @@ async def _check_qdrant(qdrant_url: str) -> dict[str, Any]:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
         if resp.status_code == 200:
             return {"status": "healthy", "latency_ms": latency_ms}
-        return {
-            "status": "unhealthy",
-            "error": f"status={resp.status_code}",
-            "latency_ms": latency_ms,
-        }
+        return {"status": "unhealthy", "reason": "bad_status", "latency_ms": latency_ms}
     except Exception as exc:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
-        logger.error("qdrant_health_check_failed", error=str(exc))
-        return {"status": "unhealthy", "error": str(exc), "latency_ms": latency_ms}
+        _log_check_failure("qdrant_health_check_failed", exc)
+        return _unhealthy(exc, latency_ms)
 
 
 async def _check_falkordb(falkordb_url: str) -> dict[str, Any]:
@@ -233,8 +292,8 @@ async def _check_falkordb(falkordb_url: str) -> dict[str, Any]:
         return {"status": "healthy", "latency_ms": latency_ms}
     except Exception as exc:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
-        logger.error("falkordb_health_check_failed", error=str(exc))
-        return {"status": "unhealthy", "error": str(exc), "latency_ms": latency_ms}
+        _log_check_failure("falkordb_health_check_failed", exc)
+        return _unhealthy(exc, latency_ms)
 
 
 async def _check_garage(
@@ -249,7 +308,10 @@ async def _check_garage(
         if resp.status_code == 200:
             return {"status": "healthy", "latency_ms": latency_ms}
     except Exception as exc:
-        logger.debug("garage_admin_health_failed_trying_s3", error=str(exc))
+        logger.debug(
+            "garage_admin_health_failed_trying_s3",
+            error=_redact_url_userinfo(str(exc)),
+        )
 
     # Fallback: HEAD the S3 endpoint
     try:
@@ -258,15 +320,11 @@ async def _check_garage(
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
         if resp.status_code < 500:
             return {"status": "healthy", "latency_ms": latency_ms}
-        return {
-            "status": "unhealthy",
-            "error": f"status={resp.status_code}",
-            "latency_ms": latency_ms,
-        }
+        return {"status": "unhealthy", "reason": "bad_status", "latency_ms": latency_ms}
     except Exception as exc:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
-        logger.error("garage_health_check_failed", error=str(exc))
-        return {"status": "unhealthy", "error": str(exc), "latency_ms": latency_ms}
+        _log_check_failure("garage_health_check_failed", exc)
+        return _unhealthy(exc, latency_ms)
 
 
 async def _check_keycloak(issuer_url: str) -> dict[str, Any]:
@@ -288,13 +346,13 @@ async def _check_keycloak(issuer_url: str) -> dict[str, Any]:
         else:
             result = {
                 "status": "unhealthy",
-                "error": f"status={resp.status_code}",
+                "reason": "bad_status",
                 "latency_ms": latency_ms,
             }
     except Exception as exc:
         latency_ms = round((_time.monotonic() - start) * 1000, 1)
-        logger.error("keycloak_health_check_failed", error=str(exc))
-        result = {"status": "unhealthy", "error": str(exc), "latency_ms": latency_ms}
+        _log_check_failure("keycloak_health_check_failed", exc)
+        result = _unhealthy(exc, latency_ms)
 
     _KEYCLOAK_CACHE = {"data": result, "expires": now + 60}
     return result

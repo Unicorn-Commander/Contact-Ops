@@ -55,6 +55,7 @@ from contact_ops.oauth_discovery import (
 from contact_ops.oauth_discovery import (
     router as oauth_discovery_router,
 )
+from contact_ops.observability.access_log import install_access_log_redaction
 from contact_ops.observability.sentry import init_sentry
 from contact_ops.ops.rls_status import (
     RLSSelfTestError,
@@ -84,6 +85,11 @@ structlog.configure(
     logger_factory=structlog.stdlib.LoggerFactory(),
     cache_logger_on_first_use=True,
 )
+
+# Mask OAuth one-time secrets (code/state/...) in the uvicorn access log. The
+# access log stays ON; only the sensitive query values are rewritten. Installed
+# here, at boot, where logging is configured.
+install_access_log_redaction()
 
 logger = structlog.get_logger(__name__)
 
