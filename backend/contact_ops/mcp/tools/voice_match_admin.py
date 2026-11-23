@@ -27,6 +27,7 @@ from contact_ops.mcp.rbac import ROLE_LADDER, get_role, require_role, require_sc
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, register
 from contact_ops.models import Person
+from contact_ops.models.voice_consent import VoiceConsent
 from contact_ops.models.voice_fingerprint import VoiceFingerprint
 from contact_ops.services.qdrant_voice import get_voice_service
 from contact_ops.services.voice_consent import (
@@ -81,6 +82,54 @@ async def _handle_enroll_voice(
         raise ToolError(
             CONSENT_TOKEN_INVALID,
             "consent token person_id does not match request",
+        )
+
+    # CNT-VC-2: enforce the jti. verify_consent_token only proves the token
+    # was signed by us and is unexpired; it does not prove the consent it
+    # names is still valid or that this token has not been used. All of that
+    # is checked and claimed in the same transaction as the enroll below, so a
+    # second enroll with the same token fails.
+    jti_raw = claims.get("jti")
+    if not isinstance(jti_raw, str) or not jti_raw:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token missing jti claim",
+        )
+    try:
+        consent_record_id = UUID(jti_raw)
+    except ValueError as exc:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token jti is not a valid uuid",
+        ) from exc
+
+    consent_row = await ctx.db.get(VoiceConsent, consent_record_id)
+    if (
+        consent_row is None
+        or consent_row.person_id != payload.person_id
+        or consent_row.tenant_id != ctx.tenant_id
+        or consent_row.consent_revoked_at is not None
+        or consent_row.consent_text_version != CURRENT_CONSENT_TEXT_VERSION
+    ):
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token does not reference an active consent for this person",
+        )
+
+    # Claim the jti. ON CONFLICT DO NOTHING makes this atomic: the first
+    # enroll inserts the row, a replay finds it already present and gets no
+    # row back, so it is refused before any fingerprint or Qdrant write.
+    claimed = await ctx.db.execute(
+        text(
+            "INSERT INTO voice_consent_jti_used (jti) VALUES (:jti) "
+            "ON CONFLICT (jti) DO NOTHING RETURNING jti"
+        ),
+        {"jti": str(consent_record_id)},
+    )
+    if claimed.first() is None:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token has already been used",
         )
 
     voice_service = get_voice_service()

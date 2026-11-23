@@ -346,6 +346,16 @@ class Settings(BaseSettings):
     QDRANT_URL: str = "http://unicorn-qdrant:6333"
     QDRANT_API_KEY: str = ""
 
+    # Voice consent token signing secret (Phase 3.2, CNT-VC-1). HS256 key for
+    # the short-lived JWT that proves a person went through the consent UI
+    # before ``enroll_voice``. DORMANT by default: while empty, no consent
+    # token can be issued or verified (enroll_voice answers
+    # CONSENT_TOKEN_INVALID); a missing secret never stops the app from
+    # starting, and a prod build logs a startup warning (see
+    # get_voice_consent_service). Must be at least 32 bytes. Never put a
+    # real secret in this repo; tests use a generated value.
+    VOICE_CONSENT_JWT_SECRET: str = ""
+
     # FalkorDB — on gpu-server (per Brigade pattern). Tenancy mode + per-org
     # graph naming match Meeting-Ops convention.
     FALKORDB_URL: str = "redis://unicorn-falkordb:6379"
