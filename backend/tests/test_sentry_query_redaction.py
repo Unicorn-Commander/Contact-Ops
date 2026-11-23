@@ -74,6 +74,56 @@ def test_before_send_transaction_tolerates_missing_spans() -> None:
     assert _before_send_transaction({"type": "transaction"}, {}) == {"type": "transaction"}
 
 
+# --- CNT-R3-1: transaction events carry the query in more than spans[] ---------
+
+
+def test_before_send_transaction_scrubs_all_query_sinks() -> None:
+    # The exact shape the orchestrator flagged: query_string, the root-span
+    # http.query under contexts.trace.data, and an empty spans list.
+    event = {
+        "type": "transaction",
+        "request": {"query_string": "code=SECRET&state=S2"},
+        "contexts": {"trace": {"data": {"http.query": "code=SECRET"}}},
+        "spans": [],
+    }
+    out = _before_send_transaction(event, {})
+    rendered = json.dumps(out)
+    assert "SECRET" not in rendered
+    assert "S2" not in rendered
+
+
+def test_before_send_transaction_scrubs_request_url_query() -> None:
+    event = {
+        "type": "transaction",
+        "request": {"url": "https://example.com/cb?code=SECRET&state=S2&foo=1"},
+    }
+    out = _before_send_transaction(event, {})
+    rendered = json.dumps(out)
+    assert "SECRET" not in rendered
+    assert "S2" not in rendered
+    assert "foo=1" in rendered
+
+
+def test_before_send_transaction_scrubs_list_form_query_string() -> None:
+    event = {
+        "type": "transaction",
+        "request": {"query_string": [["code", "SECRET"], ["state", "S2"], ["foo", "1"]]},
+    }
+    out = _before_send_transaction(event, {})
+    rendered = json.dumps(out)
+    assert "SECRET" not in rendered
+    assert "S2" not in rendered
+    assert ["foo", "1"] in out["request"]["query_string"]
+
+
+def test_before_send_scrubs_request_url_query() -> None:
+    event = {"request": {"url": "https://example.com/cb?code=SECRET&foo=1"}}
+    out = _before_send(event, {})
+    rendered = json.dumps(out)
+    assert "SECRET" not in rendered
+    assert "foo=1" in rendered
+
+
 # --- CNT-R3-2: sensitive keys match after percent-decoding --------------------
 
 
