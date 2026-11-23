@@ -23,6 +23,7 @@ import json
 import time
 import uuid
 from typing import Any
+from urllib.parse import parse_qsl, quote
 
 import structlog
 from fastapi import Request, Response
@@ -33,6 +34,49 @@ from contact_ops.agents.observability.metrics import AUDIT_WRITE_FAILURES_TOTAL
 from contact_ops.core.database import get_audit_db_context
 
 logger = structlog.get_logger(__name__)
+
+# Query params whose values are one-time secrets (OAuth codes/states, bearer
+# tokens, API keys, signatures). The audit middleware records the request query
+# string on every authenticated request, so these values must never reach
+# ``action_event.payload``.
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "code",
+        "state",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "key",
+        "api_key",
+        "secret",
+        "password",
+        "signature",
+        "sig",
+    }
+)
+
+_REDACTED = "[redacted]"
+
+
+def _redact_query(query: str) -> str:
+    """Replace sensitive query-param values with ``[redacted]``.
+
+    Parses *query* with ``urllib.parse`` and rebuilds it, keeping every
+    non-sensitive param (and the original param order) intact. OAuth connector
+    callbacks arrive as ``?code=...&state=...``; those values are single-use
+    secrets and must not be persisted in the audit trail.
+    """
+    if not query:
+        return query
+    parts: list[str] = []
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        encoded_key = quote(key, safe="")
+        if key.lower() in _SENSITIVE_QUERY_KEYS:
+            parts.append(f"{encoded_key}={_REDACTED}")
+        else:
+            parts.append(f"{encoded_key}={quote(value, safe='')}")
+    return "&".join(parts)
 
 
 class AuditMiddleware(BaseHTTPMiddleware):
@@ -102,7 +146,9 @@ class AuditMiddleware(BaseHTTPMiddleware):
             payload: dict[str, Any] = {
                 "method": request.method,
                 "path": str(request.url.path),
-                "query": str(request.url.query) if request.url.query else None,
+                "query": _redact_query(str(request.url.query))
+                if request.url.query
+                else None,
                 "status_code": response.status_code,
                 "duration_ms": elapsed_ms,
                 "client_host": request.client.host if request.client else None,
