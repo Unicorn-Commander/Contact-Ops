@@ -60,7 +60,8 @@ CONSENT_TOKEN_SECRET_SETTING = "VOICE_CONSENT_JWT_SECRET"  # noqa: S105
 
 The secret is read from the environment only. There is no default: with it
 unset, no consent token can be issued or verified (``enroll_voice`` answers
-``CONSENT_TOKEN_INVALID``), and a ``prod`` build refuses to start.
+``CONSENT_TOKEN_INVALID``). A missing secret never stops the app from
+starting; in ``prod`` a startup warning is logged instead.
 """
 
 MIN_CONSENT_TOKEN_SECRET_BYTES = 32
@@ -360,12 +361,24 @@ def get_voice_consent_service() -> VoiceConsentService:
     global _SERVICE_SINGLETON
     if _SERVICE_SINGLETON is None:
         _SERVICE_SINGLETON = VoiceConsentService()
-        # In production the consent feature must never silently degrade to
-        # "no tokens at all": refuse to boot until the operator sets a real
-        # secret (same posture as the STANDALONE_MODE prod guard in config).
+        # A missing secret must NEVER stop the app or a worker from starting
+        # (Kit, round 2): voice enrollment is unused in production and the
+        # secret mint waits on an operator. The feature degrades to "no
+        # tokens at all" instead: issue and verify refuse with
+        # ConsentTokenSecretError, so enroll_voice answers
+        # CONSENT_TOKEN_INVALID. In prod we only log a startup warning so the
+        # gap is visible in the logs (the message names the variable, never
+        # a value).
         settings = get_settings()
         if settings.ENV == "prod":
-            _SERVICE_SINGLETON._ensure_secret()
+            secret = (settings.VOICE_CONSENT_JWT_SECRET or "").strip()
+            if len(secret.encode("utf-8")) < MIN_CONSENT_TOKEN_SECRET_BYTES:
+                logger.warning(
+                    "VOICE_CONSENT_JWT_SECRET is unset or shorter than %d "
+                    "bytes; voice consent tokens cannot be issued or "
+                    "verified and enroll_voice will refuse all enrollments",
+                    MIN_CONSENT_TOKEN_SECRET_BYTES,
+                )
     return _SERVICE_SINGLETON
 
 

@@ -6,7 +6,8 @@ would let an attacker enroll a person without (or after revoking) consent:
 
 - a token forged with the old hardcoded secret is refused (the secret is now
   the VOICE_CONSENT_JWT_SECRET env var only);
-- a token with no secret configured is refused;
+- with no secret configured the app still boots (a prod build logs one
+  startup warning); issue and verify are refused until a secret is set;
 - a token whose named consent has been revoked is refused;
 - a token reused a second time is refused (single-use jti claim);
 - a happy path still enrolls exactly once.
@@ -14,6 +15,7 @@ would let an attacker enroll a person without (or after revoking) consent:
 
 from __future__ import annotations
 
+import logging
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -177,8 +179,42 @@ def _reset_service(monkeypatch: pytest.MonkeyPatch) -> None:
     get_settings.cache_clear()
 
 
-class TestForgedToken:
-    """CNT-VC-1: the signing secret is env-only; the old default is dead."""
+class TestMissingSecret:
+    """CNT-VC-1: no secret means no tokens; prod only warns at startup.
+
+    Round 2 (Kit): a missing VOICE_CONSENT_JWT_SECRET must never stop the app
+    from starting. get_voice_consent_service() returns the service either
+    way; in prod it additionally logs ONE startup warning (naming the
+    variable, never a value). Issue and verify still refuse, so
+    enroll_voice answers CONSENT_TOKEN_INVALID.
+    """
+
+    @pytest.mark.parametrize("prod", [True, False])
+    def test_missing_secret_does_not_refuse_boot(
+        self, caplog, monkeypatch: pytest.MonkeyPatch, prod: bool
+    ) -> None:
+        # The singleton caches settings at first use, so flip ENV, drop the
+        # secret and clear the cache before the reset that forces a fresh
+        # construction inside get_voice_consent_service().
+        monkeypatch.setenv("ENV", "prod" if prod else "test")
+        monkeypatch.delenv("VOICE_CONSENT_JWT_SECRET", raising=False)
+        get_settings.cache_clear()
+        with caplog.at_level(logging.WARNING, logger="contact_ops"):
+            reset_voice_consent_service()
+            service = get_voice_consent_service()
+            assert isinstance(service, VoiceConsentService)
+            warnings = [
+                r
+                for r in caplog.records
+                if r.levelno == logging.WARNING
+                and "VOICE_CONSENT_JWT_SECRET" in r.getMessage()
+            ]
+            if prod:
+                assert len(warnings) == 1
+                # The warning names the variable and never a value.
+                assert "VOICE_CONSENT_JWT_SECRET" in warnings[0].getMessage()
+            else:
+                assert warnings == []
 
     def test_secret_unset_refuses_issue(self, monkeypatch: pytest.MonkeyPatch) -> None:
         reset_voice_consent_service()

@@ -350,9 +350,10 @@ class Settings(BaseSettings):
     # the short-lived JWT that proves a person went through the consent UI
     # before ``enroll_voice``. DORMANT by default: while empty, no consent
     # token can be issued or verified (enroll_voice answers
-    # CONSENT_TOKEN_INVALID) and a prod build refuses to start (see
-    # get_voice_consent_service). Must be at least 32 bytes. Never put a real
-    # secret in this repo; tests use a generated value.
+    # CONSENT_TOKEN_INVALID); a missing secret never stops the app from
+    # starting, and a prod build logs a startup warning (see
+    # get_voice_consent_service). Must be at least 32 bytes. Never put a
+    # real secret in this repo; tests use a generated value.
     VOICE_CONSENT_JWT_SECRET: str = ""
 
     # FalkorDB — on gpu-server (per Brigade pattern). Tenancy mode + per-org
