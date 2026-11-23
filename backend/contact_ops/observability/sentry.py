@@ -23,7 +23,8 @@ import structlog
 
 from contact_ops.core.config import Settings
 from contact_ops.observability.query_redaction import (
-    SENSITIVE_QUERY_KEYS,
+    REDACTED,
+    is_sensitive_query_key,
     redact_query_values,
 )
 
@@ -43,8 +44,8 @@ def _redact_query_field(query: Any) -> Any:
         return redact_query_values(query)
     if isinstance(query, dict):
         for key in list(query):
-            if str(key).lower() in SENSITIVE_QUERY_KEYS:
-                query[key] = "[redacted]"
+            if is_sensitive_query_key(str(key)):
+                query[key] = REDACTED
     return query
 
 

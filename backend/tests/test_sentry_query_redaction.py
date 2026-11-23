@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import json
 
+from contact_ops.observability.query_redaction import (
+    is_sensitive_query_key,
+    redact_query_values,
+)
 from contact_ops.observability.sentry import (
     _before_send,
     _before_send_transaction,
@@ -68,3 +72,26 @@ def test_before_send_transaction_redacts_http_query_span() -> None:
 
 def test_before_send_transaction_tolerates_missing_spans() -> None:
     assert _before_send_transaction({"type": "transaction"}, {}) == {"type": "transaction"}
+
+
+# --- CNT-R3-2: sensitive keys match after percent-decoding --------------------
+
+
+def test_is_sensitive_query_key_percent_decodes_key() -> None:
+    assert is_sensitive_query_key("c%6Fde") is True
+    assert is_sensitive_query_key("code") is True
+    assert is_sensitive_query_key("CODE") is True
+    assert is_sensitive_query_key("foo") is False
+
+
+def test_redact_query_values_scrubs_percent_encoded_key() -> None:
+    assert (
+        redact_query_values("c%6Fde=SECRET&state=S2&foo=1")
+        == "c%6Fde=[redacted]&state=[redacted]&foo=1"
+    )
+
+
+def test_before_send_transaction_scrubs_percent_encoded_key_in_span() -> None:
+    event = {"type": "transaction", "spans": [{"data": {"http.query": "c%6Fde=SECRET"}}]}
+    out = _before_send_transaction(event, {})
+    assert "SECRET" not in json.dumps(out)
