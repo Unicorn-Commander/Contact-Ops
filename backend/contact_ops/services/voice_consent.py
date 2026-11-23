@@ -55,7 +55,7 @@ from contact_ops.models.voice_consent import VoiceConsent
 
 logger = logging.getLogger(__name__)
 
-CONSENT_TOKEN_SECRET_SETTING = "VOICE_CONSENT_JWT_SECRET"
+CONSENT_TOKEN_SECRET_SETTING = "VOICE_CONSENT_JWT_SECRET"  # noqa: S105
 """Env var name (and ``Settings`` field) for the JWT signing secret.
 
 The secret is read from the environment only. There is no default: with it
