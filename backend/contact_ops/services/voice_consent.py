@@ -27,9 +27,15 @@ JWT consent token format for the ``enroll_voice`` MCP tool:
       "iat": <now>
     }
 
-The token is signed with the app's consent token secret and verified by
-``enroll_voice`` before allowing enrollment. Token replay is prevented
-because ``jti`` is the unique consent record id.
+The token is signed with the app's consent token secret (the
+``VOICE_CONSENT_JWT_SECRET`` env var, never a hardcoded default) and verified
+by ``enroll_voice`` before allowing enrollment. ``verify_consent_token``
+checks the signature, ``exp`` and ``aud``. Replay is prevented in
+``enroll_voice`` (mcp/tools/voice_match_admin.py): it loads the consent row
+the token's ``jti`` names, requires it belongs to the request's person and
+tenant and is active (not revoked, not expired, current text version), and
+claims the ``jti`` in ``voice_consent_jti_used`` in the same transaction, so
+a second enroll with the same token fails.
 """
 
 from __future__ import annotations
