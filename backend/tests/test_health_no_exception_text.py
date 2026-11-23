@@ -5,6 +5,10 @@ production. A dependency failure used to echo ``str(exc)`` into the HTTP body,
 which can carry a connection string with ``user:password@`` credentials. These
 tests pin the fix: the body carries only a fixed reason word, and the log line
 keeps the exception class name but never the secret userinfo.
+
+CO50-R2-1: the userinfo redactor matches through the LAST '@' before the first
+'/', '?' or '#' of the authority and allows the literal space and '+' that
+SQLAlchemy leaves in userinfo.
 """
 from __future__ import annotations
 
@@ -21,6 +25,10 @@ from contact_ops.routers.health import (
 )
 
 _LEAKY_MSG = "redis://user:s3cret@redis:6379 refused"
+
+# A DSN whose userinfo carries a literal space (SQLAlchemy leaves it unescaped)
+# and a host that must survive redaction.
+_SPACE_MSG = "postgresql+asyncpg://app_user:my REMOVED:5432/app"
 
 
 async def test_redis_check_body_and_log_have_no_secret(
@@ -64,6 +72,64 @@ def test_redact_url_userinfo_strips_credentials() -> None:
         _redact_url_userinfo("see https://example.com/health for status")
         == "see https://example.com/health for status"
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Literal space SQLAlchemy leaves in userinfo.
+        (
+            _SPACE_MSG,
+            "postgresql+asyncpg://db.internal:5432/app",
+        ),
+        # '+' SQLAlchemy leaves unescaped (safe=" +").
+        (
+            "postgresql+asyncpg://app_user:REMOVED:5432/app",
+            "postgresql+asyncpg://db.internal:5432/app",
+        ),
+        # '@' in the password, percent-encoded (%40).
+        (
+            "postgresql+asyncpg://app_user:REMOVED:5432/app",
+            "postgresql+asyncpg://db.internal:5432/app",
+        ),
+        # '/' in the password, percent-encoded (%2F).
+        (
+            "postgresql+asyncpg://app_user:REMOVED:5432/app",
+            "postgresql+asyncpg://db.internal:5432/app",
+        ),
+        # A literal second '@' in the authority: strip through the LAST '@'.
+        (
+            "postgresql+asyncpg://app_user:p@REMOVED:5432/app",
+            "postgresql+asyncpg://db.internal:5432/app",
+        ),
+        # IPv6 host.
+        (
+            "redis://user:s3cret@[::1]:6379",
+            "redis://[::1]:6379",
+        ),
+        # Two URLs in one message: both stripped, hosts kept.
+        (
+            "redis://u1:p1@h1:6379/0 postgres://u2:REMOVED@h2:5432/1",
+            "redis://h1:6379/0 postgres://h2:5432/1",
+        ),
+        # Documented limitation: a raw '/' in the password ends the authority
+        # match, so the userinfo is left in place (SQLAlchemy emits %2F, which
+        # is stripped above).
+        (
+            "postgresql+asyncpg://app_user:p/REMOVED:5432/app",
+            "postgresql+asyncpg://app_user:p/REMOVED:5432/app",
+        ),
+        # No userinfo, no URL: unchanged.
+        ("connection refused", "connection refused"),
+        # URL with a path but no userinfo must not be mangled.
+        (
+            "see https://example.com/health for status",
+            "see https://example.com/health for status",
+        ),
+    ],
+)
+def test_redact_url_userinfo_edge_cases(raw: str, expected: str) -> None:
+    assert _redact_url_userinfo(raw) == expected
 
 
 def test_classify_reason_is_fixed_and_secret_free() -> None:

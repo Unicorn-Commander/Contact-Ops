@@ -144,8 +144,14 @@ async def rls_health_check(request: Request, response: Response) -> dict[str, An
 
 # Matches the userinfo component of any URL/DSN: ``scheme://user:pass@``.
 # Userinfo never legitimately appears in a health-check message, so it is
-# always stripped before the text reaches a log line.
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]*@")
+# always stripped before the text reaches a log line. The userinfo run is every
+# character up to the authority terminator (``/``, ``?`` or ``#``); the
+# credentials end at the LAST ``@`` in that run, so a password that itself
+# contains ``@`` (or its ``%40`` form) is fully removed rather than leaving a
+# tail in the userinfo position. The run deliberately allows the literal space
+# and ``+`` that SQLAlchemy's ``URL.render_as_string(hide_password=False)``
+# leaves unescaped in userinfo (it quotes with ``safe=" +"``).
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#]*@")
 
 
 def _redact_url_userinfo(message: str) -> str:
@@ -153,7 +159,10 @@ def _redact_url_userinfo(message: str) -> str:
 
     Connection failures can echo back the DSN they were handed (Redis, Postgres,
     FalkorDB, ...). The userinfo half of those URLs can carry credentials, so it
-    must never be logged. The host and port are kept for diagnosability.
+    must never be logged. The host and port are kept for diagnosability. A
+    password containing a raw ``/`` is a documented limitation (the ``/`` ends
+    the authority match); SQLAlchemy percent-encodes it to ``%2F``, which is
+    stripped.
     """
     return _URL_USERINFO_RE.sub(r"\1", message)
 
