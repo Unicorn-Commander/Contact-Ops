@@ -22,6 +22,10 @@ from typing import Any
 import structlog
 
 from contact_ops.core.config import Settings
+from contact_ops.observability.query_redaction import (
+    SENSITIVE_QUERY_KEYS,
+    redact_query_values,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -33,15 +37,56 @@ _SENSITIVE_HEADERS = frozenset(
 )
 
 
+def _redact_query_field(query: Any) -> Any:
+    """Redact sensitive values in a Sentry query_string field (str or dict)."""
+    if isinstance(query, str):
+        return redact_query_values(query)
+    if isinstance(query, dict):
+        for key in list(query):
+            if str(key).lower() in SENSITIVE_QUERY_KEYS:
+                query[key] = "[redacted]"
+    return query
+
+
 def _before_send(event: dict[str, Any], _hint: dict[str, Any]) -> dict[str, Any]:
-    """Drop sensitive request headers as defence-in-depth (PII is already off)."""
+    """Scrub sensitive request headers and the raw query string.
+
+    The ASGI integration copies ``request.query_string`` (unquoted) into every
+    event independent of ``send_default_pii`` (sentry_sdk/integrations/_asgi_common.py),
+    so an OAuth callback event would otherwise carry its ``code``/``state``.
+    Defence-in-depth on top of PII being hardcoded off.
+    """
     try:
-        headers = event.get("request", {}).get("headers")
-        if isinstance(headers, dict):
-            for key in list(headers):
-                if key.lower() in _SENSITIVE_HEADERS:
-                    headers[key] = "[scrubbed]"
-    except Exception:  # noqa: BLE001 — scrubbing must never break error reporting
+        request = event.get("request")
+        if isinstance(request, dict):
+            headers = request.get("headers")
+            if isinstance(headers, dict):
+                for key in list(headers):
+                    if key.lower() in _SENSITIVE_HEADERS:
+                        headers[key] = "[scrubbed]"
+            if "query_string" in request:
+                request["query_string"] = _redact_query_field(request["query_string"])
+    except Exception:  # noqa: BLE001, S110 — scrubbing must never break error reporting
+        pass
+    return event
+
+
+def _before_send_transaction(event: dict[str, Any], _hint: dict[str, Any]) -> dict[str, Any]:
+    """Redact the ``http.query`` span attribute the same way as the event query.
+
+    When tracing is on, the ASGI integration records the raw query string under
+    the ``http.query`` span data key.
+    """
+    try:
+        spans = event.get("spans")
+        if isinstance(spans, list):
+            for span in spans:
+                if not isinstance(span, dict):
+                    continue
+                data = span.get("data")
+                if isinstance(data, dict) and "http.query" in data:
+                    data["http.query"] = _redact_query_field(data["http.query"])
+    except Exception:  # noqa: BLE001, S110 — scrubbing must never break tracing
         pass
     return event
 
@@ -74,6 +119,7 @@ def init_sentry(settings: Settings) -> bool:
         send_default_pii=False,  # NEVER true — multi-tenant contact PII
         integrations=[StarletteIntegration(), FastApiIntegration()],
         before_send=_before_send,
+        before_send_transaction=_before_send_transaction,
     )
     _INITIALIZED = True
     logger.info("sentry_initialized", environment=settings.ENV)
@@ -91,5 +137,5 @@ def tag_request_scope(tenant_id: str | None, uc_uid: str | None) -> None:
             sentry_sdk.set_tag("tenant_id", tenant_id)
         if uc_uid:
             sentry_sdk.set_tag("uc_uid", uc_uid)
-    except Exception:  # noqa: BLE001 — tagging must never break the request
+    except Exception:  # noqa: BLE001, S110 — tagging must never break the request
         pass
