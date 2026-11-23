@@ -226,27 +226,27 @@ def test_redact_url_userinfo_strips_credentials() -> None:
         # Literal space SQLAlchemy leaves in userinfo.
         (
             _SPACE_MSG,
-            "postgresql+asyncpg://db.internal:5432/app",
+            "postgresql+asyncpg://db.test:5432/app",
         ),
         # '+' SQLAlchemy leaves unescaped (safe=" +").
         (
             "postgresql+asyncpg://app_user:REMOVED:5432/app",
-            "postgresql+asyncpg://db.internal:5432/app",
+            "postgresql+asyncpg://db.test:5432/app",
         ),
         # '@' in the password, percent-encoded (%40).
         (
             "postgresql+asyncpg://app_user:REMOVED:5432/app",
-            "postgresql+asyncpg://db.internal:5432/app",
+            "postgresql+asyncpg://db.test:5432/app",
         ),
         # '/' in the password, percent-encoded (%2F).
         (
             "postgresql+asyncpg://app_user:REMOVED:5432/app",
-            "postgresql+asyncpg://db.internal:5432/app",
+            "postgresql+asyncpg://db.test:5432/app",
         ),
         # A literal second '@' in the authority: strip through the LAST '@'.
         (
             "postgresql+asyncpg://app_user:p@REMOVED:5432/app",
-            "postgresql+asyncpg://db.internal:5432/app",
+            "postgresql+asyncpg://db.test:5432/app",
         ),
         # IPv6 host.
         (
