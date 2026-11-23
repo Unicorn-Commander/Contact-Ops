@@ -15,7 +15,6 @@ would let an attacker enroll a person without (or after revoking) consent:
 
 from __future__ import annotations
 
-import logging
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -26,6 +25,7 @@ import jwt
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import contact_ops.services.voice_consent as voice_consent
 from contact_ops.core.config import get_settings
 from contact_ops.mcp.errors import ToolError
 from contact_ops.mcp.registry import MCPContext
@@ -191,30 +191,44 @@ class TestMissingSecret:
 
     @pytest.mark.parametrize("prod", [True, False])
     def test_missing_secret_does_not_refuse_boot(
-        self, caplog, monkeypatch: pytest.MonkeyPatch, prod: bool
+        self, monkeypatch: pytest.MonkeyPatch, prod: bool
     ) -> None:
-        # The singleton caches settings at first use, so flip ENV, drop the
-        # secret and clear the cache before the reset that forces a fresh
-        # construction inside get_voice_consent_service().
+        # Force a fresh construction so the result reflects the current env,
+        # not a singleton an earlier test warmed under different settings:
+        # flip ENV, drop the secret, clear the settings cache, then reset the
+        # singleton so get_voice_consent_service() rebuilds it.
+        #
+        # The module logger is replaced with a recording stub (same pattern as
+        # test_provisioning_admission) because an earlier test file may import
+        # contact_ops.main which configures structlog and can interfere with
+        # caplog's handler chain.
         monkeypatch.setenv("ENV", "prod" if prod else "test")
         monkeypatch.delenv("VOICE_CONSENT_JWT_SECRET", raising=False)
         get_settings.cache_clear()
-        with caplog.at_level(logging.WARNING, logger="contact_ops"):
-            reset_voice_consent_service()
+        reset_voice_consent_service()
+
+        events: list[str] = []
+
+        class _RecordingLogger:
+            def warning(self, msg: object, *a: object, **kw: object) -> None:
+                events.append(str(msg))
+
+            def __getattr__(self, name: str) -> object:
+                return lambda *a: None
+
+        original_logger = voice_consent.logger
+        monkeypatch.setattr(voice_consent, "logger", _RecordingLogger())
+        try:
             service = get_voice_consent_service()
             assert isinstance(service, VoiceConsentService)
-            warnings = [
-                r
-                for r in caplog.records
-                if r.levelno == logging.WARNING
-                and "VOICE_CONSENT_JWT_SECRET" in r.getMessage()
-            ]
-            if prod:
-                assert len(warnings) == 1
-                # The warning names the variable and never a value.
-                assert "VOICE_CONSENT_JWT_SECRET" in warnings[0].getMessage()
-            else:
-                assert warnings == []
+        finally:
+            monkeypatch.setattr(voice_consent, "logger", original_logger)
+
+        if prod:
+            assert len(events) == 1
+            assert "VOICE_CONSENT_JWT_SECRET" in events[0]
+        else:
+            assert events == []
 
     def test_secret_unset_refuses_issue(self, monkeypatch: pytest.MonkeyPatch) -> None:
         reset_voice_consent_service()
@@ -229,9 +243,7 @@ class TestMissingSecret:
                 consent_text_version=CURRENT_CONSENT_TEXT_VERSION,
             )
 
-    def test_secret_too_short_refuses_issue(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_secret_too_short_refuses_issue(self, monkeypatch: pytest.MonkeyPatch) -> None:
         reset_voice_consent_service()
         monkeypatch.setenv("VOICE_CONSENT_JWT_SECRET", "short")
         get_settings.cache_clear()
@@ -244,9 +256,7 @@ class TestMissingSecret:
         person_id = uuid.uuid4()
         tenant_id = uuid.uuid4()
         consent_id = uuid.uuid4()
-        row = _consent_row(
-            consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
-        )
+        row = _consent_row(consent_id=consent_id, person_id=person_id, tenant_id=tenant_id)
         ctx = _make_ctx(
             tenant_id=tenant_id,
             person_id=person_id,
@@ -277,9 +287,7 @@ class TestMissingSecret:
         person_id = uuid.uuid4()
         tenant_id = uuid.uuid4()
         consent_id = uuid.uuid4()
-        row = _consent_row(
-            consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
-        )
+        row = _consent_row(consent_id=consent_id, person_id=person_id, tenant_id=tenant_id)
         ctx = _make_ctx(
             tenant_id=tenant_id,
             person_id=person_id,
@@ -399,9 +407,7 @@ class TestJtiReplay:
         person_id = uuid.uuid4()
         tenant_id = uuid.uuid4()
         consent_id = uuid.uuid4()
-        row = _consent_row(
-            consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
-        )
+        row = _consent_row(consent_id=consent_id, person_id=person_id, tenant_id=tenant_id)
         token = _token_for(
             _TEST_SECRET,
             consent_id=consent_id,
@@ -421,9 +427,7 @@ class TestJtiReplay:
             consent_row=row,
             claim_result=(consent_id,),
         )
-        with _real_uuids(), patch(
-            f"{_HANDLER}.get_voice_service"
-        ) as mock_voice:
+        with _real_uuids(), patch(f"{_HANDLER}.get_voice_service") as mock_voice:
             mock_voice.return_value.upsert = AsyncMock()
             first = await _handle_enroll_voice(first_ctx, payload)
             assert first.status == "enrolled"
@@ -436,9 +440,7 @@ class TestJtiReplay:
             consent_row=row,
             claim_result=None,
         )
-        with patch(
-            f"{_HANDLER}.get_voice_service"
-        ) as mock_voice:
+        with patch(f"{_HANDLER}.get_voice_service") as mock_voice:
             mock_voice.return_value.upsert = AsyncMock()
             with pytest.raises(ToolError) as exc:
                 await _handle_enroll_voice(replay_ctx, payload)
@@ -450,9 +452,7 @@ class TestJtiReplay:
         person_id = uuid.uuid4()
         tenant_id = uuid.uuid4()
         consent_id = uuid.uuid4()
-        row = _consent_row(
-            consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
-        )
+        row = _consent_row(consent_id=consent_id, person_id=person_id, tenant_id=tenant_id)
         ctx = _make_ctx(
             tenant_id=tenant_id,
             person_id=person_id,
@@ -486,9 +486,7 @@ class TestHappyPath:
         person_id = uuid.uuid4()
         tenant_id = uuid.uuid4()
         consent_id = uuid.uuid4()
-        row = _consent_row(
-            consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
-        )
+        row = _consent_row(consent_id=consent_id, person_id=person_id, tenant_id=tenant_id)
         ctx = _make_ctx(
             tenant_id=tenant_id,
             person_id=person_id,
@@ -501,9 +499,7 @@ class TestHappyPath:
             person_id=person_id,
             tenant_id=tenant_id,
         )
-        with _real_uuids(), patch(
-            f"{_HANDLER}.get_voice_service"
-        ) as mock_voice:
+        with _real_uuids(), patch(f"{_HANDLER}.get_voice_service") as mock_voice:
             mock_voice.return_value.upsert = AsyncMock()
             result = await _handle_enroll_voice(
                 ctx,
