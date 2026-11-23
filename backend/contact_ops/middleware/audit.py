@@ -43,6 +43,8 @@ _SENSITIVE_QUERY_KEYS = frozenset(
     {
         "code",
         "state",
+        "client_secret",
+        "code_verifier",
         "token",
         "access_token",
         "refresh_token",
