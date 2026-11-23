@@ -13,6 +13,8 @@ from contact_ops.core.database import (
     audit_session_maker,
     bind_session_context,
 )
+from contact_ops.mcp.errors import INSUFFICIENT_ROLE, INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.services.csv_import import (
     MAX_CSV_SIZE_BYTES,
@@ -36,6 +38,7 @@ async def import_csv_endpoint(
     auto_approve: str = AUTO_APPROVE_FIELD,
 ) -> ImportSummary:
     ctx_base = _context_from_request(request)
+    _enforce_import_rbac(ctx_base, _parse_bool(auto_approve))
     body = await _read_limited(file)
     try:
         text_body = decode_csv_bytes(body)
@@ -126,3 +129,18 @@ def _state_dict(request: Request, key: str, default: dict[str, Any]) -> dict[str
 
 def _parse_bool(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _enforce_import_rbac(ctx: MCPContext, auto_approve: bool) -> None:
+    """Mirror the MCP tool's RBAC so REST cannot bypass role/scope gates."""
+    try:
+        require_role(ctx, "STAFF")
+        require_scopes(ctx, ("person:write", "person:bulk"))
+        if auto_approve:
+            require_scopes(ctx, ("proposal:auto-apply",))
+    except ToolError as exc:
+        status_code = status.HTTP_403_FORBIDDEN if exc.code in (
+            INSUFFICIENT_ROLE,
+            INSUFFICIENT_SCOPE,
+        ) else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
