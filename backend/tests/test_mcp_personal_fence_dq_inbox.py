@@ -263,3 +263,43 @@ async def test_get_proposal_evidence_hides_embedded_personal(
         assert exc.value.code == "PROPOSAL_NOT_FOUND"
     else:
         assert await call() is evidence
+
+
+# CNT60-R4-2: infer_orgs_from_email_domains
+
+
+class InferDB(SiblingDB):
+    """Persons, emails, orgs and edges answered by the statement's table."""
+
+    def __init__(self, people: list[Any]) -> None:
+        super().__init__(people)
+        self.emails = [(p.id, f"{p.display_name.split()[1].lower()}@acme-example.com") for p in people]
+
+    async def execute(self, stmt: Any) -> _Rows:
+        sql = str(stmt.compile(dialect=postgresql.dialect()))
+        if "persons.id IN" in sql:
+            return await super().execute(stmt)
+        if "FROM persons" in sql:
+            return _Rows([(p.id, p.display_name) for p in self.people.values()])
+        if "FROM emails" in sql:
+            return _Rows(self.emails)
+        return _Rows([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who,outcome", CASES)
+async def test_infer_orgs_hides_personal_people(who: str, outcome: str) -> None:
+    from contact_ops.mcp.tools.enrichment import InferOrgsInput, infer_orgs_from_email_domains
+
+    personal, prospect, _ = seeded()
+    db = InferDB([personal, prospect])
+    ctx = ctx_for(db, who, "org:write")  # type: ignore[arg-type]
+    out = await infer_orgs_from_email_domains(ctx, InferOrgsInput(min_people=1))
+    names = sorted(n for row in out.plan for n in row["sample_people"])
+    if outcome == "denied":
+        assert names == ["Pat Prospect"]
+        assert out.plan[0]["people_total"] == 1
+        assert out.summary["people_affected"] == 1
+    else:
+        assert names == ["Pat Personal", "Pat Prospect"]
+        assert out.plan[0]["people_total"] == 2
