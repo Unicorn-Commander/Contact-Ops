@@ -1007,7 +1007,28 @@ async def test_pat_on_an_org_tenant_needs_an_active_membership(pat_gate, status)
 
 
 async def test_pat_is_dormant_and_personal_tenants_unchanged(pat_gate, monkeypatch):
-    """Off the org path the PAT keeps today's behaviour (gate flag decides)."""
+    """Off the org path a PAT whose owner is an ACTIVE member keeps working:
+    in a personal tenant (the owner's own admin row) and in an org tenant
+    while the Ops-Center org-claim gate is dormant."""
+    gate = pat_gate
+    t = await _org(gate.db, UC_A, ORG_A)
+    personal = str((await gate.db.execute(
+        text("SELECT provision_personal_workspace(:u, 'fixture', 'REMOVED')"),
+        {"u": UC_P},
+    )).scalar())
+    assert (await _member(gate.db, UC_P, personal))[:2] == ("active", "admin")
+    org_pat = await _pat(gate.db, UC_A, t)
+    personal_pat = await _pat(gate.db, UC_P, personal)
+    assert (await gate.call(personal_pat)).status_code == 200
+    monkeypatch.setattr(gate.settings, "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
+    assert (await gate.call(org_pat)).status_code == 200
+
+
+async def test_suspended_owner_pat_is_refused_off_the_org_path(pat_gate, monkeypatch):
+    """CNT59-R2-1/R3-1: a PAT never outlives its owner's membership. A
+    suspended owner's PAT is refused in a personal tenant and in an org
+    tenant with the org-claim gate dormant, whatever MEMBERSHIP_GATE_ENFORCED
+    says (the old behaviour let both through)."""
     gate = pat_gate
     t = await _org(gate.db, UC_A, ORG_A)
     personal = str((await gate.db.execute(
@@ -1020,9 +1041,10 @@ async def test_pat_is_dormant_and_personal_tenants_unchanged(pat_gate, monkeypat
         "UPDATE user_tenant_membership SET status = 'suspended' "
         "WHERE tenant_id IN (CAST(:t AS uuid), CAST(:p AS uuid))"
     ), {"t": t, "p": personal})
-    assert (await gate.call(personal_pat)).status_code == 200
+    assert gate.settings.MEMBERSHIP_GATE_ENFORCED is False
+    assert (await gate.call(personal_pat)).status_code == 401
     monkeypatch.setattr(gate.settings, "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
-    assert (await gate.call(org_pat)).status_code == 200
+    assert (await gate.call(org_pat)).status_code == 401
 
 
 async def test_carddav_app_password_stops_when_the_org_membership_is_ended(gate):
