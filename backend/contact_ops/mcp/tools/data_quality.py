@@ -38,7 +38,7 @@ from contact_ops.mcp.errors import (
 )
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import ToolOutput, register
+from contact_ops.mcp.tools.common import ToolOutput, read_category_filter, register
 from contact_ops.models import Organization, Person, PersonOrgRole, PersonTenantMembership
 from contact_ops.models.email import Email
 from contact_ops.models.enums import MergeStatus
@@ -231,7 +231,7 @@ async def _person_email_rows(ctx: MCPContext) -> list[dict[str, Any]]:
     caller's tenant; the join to ``persons`` scopes the otherwise tenant-less
     ``emails`` rows. Read-only — no merge is performed here.
     """
-    rows = await ctx.db.execute(
+    stmt = (
         select(
             Person.id,
             Person.display_name,
@@ -245,6 +245,11 @@ async def _person_email_rows(ctx: MCPContext) -> list[dict[str, Any]]:
             Person.merge_status == MergeStatus.canonical,
         )
     )
+    visible = read_category_filter(ctx)
+    if visible is not None:
+        # A service without contacts:read_personal never sees PERSONAL people.
+        stmt = stmt.where(Person.category == visible)
+    rows = await ctx.db.execute(stmt)
     return [dict(r._mapping) for r in rows]
 
 

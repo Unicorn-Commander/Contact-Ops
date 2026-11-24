@@ -27,11 +27,12 @@ from __future__ import annotations
 import uuid
 
 from redis.asyncio import Redis
+from sqlalchemy import text
 
 from contact_ops.core.config import get_settings
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import register
+from contact_ops.mcp.tools.common import personal_ids_among, register
 from contact_ops.schemas.inbox import (
     ApproveProposalInput,
     ApproveProposalOutput,
@@ -102,7 +103,7 @@ async def _handle_list_pending_proposals(
     # the JWT claim). The query is always scoped to the caller's tenant.
     redis = _open_redis()
     try:
-        return await list_pending_proposals(
+        result = await list_pending_proposals(
             db=ctx.db,
             redis=redis,
             caller_tenant_id=ctx.tenant_id,
@@ -110,6 +111,19 @@ async def _handle_list_pending_proposals(
         )
     finally:
         await redis.aclose()
+    # A service without contacts:read_personal never sees proposals about a
+    # PERSONAL person (names and payload fields live in the proposal).
+    hidden = await personal_ids_among(
+        ctx, {p.entity_id for p in result.proposals if p.entity_kind == "person"}
+    )
+    if not hidden:
+        return result
+    kept = [p for p in result.proposals if p.entity_id not in hidden]
+    kept_ids = {p.proposal_id for p in kept}
+    clusters = [c for c in result.clusters if c.entity_id not in hidden]
+    for cluster in clusters:
+        cluster.proposal_ids = [i for i in cluster.proposal_ids if i in kept_ids]
+    return result.model_copy(update={"proposals": kept, "clusters": clusters})
 
 
 # ---- approve_proposal ----
@@ -236,6 +250,18 @@ async def _handle_bulk_reject(
 # ---- get_proposal_evidence ----
 
 
+async def _person_aggregate_ids(ctx: MCPContext, proposal_id: uuid.UUID) -> list[uuid.UUID]:
+    rows = await ctx.db.execute(
+        text(
+            "SELECT aggregate_id FROM action_event "
+            "WHERE event_id = CAST(:id AS uuid) AND tenant_id = CAST(:tenant AS uuid) "
+            "AND aggregate_type = 'person'"
+        ),
+        {"id": str(proposal_id), "tenant": str(ctx.tenant_id)},
+    )
+    return [uuid.UUID(str(row[0])) for row in rows]
+
+
 async def _handle_get_proposal_evidence(
     ctx: MCPContext, payload: GetProposalEvidenceInput
 ) -> ProposalEvidenceOutput:
@@ -244,6 +270,10 @@ async def _handle_get_proposal_evidence(
         tenant_id=ctx.tenant_id,
         proposal_id=payload.proposal_id,
     )
+    if result is not None and await personal_ids_among(
+        ctx, await _person_aggregate_ids(ctx, payload.proposal_id)
+    ):
+        result = None  # indistinguishable from an unknown proposal
     if result is None:
         raise ToolError(
             "PROPOSAL_NOT_FOUND",
