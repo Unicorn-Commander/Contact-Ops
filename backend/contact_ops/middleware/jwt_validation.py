@@ -1188,31 +1188,15 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     expiry = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=UTC)
                     if expiry <= datetime.now(UTC):
                         return None, "personal access token expired", None
-                # Membership gate (design §4.4): revoking a user's membership
-                # must immediately disable their PATs for this tenant. Reuse the
-                # already-open session; check only when the flag is on (no
-                # behavior change otherwise). Fail-closed.
-                #
-                # GATE-198 R2-2: while OPS_CENTER_ORG_ID_CLAIM is set, a PAT for
-                # an ORG tenant always needs an active membership, whatever the
-                # flag, so an org removal ('ended_claim') or an admin's suspend
-                # or revoke ends the PAT with it. A PAT carries no org claim to
-                # check, so its membership row is the authority.
-                #
-                # Contract D P4: the same holds while PROVISIONING_ENABLED is on,
-                # so Ops-Center's member removal ('removed') ends the PAT too.
-                requires_member = self.settings.MEMBERSHIP_GATE_ENFORCED or (
-                    bool(
-                        self.settings.OPS_CENTER_ORG_ID_CLAIM
-                        or self.settings.PROVISIONING_ENABLED
-                    )
-                    and await _is_org_tenant(
-                        db, str(data["tenant_id"]), str(data["user_uc_uid"]), self.settings
-                    )
+                # CNT59-R2-1: a PAT never outlives or outranks its owner. At
+                # every use, read the owner's CURRENT membership in the PAT's
+                # tenant, whatever MEMBERSHIP_GATE_ENFORCED says: a gone,
+                # suspended, revoked or removed owner (or a suspended or
+                # archived tenant, via the 0059 predicate) ends the PAT.
+                owner_role = await _pat_owner_membership_role(
+                    db, str(data["user_uc_uid"]), str(data["tenant_id"]), self.settings
                 )
-                if requires_member and not await _user_is_active_member(
-                    db, str(data["user_uc_uid"]), str(data["tenant_id"])
-                ):
+                if owner_role is None:
                     logger.warning(
                         "pat_membership_denied",
                         uc_uid=str(data["user_uc_uid"]),
@@ -1223,7 +1207,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning("pat_lookup_failed", error=str(exc))
             return None, "personal access token lookup failed", None
 
-        scopes = list(data["scopes"] or [])
+        pat_role = _pat_effective_role(owner_role)
+        if pat_role is None:
+            logger.warning(
+                "pat_owner_role_unknown",
+                uc_uid=str(data["user_uc_uid"]),
+                tenant_id=str(data["tenant_id"]),
+            )
+            return None, "personal access token owner role unknown", None
+        stored_scopes = list(data["scopes"] or [])
+        requested = stored_scopes or self._pat_inherited_scope().split()
+        scopes = _pat_owner_scope_ceiling(requested, owner_role)
         claims: dict[str, Any] = {
             "sub": str(data["user_uc_uid"]),
             "uc_uid": str(data["user_uc_uid"]),
@@ -1231,8 +1225,8 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             "iss": "contact-ops:personal-access-token",
             "aud": self.settings.KEYCLOAK_AUDIENCE,
             "preferred_username": str(data["user_uc_uid"]),
-            "scope": " ".join(scopes) if scopes else self._pat_inherited_scope(),
-            "realm_access": {"roles": ["STAFF"]},
+            "scope": " ".join(scopes),
+            "realm_access": {"roles": [pat_role]},
             "act": {"sub": f"pat:{data['id']}"},
             "pat_id": str(data["id"]),
             "pat_display_name": str(data["display_name"]),
@@ -1405,6 +1399,88 @@ def _is_service_account_token(claims: dict[str, Any], service_clients: list[str]
         return False
     # R3-2: the list only NARROWS which service clients are exempt.
     return not service_clients or azp in service_clients
+
+
+# CNT59-R2-1: the role a PAT acts with is the owner's CURRENT membership role,
+# capped at STAFF (a PAT is never an ADMIN or MANAGER credential).
+_PAT_ROLE_CAP = "STAFF"
+# Scopes only a tenant admin holds. A PAT keeps them only while its owner is
+# still an admin; a demoted owner's PATs lose them at the next use.
+_PAT_ADMIN_ONLY_SCOPES = frozenset({"pat:write", "carddav:admin"})
+
+
+async def _pat_owner_membership_role(
+    db: Any, uc_uid: str, tenant_id: str, settings: Any
+) -> str | None:
+    """The PAT owner's active membership role in ``tenant_id``, or None.
+
+    Uses the SECURITY DEFINER ``user_is_active_member`` predicate (status
+    'active' and tenant provisioning state 'active'), then reads the role
+    with both RLS GUCs bound to the owner and the PAT's tenant.
+    """
+    if not uc_uid:
+        return None
+    await bind_session_context(db, tenant_id, uc_uid, settings)
+    if not await _user_is_active_member(db, uc_uid, tenant_id):
+        return None
+    role = (
+        await db.execute(
+            text(
+                """
+                SELECT role
+                FROM user_tenant_membership
+                WHERE user_uc_uid = :u
+                  AND tenant_id = CAST(:t AS uuid)
+                  AND status = 'active'
+                """
+            ),
+            {"u": uc_uid, "t": tenant_id},
+        )
+    ).scalar_one_or_none()
+    return str(role) if role is not None else None
+
+
+def _pat_effective_role(owner_membership_role: str | None) -> str | None:
+    """min(owner's current role, STAFF); None for an unknown membership role."""
+    mapped = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(str(owner_membership_role or "").lower())
+    if mapped is None:
+        return None
+    return min(
+        (mapped, _PAT_ROLE_CAP),
+        key=_HUMAN_ROLE_LADDER.__getitem__,
+    )
+
+
+def _is_admin_only_scope(scope: str) -> bool:
+    return (
+        scope in _PAT_ADMIN_ONLY_SCOPES
+        or scope.startswith("admin:")
+        or scope.endswith(".admin")
+        or scope.endswith(":admin")
+    )
+
+
+def _pat_owner_scope_ceiling(scopes: list[str], owner_membership_role: str) -> list[str]:
+    """Intersect a PAT's stored scopes with what its owner may hold NOW.
+
+    Keycloak, not this DB, holds a user's scopes, so the ceiling is derived
+    from the owner's current membership role:
+      * admin: every stored scope;
+      * manager / member: every stored scope except admin-only ones;
+      * viewer: only ``*:read`` scopes;
+      * anything else: nothing.
+    Order and duplicates of the stored list are preserved for stable claims.
+    """
+    role = str(owner_membership_role or "").lower()
+    if role == "admin":
+        allowed = list(scopes)
+    elif role in ("manager", "member"):
+        allowed = [s for s in scopes if not _is_admin_only_scope(s)]
+    elif role == "viewer":
+        allowed = [s for s in scopes if s.endswith(":read")]
+    else:
+        allowed = []
+    return list(dict.fromkeys(allowed))
 
 
 async def _is_org_tenant(db: Any, tenant_id: str, uc_uid: str, settings: Any) -> bool:
