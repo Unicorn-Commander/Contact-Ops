@@ -58,21 +58,34 @@ def require_scopes(ctx: MCPContext, scopes: Iterable[str]) -> None:
         )
 
 
-def require_tenant_access(
-    ctx: MCPContext, target_tenant_id: uuid.UUID
-) -> None:
+def require_import_role_and_scopes(ctx: MCPContext, auto_approve: bool) -> None:
+    """RBAC for the CSV/vCard import tools, shared by MCP and REST.
+
+    STAFF + person:write + person:bulk are always required; auto-approving a
+    high-confidence row (auto_approve=True) additionally requires
+    proposal:auto-apply so the review inbox cannot be bypassed. Raises
+    ToolError, which the REST routes translate to 403.
+    """
+    require_role(ctx, "STAFF")
+    require_scopes(ctx, ("person:write", "person:bulk"))
+    if auto_approve:
+        require_scopes(ctx, ("proposal:auto-apply",))
+
+
+def require_tenant_access(ctx: MCPContext, target_tenant_id: uuid.UUID) -> None:
     """Verify the caller may act on ``target_tenant_id``.
 
-    The caller's own tenant is always allowed. Any other tenant requires
-    the ADMIN role (cross-tenant admin tools are the only sanctioned path).
-    Raises TENANT_MISMATCH otherwise.
+    Canonical cross-tenant rule (CLAUDE.md): the caller's own tenant is always
+    allowed; any other tenant requires the ADMIN role, the only sanctioned
+    cross-tenant path. Raises TENANT_MISMATCH otherwise.
     """
     if target_tenant_id == ctx.tenant_id:
         return
-    current = get_role(ctx.claims)
-    if current != "ADMIN":
+    if get_role(ctx.claims) != "ADMIN":
         raise ToolError(
             TENANT_MISMATCH,
             f"cross-tenant access to {target_tenant_id} requires ADMIN",
             retryable=False,
         )
+
+

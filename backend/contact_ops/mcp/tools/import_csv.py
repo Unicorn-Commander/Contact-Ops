@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from contact_ops.mcp.rbac import require_role, require_scopes
+from contact_ops.mcp.rbac import require_import_role_and_scopes
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import register
 from contact_ops.services.csv_import import CSVImportError, propose_csv_import
@@ -30,8 +30,9 @@ async def propose_csv_records(
     ctx: MCPContext,
     req: ProposeCSVRecordsInput,
 ) -> ImportSummary:
-    require_role(ctx, "STAFF")
-    require_scopes(ctx, ("person:write", "person:bulk"))
+    # CNT56-R3-2: auto_approve needs proposal:auto-apply on the MCP path too,
+    # exactly like the REST route (shared helper in mcp/rbac.py).
+    require_import_role_and_scopes(ctx, req.auto_approve)
     try:
         return await propose_csv_import(
             ctx=ctx,
