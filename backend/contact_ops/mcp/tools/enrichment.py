@@ -32,7 +32,7 @@ from contact_ops.agents.graph_sync.falkordb_client import FalkorDBGraphClient
 from contact_ops.mcp.audit_helper import emit_action_event
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import ToolOutput, register
+from contact_ops.mcp.tools.common import ToolOutput, personal_ids_among, register
 from contact_ops.mcp.tools.data_quality import _LEGAL_SUFFIXES
 from contact_ops.mcp.tools.graph_admin import _tenant_graph
 from contact_ops.models import Email, Organization, Person, PersonOrgRole
@@ -156,7 +156,9 @@ async def infer_orgs_from_email_domains(
     """Group people by corporate email domain and attach them to organizations.
 
     Scans every person in the tenant. PERSONAL and PROSPECT rows are both
-    included; this is the only org-from-domain derivation.
+    included for a human or a service holding contacts:read_personal; any other
+    service caller never sees (names) or links (edges) PERSONAL people. This is
+    the only org-from-domain derivation.
     """
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("org:write",))
@@ -164,6 +166,8 @@ async def infer_orgs_from_email_domains(
     # 1) People in this tenant (RLS-scoped) → id→name. Personal and prospect.
     person_rows = (await ctx.db.execute(select(Person.id, Person.display_name))).all()
     person_name = {row[0]: row[1] for row in person_rows}
+    for hidden_id in await personal_ids_among(ctx, person_name):
+        del person_name[hidden_id]
     if not person_name:
         return InferOrgsOutput(dry_run=req.dry_run, summary={}, plan=[])
 

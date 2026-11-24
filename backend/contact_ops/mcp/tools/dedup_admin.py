@@ -79,8 +79,8 @@ async def _propose_merge(ctx: MCPContext, args: BaseModel) -> ProposeMergeOutput
     require_scopes(ctx, ("person:write", "dedup:propose"))
     data = ProposeMergeInput.model_validate(args)
 
-    person_a = await load_person(ctx, data.person_a_id)
-    person_b = await load_person(ctx, data.person_b_id)
+    person_a = await load_person(ctx, data.person_a_id, for_read=True)
+    person_b = await load_person(ctx, data.person_b_id, for_read=True)
 
     from contact_ops.agents.dedup.hipaa_fence import PersonRef, crosses_hipaa_fence
 

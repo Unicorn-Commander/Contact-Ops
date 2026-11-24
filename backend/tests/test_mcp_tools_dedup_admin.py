@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import text
-from contact_ops.mcp.errors import HIPAA_BLOCKED, ToolError
+from contact_ops.mcp.errors import HIPAA_BLOCKED, PERSON_NOT_FOUND, ToolError
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.dedup_admin import (
     DedupStatusInput,
@@ -46,13 +46,15 @@ async def _seed_person(
     display_name: str = "Test Person",
     given_name: str | None = None,
     family_name: str | None = None,
+    category: str = "PROSPECT",
 ) -> None:
     await db_session.execute(
         text("""
             INSERT INTO persons (id, canonical_owner_tenant_id, merge_status,
                                  display_name, given_name, family_name,
-                                 created_at, updated_at)
-            VALUES (:id, :tid, 'canonical', :name, :gn, :fn, now(), now())
+                                 category, created_at, updated_at)
+            VALUES (:id, :tid, 'canonical', :name, :gn, :fn,
+                    CAST(:cat AS contact_category), now(), now())
         """),
         {
             "id": str(person_id),
@@ -60,6 +62,7 @@ async def _seed_person(
             "name": display_name,
             "gn": given_name or display_name.split()[0] if " " in display_name else display_name,
             "fn": family_name or "",
+            "cat": category,
         },
     )
 
@@ -108,6 +111,24 @@ async def test_propose_merge_hipaa_rejected(db_session, seeded_tenants):
             )
 
     assert exc_info.value.code == HIPAA_BLOCKED
+
+
+async def test_propose_merge_personal_refused_for_service_without_scope(db_session, seeded_tenants):
+    """A service caller without contacts:read_personal is refused on PERSONAL people."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    a_id = uuid.uuid4()
+    b_id = uuid.uuid4()
+    await _seed_person(db_session, a_id, tenant_id, "Alice Smith", category="PERSONAL")
+    await _seed_person(db_session, b_id, tenant_id, "Bob Jones", category="PERSONAL")
+    await db_session.commit()
+
+    ctx = _ctx(db_session, tenant_id=tenant_id)
+    with pytest.raises(ToolError) as exc_info:
+        await _propose_merge(
+            ctx,
+            ProposeMergeInput(person_a_id=a_id, person_b_id=b_id, reason="probe"),
+        )
+    assert exc_info.value.code == PERSON_NOT_FOUND
 
 
 async def test_propose_merge_happy_path(db_session, seeded_tenants):

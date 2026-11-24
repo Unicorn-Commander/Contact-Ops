@@ -24,7 +24,7 @@ from contact_ops.mcp.errors import (
 )
 from contact_ops.mcp.rbac import require_role, require_scopes, require_tenant_access
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import ToolOutput, register
+from contact_ops.mcp.tools.common import ToolOutput, assert_person_readable, register
 from contact_ops.models import (
     AclGrant,
     Organization,
@@ -157,6 +157,7 @@ async def list_acl(ctx: MCPContext, req: ListAclInput) -> ListAclOutput:
         subject = await ctx.db.get(Person, req.subject_id)
         if subject is None or subject.canonical_owner_tenant_id != ctx.tenant_id:
             raise ToolError(SUBJECT_NOT_FOUND, "subject not found")
+        assert_person_readable(ctx, subject)
     else:
         org_subject = await ctx.db.get(Organization, req.subject_id)
         if org_subject is None or org_subject.canonical_owner_tenant_id != ctx.tenant_id:

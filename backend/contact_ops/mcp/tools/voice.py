@@ -29,7 +29,13 @@ from contact_ops.mcp.errors import (
 )
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import ToolOutput, load_person, register
+from contact_ops.mcp.tools.common import (
+    ToolOutput,
+    assert_person_readable,
+    load_person,
+    personal_ids_among,
+    register,
+)
 from contact_ops.models import MediaAsset, Person, Tenant, VoiceSample
 from contact_ops.models.enums import RetentionClass
 from contact_ops.models.voice_consent import VoiceConsent
@@ -437,6 +443,7 @@ async def list_voice_samples(
     person = await ctx.db.get(Person, req.person_id)
     if person is None or person.canonical_owner_tenant_id != ctx.tenant_id:
         raise ToolError(PERSON_NOT_FOUND, "person not in caller's tenant")
+    assert_person_readable(ctx, person)
 
     rows = (
         (
@@ -506,10 +513,13 @@ async def match_speaker(
     )
     above_min = [m for m in raw_matches if m.score >= req.min_score]
     matches: list[dict[str, Any]] = []
+    hidden = await personal_ids_among(ctx, {m.person_id for m in above_min[: req.limit]})
     for m in above_min[: req.limit]:
         person = await ctx.db.get(Person, m.person_id)
         person_summary: dict[str, Any] | None = None
         if person is not None and person.canonical_owner_tenant_id == ctx.tenant_id:
+            if person.id in hidden:
+                continue
             person_summary = {
                 "person_id": str(person.id),
                 "display_name": person.display_name,

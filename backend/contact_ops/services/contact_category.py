@@ -129,6 +129,23 @@ def resolve_category_filter(
     return chosen
 
 
+def readable_category_filter(
+    claims: dict[str, Any] | None,
+    actor_chain: dict[str, Any] | None = None,
+    human_authority: str | None = None,
+) -> ContactCategory | None:
+    """Category predicate for a reader that has no category argument.
+
+    ``None`` means both categories: a human, or a service holding
+    ``contacts:read_personal``. A service without that scope sees PROSPECT only.
+    """
+    if not is_service_principal(claims, actor_chain, human_authority):
+        return None
+    if READ_PERSONAL_SCOPE in _scopes(claims):
+        return None
+    return ContactCategory.PROSPECT
+
+
 def tag_marks_sourced_prospect(tags: list[str] | None) -> bool:
     for tag in tags or []:
         slug = _SPACE_RE.sub("-", tag.strip().lower())

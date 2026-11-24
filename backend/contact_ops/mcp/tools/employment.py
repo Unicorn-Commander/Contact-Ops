@@ -18,7 +18,7 @@ from contact_ops.mcp.errors import (
 )
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import ToolOutput, load_person, register
+from contact_ops.mcp.tools.common import ToolOutput, load_person, read_category_filter, register
 from contact_ops.mcp.tools.orgs import _load_org
 from contact_ops.models import Organization, Person, PersonOrgRole
 from contact_ops.models.enums import EmploymentType, RoleType, SeniorityLevel
@@ -312,11 +312,21 @@ async def list_employments(ctx: MCPContext, req: ListEmploymentsInput) -> ListEm
         raise ToolError(VALIDATION_FAILED, "at least one of person_id or org_id is required")
     stmt = select(PersonOrgRole)
     if req.person_id is not None:
-        await load_person(ctx, req.person_id)
+        await load_person(ctx, req.person_id, for_read=True)
         stmt = stmt.where(PersonOrgRole.person_id == req.person_id)
     if req.org_id is not None:
         await _load_org(ctx, req.org_id)
         stmt = stmt.where(PersonOrgRole.organization_id == req.org_id)
+        visible_category = read_category_filter(ctx)
+        if visible_category is not None:
+            stmt = stmt.where(
+                PersonOrgRole.person_id.in_(
+                    select(Person.id).where(
+                        Person.canonical_owner_tenant_id == ctx.tenant_id,
+                        Person.category == visible_category,
+                    )
+                )
+            )
     if req.active_only:
         stmt = stmt.where(PersonOrgRole.ended_at.is_(None))
     if req.cursor:

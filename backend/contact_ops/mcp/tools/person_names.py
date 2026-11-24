@@ -339,7 +339,7 @@ async def set_primary_person_name(ctx: MCPContext, req: PersonNameIdInput) -> Pe
 async def list_person_names(ctx: MCPContext, req: ListPersonNamesInput) -> ListPersonNamesOutput:
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ["name:read"])
-    await load_person(ctx, req.person_id)
+    await load_person(ctx, req.person_id, for_read=True)
     stmt = select(PersonName).where(PersonName.person_id == req.person_id)
     if req.name_type is not None:
         stmt = stmt.where(PersonName.name_type == NameType(req.name_type))

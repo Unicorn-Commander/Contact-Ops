@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 
 from contact_ops.agents.graph_sync.cypher_queries import (
     DUPLICATES_GRAPH,
@@ -23,9 +23,18 @@ from contact_ops.agents.graph_sync.falkordb_client import (
     TenantGraph,
     graph_name_for_slug,
 )
+from contact_ops.mcp.errors import PERSON_NOT_FOUND, ToolError
 from contact_ops.mcp.registry import MCPContext, get_tool
-from contact_ops.mcp.tools.common import ToolOutput, register
-from contact_ops.models import Tenant
+from contact_ops.mcp.tools.common import (
+    ToolOutput,
+    assert_person_readable,
+    personal_ids_among,
+    read_category_filter,
+    register,
+    uuids_in,
+)
+from contact_ops.models import Person, Tenant
+from contact_ops.models.enums import ContactCategory
 
 
 class ShortestPathInput(BaseModel):
@@ -125,11 +134,35 @@ async def _query(ctx: MCPContext, cypher: str, params: dict[str, Any]) -> GraphQ
         await client.close()
 
 
+async def _assert_anchor_readable(ctx: MCPContext, *person_ids: uuid.UUID) -> None:
+    """Refuse a PERSONAL anchor person to a service without contacts:read_personal."""
+    for person_id in person_ids:
+        person = await ctx.db.get(Person, person_id)
+        if person is None or person.canonical_owner_tenant_id != ctx.tenant_id:
+            raise ToolError(PERSON_NOT_FOUND, "person not found", retryable=False)
+        assert_person_readable(ctx, person)
+
+
+async def _hidden_ids(ctx: MCPContext, rows: list[Any]) -> set[uuid.UUID]:
+    """PERSONAL person ids appearing anywhere in graph rows the caller may not see."""
+    return await personal_ids_among(ctx, uuids_in(rows))
+
+
+async def _fenced_items(ctx: MCPContext, result: GraphQueryResult) -> ItemsOutput:
+    """Drop every row that mentions a hidden PERSONAL person (paths included)."""
+    hidden = await _hidden_ids(ctx, list(result.rows))
+    if not hidden:
+        return _simple_items(result)
+    kept = [row for row in result.rows if not (uuids_in(row) & hidden)]
+    return ItemsOutput(items=[{"row": row} for row in kept], count=len(kept))
+
+
 def _simple_items(result: GraphQueryResult) -> ItemsOutput:
     return ItemsOutput(items=[{"row": row} for row in result.rows], count=len(result.rows))
 
 
 async def shortest_path(ctx: MCPContext, input: ShortestPathInput) -> ItemsOutput:
+    await _assert_anchor_readable(ctx, input.from_person_id, input.to_person_id)
     result = await _query(
         ctx,
         SHORTEST_PATH,
@@ -139,7 +172,7 @@ async def shortest_path(ctx: MCPContext, input: ShortestPathInput) -> ItemsOutpu
             "max_hops": input.max_hops,
         },
     )
-    return _simple_items(result)
+    return await _fenced_items(ctx, result)
 
 
 async def who_knows(ctx: MCPContext, input: WhoKnowsInput) -> ItemsOutput:
@@ -152,10 +185,11 @@ async def who_knows(ctx: MCPContext, input: WhoKnowsInput) -> ItemsOutput:
             "limit": input.limit,
         },
     )
-    return _simple_items(result)
+    return await _fenced_items(ctx, result)
 
 
 async def mutual_connections(ctx: MCPContext, input: MutualConnectionsInput) -> ItemsOutput:
+    await _assert_anchor_readable(ctx, input.person_a_id, input.person_b_id)
     result = await _query(
         ctx,
         MUTUAL_CONNECTIONS,
@@ -165,10 +199,27 @@ async def mutual_connections(ctx: MCPContext, input: MutualConnectionsInput) -> 
             "limit": input.limit,
         },
     )
-    return _simple_items(result)
+    return await _fenced_items(ctx, result)
+
+
+async def _target_is_hidden_person(ctx: MCPContext, target: str) -> bool:
+    """True when ``target`` (id or name) matches a PERSONAL person the caller may not read."""
+    if read_category_filter(ctx) is None:
+        return False
+    rows = await ctx.db.execute(
+        select(Person.id).where(
+            Person.canonical_owner_tenant_id == ctx.tenant_id,
+            Person.category == ContactCategory.PERSONAL,
+            or_(cast(Person.id, String) == target, Person.display_name == target),
+        )
+    )
+    return bool(rows.all())
 
 
 async def suggest_intro(ctx: MCPContext, input: SuggestIntroInput) -> ItemsOutput:
+    await _assert_anchor_readable(ctx, input.from_person_id)
+    if await _target_is_hidden_person(ctx, input.to_topic_or_org):
+        return ItemsOutput(items=[], count=0)  # same answer as a target nobody knows
     result = await _query(
         ctx,
         SUGGEST_INTRO,
@@ -179,7 +230,7 @@ async def suggest_intro(ctx: MCPContext, input: SuggestIntroInput) -> ItemsOutpu
             "limit": input.limit,
         },
     )
-    return _simple_items(result)
+    return await _fenced_items(ctx, result)
 
 
 async def find_clusters(ctx: MCPContext, input: FindClustersInput) -> ItemsOutput:
@@ -197,6 +248,7 @@ async def find_clusters(ctx: MCPContext, input: FindClustersInput) -> ItemsOutpu
 
 
 async def extract_ego_graph(ctx: MCPContext, input: ExtractEgoGraphInput) -> EgoGraphOutput:
+    await _assert_anchor_readable(ctx, input.person_id)
     result = await _query(
         ctx,
         EGO_GRAPH,
@@ -204,8 +256,11 @@ async def extract_ego_graph(ctx: MCPContext, input: ExtractEgoGraphInput) -> Ego
     )
     nodes: dict[str, GraphNode] = {}
     links: list[GraphLink] = []
+    hidden = {str(i) for i in await _hidden_ids(ctx, list(result.rows))}
     for row in result.rows:
         if len(row) < 8:
+            continue
+        if str(row[0]) in hidden:
             continue
         (
             source_id,
@@ -231,6 +286,8 @@ async def extract_ego_graph(ctx: MCPContext, input: ExtractEgoGraphInput) -> Ego
         if not _is_present(target_id):
             continue
         target_key = str(target_id)
+        if target_key in hidden:
+            continue
         nodes[target_key] = GraphNode(
             id=target_key,
             name=str(target_name or target_id),
@@ -277,8 +334,11 @@ async def graph_overview(ctx: MCPContext, input: GraphOverviewInput) -> EgoGraph
     result = await _query(ctx, GRAPH_OVERVIEW, {"limit": input.limit})
     nodes: dict[str, GraphNode] = {}
     links: list[GraphLink] = []
+    hidden = {str(i) for i in await _hidden_ids(ctx, list(result.rows))}
     for row in result.rows:
         if len(row) < 8:
+            continue
+        if str(row[0]) in hidden:
             continue
         (
             source_id,
@@ -304,6 +364,8 @@ async def graph_overview(ctx: MCPContext, input: GraphOverviewInput) -> EgoGraph
         if not _is_present(target_id):
             continue
         target_key = str(target_id)
+        if target_key in hidden:
+            continue
         nodes[target_key] = GraphNode(
             id=target_key,
             name=str(target_name or target_id),
@@ -329,6 +391,7 @@ async def graph_overview(ctx: MCPContext, input: GraphOverviewInput) -> EgoGraph
 
 
 async def find_path_through_topic(ctx: MCPContext, input: FindPathThroughTopicInput) -> ItemsOutput:
+    await _assert_anchor_readable(ctx, input.person_id)
     result = await _query(
         ctx,
         PATH_THROUGH_TOPIC,
@@ -339,16 +402,17 @@ async def find_path_through_topic(ctx: MCPContext, input: FindPathThroughTopicIn
             "limit": input.limit,
         },
     )
-    return _simple_items(result)
+    return await _fenced_items(ctx, result)
 
 
 async def find_duplicates_graph(ctx: MCPContext, input: FindDuplicatesGraphInput) -> ItemsOutput:
+    await _assert_anchor_readable(ctx, input.person_id)
     result = await _query(
         ctx,
         DUPLICATES_GRAPH,
         {"person_id": str(input.person_id), "limit": input.limit},
     )
-    return _simple_items(result)
+    return await _fenced_items(ctx, result)
 
 
 def _first_label(labels: Any) -> str:

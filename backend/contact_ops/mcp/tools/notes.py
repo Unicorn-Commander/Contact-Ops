@@ -9,11 +9,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 
-from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
+from contact_ops.mcp.errors import PERSON_NOT_FOUND, VALIDATION_FAILED, ToolError
 from contact_ops.mcp.idempotency import check_or_register, store_result
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import register, stable_hash
+from contact_ops.mcp.tools.common import personal_ids_among, register, stable_hash
 from contact_ops.models.note import Note
 
 NOTE_NOT_FOUND = "NOTE_NOT_FOUND"
@@ -74,6 +74,8 @@ async def list_notes(ctx: MCPContext, req: ListNotesInput) -> ListNotesOutput:
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ("notes:read",))
     target_id = _resolve_target_id(ctx, req.target_type, req.target_id)
+    if req.target_type == "person":
+        await _assert_person_target_readable(ctx, target_id)
     result = await ctx.db.execute(
         select(Note)
         .where(
@@ -140,6 +142,15 @@ async def delete_note(ctx: MCPContext, req: DeleteNoteInput) -> DeleteNoteOutput
         delete(Note).where(Note.tenant_id == ctx.tenant_id, Note.id == req.note_id)
     )
     return DeleteNoteOutput(note_id=req.note_id, deleted=True)
+
+
+async def _assert_person_target_readable(ctx: MCPContext, target_id: str) -> None:
+    try:
+        person_id = uuid.UUID(target_id)
+    except ValueError:
+        return
+    if await personal_ids_among(ctx, [person_id]):
+        raise ToolError(PERSON_NOT_FOUND, "person not found", retryable=False)
 
 
 def _resolve_target_id(ctx: MCPContext, target_type: TargetType, target_id: str | None) -> str:
