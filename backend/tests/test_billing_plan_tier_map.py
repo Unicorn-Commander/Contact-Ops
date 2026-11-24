@@ -112,6 +112,11 @@ _TEST_ADMIN_DSN = "${CONTACT_OPS_DATABASE_URL}"
 _FIXED_EVENT_ID = uuid.UUID("22222222-2222-2222-2222-222222222222")
 
 
+async def _no_prune(session) -> int:
+    """Stand-in for the capped dedupe prune (covered against the real DB)."""
+    return 0
+
+
 def _change(tenant_id, before: str, after: str):
     """A PlanTierChange as set_tenant_plan_tier would return it."""
     from contact_ops.billing.plan_admin import PlanTierChange
@@ -539,6 +544,7 @@ async def test_webhook_duplicate_event_is_noop(monkeypatch):
     monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
     monkeypatch.setattr(wh, "_write_plan_tier_in_session", _fake_write)
     monkeypatch.setattr(wh, "_admin_session", lambda settings: _FakeSession())
+    monkeypatch.setattr(wh, "_prune_lago_events", _no_prune)
 
     # First delivery: claim succeeds, event is processed.
     resp1 = await wh.lago_webhook(
@@ -653,6 +659,7 @@ async def test_webhook_activation_dispatches_expected_tier(monkeypatch):
     monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
     monkeypatch.setattr(wh, "_write_plan_tier_in_session", _fake_write)
     monkeypatch.setattr(wh, "_admin_session", lambda settings: _FakeSession())
+    monkeypatch.setattr(wh, "_prune_lago_events", _no_prune)
 
     tenant_id = "11111111-1111-1111-1111-111111111111"
     body = {
@@ -693,6 +700,7 @@ async def test_webhook_noop_change_reports_noop(monkeypatch):
     monkeypatch.setattr(wh, "_claim_lago_event", _claim)
     monkeypatch.setattr(wh, "_write_plan_tier_in_session", _write)
     monkeypatch.setattr(wh, "_admin_session", lambda settings: _NullSession())
+    monkeypatch.setattr(wh, "_prune_lago_events", _no_prune)
 
     body = {
         "id": "evt_noop",
@@ -807,6 +815,7 @@ def _wire_failure(monkeypatch, *, claim_exc=None, write_exc=None):
     monkeypatch.setattr(wh, "_claim_lago_event", _claim)
     monkeypatch.setattr(wh, "_write_plan_tier_in_session", _write)
     monkeypatch.setattr(wh, "_admin_session", lambda settings: _NullSession())
+    monkeypatch.setattr(wh, "_prune_lago_events", _no_prune)
     return wh, rec
 
 

@@ -381,16 +381,25 @@ def _lago_event_key(body: dict[str, Any], raw_body: bytes) -> str:
 # window is bounded, so a key seen more than 24h ago is safe to re-process if
 # it somehow reappears (e.g. after a restore). This also bounds table growth.
 _LAGO_DEDUPE_TTL_SECONDS = 24 * 60 * 60
-# Prune rows older than this on every write to keep the table bounded.
+# Rows older than this are pruned to keep the table bounded.
 _LAGO_DEDUPE_PRUNE_SECONDS = 7 * 24 * 60 * 60
+# CNT57-R5-5: at most this many expired rows are pruned per applied delivery.
+# Each delivery adds at most ONE row, so a cap of 100 always outpaces inflow
+# and the table converges to "only the last 7 days"; the cap bounds the
+# webhook's DELETE to a small, index-ordered (first_seen) batch whatever the
+# backlog, so a large one (for example after a long outage or a restore) never
+# turns one delivery into an unbounded delete. Lago subscription events are
+# rare (a few per tenant per billing cycle), so this inline, capped prune
+# replaces a new periodic job and its deploy surface.
+_LAGO_DEDUPE_PRUNE_LIMIT = 100
 
 
 async def _claim_lago_event(session: Any, event_key: str) -> bool:
     """Attempt to claim a Lago event key. Returns True if first-seen.
 
     CNT57-R2-4: a key whose existing row is older than 24h is treated as new
-    (the ON CONFLICT UPDATE refreshes first_seen). Rows older than 7 days are
-    pruned on every write to bound table growth.
+    (the ON CONFLICT UPDATE refreshes first_seen). Pruning is separate
+    (:func:`_prune_lago_events`, CNT57-R5-5) so the claim is one statement.
 
     Uses INSERT ... ON CONFLICT DO UPDATE; the row is inserted if the key is
     new, or its first_seen is refreshed if the existing row is stale. A fresh
@@ -407,16 +416,27 @@ async def _claim_lago_event(session: Any, event_key: str) -> bool:
         ),
         {"k": event_key, "ttl": _LAGO_DEDUPE_TTL_SECONDS},
     )
-    inserted = result.rowcount > 0  # type: ignore[union-attr]
-    # Opportunistic prune: remove rows older than 7 days (CNT57-R2-4).
-    await session.execute(
+    return result.first() is not None
+
+
+async def _prune_lago_events(session: Any) -> int:
+    """Delete up to :data:`_LAGO_DEDUPE_PRUNE_LIMIT` rows older than 7 days.
+
+    CNT57-R5-5: capped (see the constant for why) and ``SKIP LOCKED`` so two
+    concurrent deliveries never wait on each other's prune. Runs only after an
+    applied (or noop) claim, inside the same admin transaction, never on a
+    duplicate, ignored or failed delivery. Returns the number of rows removed.
+    """
+    result = await session.execute(
         text(
-            "DELETE FROM lago_webhook_events "
-            "WHERE first_seen < now() - make_interval(secs => :prune)"
+            "DELETE FROM lago_webhook_events WHERE event_key IN ("
+            "SELECT event_key FROM lago_webhook_events "
+            "WHERE first_seen < now() - make_interval(secs => :prune) "
+            "ORDER BY first_seen LIMIT :lim FOR UPDATE SKIP LOCKED)"
         ),
-        {"prune": _LAGO_DEDUPE_PRUNE_SECONDS},
+        {"prune": _LAGO_DEDUPE_PRUNE_SECONDS, "lim": _LAGO_DEDUPE_PRUNE_LIMIT},
     )
-    return inserted
+    return int(result.rowcount or 0)
 
 
 class _AdminDsnMissing(RuntimeError):
@@ -625,6 +645,7 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
                     plan_code=plan_code,
                 )
                 if change is not None:
+                    await _prune_lago_events(session)
                     await session.commit()
                 else:
                     await session.rollback()

@@ -313,32 +313,68 @@ async def test_dedupe_stale_key_is_refreshed(db_session: AsyncSession):
     assert (datetime.now(timezone.utc) - first_seen).total_seconds() < 60
 
 
+async def _age_rows(session: AsyncSession, n: int, prefix: str) -> None:
+    await session.execute(
+        text(
+            "INSERT INTO lago_webhook_events (event_key, first_seen) "
+            "SELECT :p || lpad(g::text, 64 - length(:p), '0'), "
+            "now() - interval '8 days' - make_interval(secs => g) "
+            "FROM generate_series(1, :n) g"
+        ),
+        {"p": prefix, "n": n},
+    )
+
+
 @pytest.mark.asyncio
-async def test_dedupe_prunes_rows_older_than_7d(db_session: AsyncSession):
-    """CNT57-R2-4: rows older than 7 days are pruned on write."""
+async def test_dedupe_claim_does_not_prune(db_session: AsyncSession):
+    """CNT57-R5-5: the claim is one INSERT; it never deletes expired rows."""
     from contact_ops.api.webhooks import _claim_lago_event
 
     await db_session.execute(text("DELETE FROM lago_webhook_events"))
-    old_key = "d" * 64
+    await _age_rows(db_session, 3, "f")
+    assert await _claim_lago_event(db_session, "e" * 64) is True
+    assert await _dedupe_row_count(db_session) == 4
+
+
+@pytest.mark.asyncio
+async def test_dedupe_prune_removes_only_rows_older_than_7d(db_session: AsyncSession):
+    """CNT57-R2-4 / R5-5: expired rows go, recent rows stay."""
+    from contact_ops.api.webhooks import _claim_lago_event, _prune_lago_events
+
+    await db_session.execute(text("DELETE FROM lago_webhook_events"))
+    await _age_rows(db_session, 1, "d")
     new_key = "e" * 64
-
-    # Insert an old row and age it past 7 days.
-    await db_session.execute(
-        text(
-            "INSERT INTO lago_webhook_events (event_key, first_seen) "
-            "VALUES (:k, now() - interval '8 days')"
-        ),
-        {"k": old_key},
-    )
-    assert await _dedupe_row_count(db_session) == 1
-
-    # A new write should prune the old row.
     assert await _claim_lago_event(db_session, new_key) is True
 
-    # The old row is gone; the new row remains.
+    assert await _prune_lago_events(db_session) == 1
     assert await _dedupe_row_count(db_session) == 1
-    assert await _dedupe_first_seen(db_session, old_key) is None
     assert await _dedupe_first_seen(db_session, new_key) is not None
+
+
+@pytest.mark.asyncio
+async def test_dedupe_prune_is_capped_oldest_first(db_session: AsyncSession):
+    """CNT57-R5-5: one prune deletes at most the cap, oldest rows first."""
+    from contact_ops.api.webhooks import _LAGO_DEDUPE_PRUNE_LIMIT, _prune_lago_events
+
+    await db_session.execute(text("DELETE FROM lago_webhook_events"))
+    backlog = _LAGO_DEDUPE_PRUNE_LIMIT + 50
+    await _age_rows(db_session, backlog, "a")
+
+    assert await _prune_lago_events(db_session) == _LAGO_DEDUPE_PRUNE_LIMIT
+    assert await _dedupe_row_count(db_session) == 50
+    # generate_series g = 1 is the newest aged row (smallest extra offset), so
+    # the survivors are g = 1..50: the oldest rows were removed first.
+    youngest = await db_session.scalar(
+        text("SELECT max(first_seen) FROM lago_webhook_events")
+    )
+    oldest_left = await db_session.scalar(
+        text("SELECT min(first_seen) FROM lago_webhook_events")
+    )
+    assert youngest is not None and oldest_left is not None
+    assert (youngest - oldest_left).total_seconds() == pytest.approx(49, abs=1)
+
+    assert await _prune_lago_events(db_session) == 50
+    assert await _dedupe_row_count(db_session) == 0
 
 
 # --- Migration 0062 upgrade/downgrade (CNT57-R2-5) ---------------------------
