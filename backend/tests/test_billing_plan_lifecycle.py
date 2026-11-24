@@ -377,32 +377,21 @@ async def test_migration_0062_upgrade_creates_table_with_first_seen(db_session: 
 
 
 @pytest.mark.asyncio
-async def test_migration_0062_grants_to_contact_ops_app(db_session: AsyncSession):
-    """CNT57-R2-5: contact_ops_app has INSERT, SELECT, DELETE on the table."""
-    has_insert = (
-        await db_session.execute(
-            text(
-                "SELECT has_table_privilege('contact_ops_app', "
-                "'lago_webhook_events', 'INSERT')"
+async def test_migration_0062_runtime_role_has_no_privilege(db_session: AsyncSession):
+    """CNT57-R5-2: only the admin role touches lago_webhook_events.
+
+    The claim (INSERT ... ON CONFLICT DO UPDATE) and the prune (DELETE) run on
+    the admin engine, so contact_ops_app holds no privilege at all, including
+    the ones 0017's default privileges would otherwise grant.
+    """
+    for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+        held = (
+            await db_session.execute(
+                text(
+                    "SELECT has_table_privilege('contact_ops_app', "
+                    "'lago_webhook_events', :p)"
+                ),
+                {"p": priv},
             )
-        )
-    ).scalar()
-    has_select = (
-        await db_session.execute(
-            text(
-                "SELECT has_table_privilege('contact_ops_app', "
-                "'lago_webhook_events', 'SELECT')"
-            )
-        )
-    ).scalar()
-    has_delete = (
-        await db_session.execute(
-            text(
-                "SELECT has_table_privilege('contact_ops_app', "
-                "'lago_webhook_events', 'DELETE')"
-            )
-        )
-    ).scalar()
-    assert has_insert is True
-    assert has_select is True
-    assert has_delete is True
+        ).scalar()
+        assert held is False, priv

@@ -20,7 +20,9 @@ every write; the ``first_seen`` index makes that prune a fast range scan.
 
 No tenant column: the event id is globally unique in Lago and the dedup is a
 platform-level nonce store (same pattern as ``provisioning_jti`` and
-``voice_consent_jti_used``), so no RLS is needed.
+``voice_consent_jti_used``), so no RLS is needed. Unlike those, it is written
+only by the admin role (CNT57-R5-2), so the runtime ``contact_ops_app`` role
+holds no privilege on it.
 
 Downgrade drops the table.
 """
@@ -48,10 +50,13 @@ def upgrade() -> None:
         "CREATE INDEX IF NOT EXISTS lago_webhook_events_first_seen_idx "
         "ON lago_webhook_events (first_seen)"
     )
+    # CNT57-R5-2: only the admin (BYPASSRLS migration) role touches this table;
+    # the webhook claims, and prunes, on the admin engine in the same
+    # transaction as the plan-tier write. The runtime role needs nothing, so it
+    # gets nothing: the explicit REVOKE also undoes the SELECT/INSERT/UPDATE/
+    # DELETE that 0017's ALTER DEFAULT PRIVILEGES grants on every new table.
     op.execute("REVOKE ALL ON lago_webhook_events FROM PUBLIC")
-    op.execute(
-        "GRANT SELECT, INSERT, DELETE ON lago_webhook_events TO contact_ops_app"
-    )
+    op.execute("REVOKE ALL ON lago_webhook_events FROM contact_ops_app")
 
 
 def downgrade() -> None:
