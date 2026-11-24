@@ -1,0 +1,243 @@
+"""CNT57-R5-1: the Lago webhook writes plan tiers through the ADMIN engine.
+
+These tests run the real webhook handler against the real test database with
+the RUNTIME session factory forced onto the non-bypass ``contact_ops_app`` role
+(NOBYPASSRLS, no ``app.tenant_id`` GUC), which is what production runs as. They
+do NOT inject the BYPASSRLS ``db_session``: the handler opens its own
+connections, so the tenant row and the effects are really committed and
+cleaned up afterwards.
+
+Before the fix the dedupe claim and the tier write ran in the runtime session.
+Under the app role the ``tenants`` row is invisible, so the write reported
+"tenant not found", the claim was kept, the response said "applied" and the
+plan tier never changed: a lost entitlement that looked like success.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+_SECRET = "role-test-secret"  # noqa: S105 - obvious test fixture value
+
+
+class _Request:
+    """Minimal stand-in for a Starlette Request (headers + json() + body())."""
+
+    def __init__(self, body: dict[str, Any]) -> None:
+        self.headers = {"X-Lago-Signature": _SECRET}
+        self._raw = json.dumps(body).encode("utf-8")
+
+    async def json(self) -> Any:
+        return json.loads(self._raw)
+
+    async def body(self) -> bytes:
+        return self._raw
+
+
+def _settings(admin_dsn: str) -> Any:
+    class _S:
+        LAGO_WEBHOOK_STATIC_SECRET = _SECRET
+        LAGO_WEBHOOK_PUBLIC_KEY = ""
+        LAGO_API_URL = ""
+        MIGRATION_DATABASE_URL = admin_dsn
+
+    return _S()
+
+
+def _event(event_id: str, tenant_id: uuid.UUID | str) -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "webhook_type": "subscription.created",
+        "subscription": {
+            "external_customer_id": str(tenant_id),
+            "plan_code": "professional",
+        },
+    }
+
+
+def _key(body: dict[str, Any]) -> str:
+    from contact_ops.api.webhooks import _lago_event_key
+
+    return _lago_event_key(body, json.dumps(body).encode("utf-8"))
+
+
+@pytest_asyncio.fixture
+async def app_role_maker(
+    postgres_container: str,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+    """A session factory whose every connection runs as ``contact_ops_app``."""
+    engine = create_async_engine(postgres_container, poolclass=NullPool)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
+        cur = dbapi_conn.cursor()
+        cur.execute("SET ROLE contact_ops_app")
+        cur.close()
+
+    try:
+        yield async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def committed_tenant(db_engine: Any) -> AsyncGenerator[dict[str, Any], None]:
+    """A really-committed free tenant plus a list of dedupe keys to clean up."""
+    tid = uuid.uuid4()
+    slug = f"lago-role-{tid.hex[:12]}"
+    async with db_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO tenants (id, slug, kind, display_name, owner_user_id, "
+                "hipaa_mode, qdrant_namespace, garage_bucket_prefix, plan_tier) "
+                "VALUES (:id, :slug, 'brand', 'Lago Role Tenant', :id, false, "
+                ":slug, :slug, 'free')"
+            ),
+            {"id": tid, "slug": slug},
+        )
+    state: dict[str, Any] = {"tenant_id": tid, "keys": []}
+    try:
+        yield state
+    finally:
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM lago_webhook_events WHERE event_key = ANY(:k)"),
+                {"k": state["keys"]},
+            )
+            await conn.execute(
+                text("DELETE FROM action_event WHERE tenant_id = :t"), {"t": tid}
+            )
+            await conn.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": tid})
+
+
+async def _tier(db_engine: Any, tenant_id: uuid.UUID) -> str | None:
+    async with db_engine.connect() as conn:
+        return await conn.scalar(
+            text("SELECT plan_tier FROM tenants WHERE id = :t"), {"t": tenant_id}
+        )
+
+
+async def _tier_events(db_engine: Any, tenant_id: uuid.UUID) -> int:
+    async with db_engine.connect() as conn:
+        return int(
+            await conn.scalar(
+                text(
+                    "SELECT count(*) FROM action_event WHERE tenant_id = :t "
+                    "AND event_type = 'tenant.plan_tier_change'"
+                ),
+                {"t": tenant_id},
+            )
+            or 0
+        )
+
+
+async def _claims(db_engine: Any, key: str) -> int:
+    async with db_engine.connect() as conn:
+        return int(
+            await conn.scalar(
+                text("SELECT count(*) FROM lago_webhook_events WHERE event_key = :k"),
+                {"k": key},
+            )
+            or 0
+        )
+
+
+def _force_runtime_role(monkeypatch: pytest.MonkeyPatch, maker: Any) -> None:
+    """Point every runtime session factory the handler could reach at the app role."""
+    import contact_ops.api.webhooks as wh
+    import contact_ops.core.database as db
+
+    monkeypatch.setattr(db, "async_session_maker", maker)
+    monkeypatch.setattr(wh, "async_session_maker", maker, raising=False)
+
+
+@pytest.mark.asyncio
+async def test_runtime_app_role_cannot_see_the_tenant_row(
+    app_role_maker: Any, committed_tenant: dict[str, Any], db_engine: Any
+) -> None:
+    """Why the admin engine is required: under the app role the write cannot land."""
+    from contact_ops.billing.plan_admin import PlanTierError, set_tenant_plan_tier
+
+    tid = committed_tenant["tenant_id"]
+    async with app_role_maker() as session:
+        with pytest.raises(PlanTierError, match="not found"):
+            await set_tenant_plan_tier(
+                tenant_id=tid,
+                new_tier="pro",
+                settings=_settings(""),  # type: ignore[arg-type]
+                actor="lago_webhook",
+                reason="role probe",
+                source="lago_webhook",
+                session=session,
+            )
+        await session.rollback()
+    assert await _tier(db_engine, tid) == "free"
+
+
+@pytest.mark.asyncio
+async def test_webhook_changes_tier_with_non_bypass_runtime_role(
+    monkeypatch: pytest.MonkeyPatch,
+    app_role_maker: Any,
+    committed_tenant: dict[str, Any],
+    db_engine: Any,
+    postgres_container: str,
+) -> None:
+    """The tier really changes, is audited once, and a redelivery is a no-op."""
+    import contact_ops.api.webhooks as wh
+
+    _force_runtime_role(monkeypatch, app_role_maker)
+    monkeypatch.setattr(wh, "get_settings", lambda: _settings(postgres_container))
+
+    tid = committed_tenant["tenant_id"]
+    body = _event(f"evt_role_{uuid.uuid4().hex}", tid)
+    committed_tenant["keys"].append(_key(body))
+
+    resp = await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
+    assert resp["status"] == "applied"
+    assert await _tier(db_engine, tid) == "pro"
+    assert await _tier_events(db_engine, tid) == 1
+    assert await _claims(db_engine, _key(body)) == 1
+
+    again = await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
+    assert again["status"] == "duplicate"
+    assert await _tier(db_engine, tid) == "pro"
+    assert await _tier_events(db_engine, tid) == 1
+
+
+@pytest.mark.asyncio
+async def test_webhook_unknown_tenant_is_ignored_and_keeps_no_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    app_role_maker: Any,
+    committed_tenant: dict[str, Any],
+    db_engine: Any,
+    postgres_container: str,
+) -> None:
+    """Unknown tenant: "ignored", no tier event, and NO claim kept (intended).
+
+    Like every other unactionable delivery, an unknown tenant writes no dedupe
+    row: nothing was applied, so there is nothing to protect from a replay, and
+    a resend after the tenant exists (for example after a restore) still lands.
+    """
+    import contact_ops.api.webhooks as wh
+
+    _force_runtime_role(monkeypatch, app_role_maker)
+    monkeypatch.setattr(wh, "get_settings", lambda: _settings(postgres_container))
+
+    ghost = uuid.uuid4()
+    body = _event(f"evt_ghost_{uuid.uuid4().hex}", ghost)
+    committed_tenant["keys"].append(_key(body))
+
+    resp = await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
+    assert resp["status"] == "ignored"
+    assert resp["reason"] == "unknown tenant"
+    assert await _claims(db_engine, _key(body)) == 0
+    assert await _tier_events(db_engine, ghost) == 0

@@ -107,6 +107,8 @@ class _FakeRequest:
 # A test webhook secret. Built from a variable (not a literal assigned to a
 # secret-named target) so bandit's hardcoded-secret rule does not flag it.
 _TEST_WH_SECRET = "s3cr3t"  # noqa: S105 — obvious test fixture value
+# A fictional admin DSN: only its presence matters, it is never connected to.
+_TEST_ADMIN_DSN = "${CONTACT_OPS_DATABASE_URL}"
 
 
 @pytest.fixture(scope="module")
@@ -167,22 +169,28 @@ def _fake_settings(
     static_secret: str = "",
     public_key: str = "",
     api_url: str = "",
+    admin_dsn: str = "",
 ):
     """Return a stand-in Settings exposing the Lago webhook auth knobs.
 
     ``static_secret`` populates LAGO_WEBHOOK_STATIC_SECRET (opt-in proxy path);
     ``public_key`` populates LAGO_WEBHOOK_PUBLIC_KEY (default JWT path); ``api_url``
-    populates LAGO_API_URL (fetch path — unused in these no-network tests).
+    populates LAGO_API_URL (fetch path — unused in these no-network tests);
+    ``admin_dsn`` populates MIGRATION_DATABASE_URL (the admin engine the
+    webhook writes through; never connected to here, ``_admin_session`` is
+    monkeypatched).
     """
 
     class _S:
         LAGO_WEBHOOK_STATIC_SECRET = ""
         LAGO_WEBHOOK_PUBLIC_KEY = ""
         LAGO_API_URL = ""
+        MIGRATION_DATABASE_URL = ""
 
     _S.LAGO_WEBHOOK_STATIC_SECRET = static_secret
     _S.LAGO_WEBHOOK_PUBLIC_KEY = public_key
     _S.LAGO_API_URL = api_url
+    _S.MIGRATION_DATABASE_URL = admin_dsn
     return _S()
 
 
@@ -508,14 +516,14 @@ async def test_webhook_duplicate_event_is_noop(monkeypatch):
         async def rollback(self):
             pass
 
-    class _FakeFactory:
-        def __call__(self):
-            return _FakeSession()
-
-    monkeypatch.setattr(wh, "get_settings", lambda: _fake_settings(static_secret=_TEST_WH_SECRET))
+    monkeypatch.setattr(
+        wh,
+        "get_settings",
+        lambda: _fake_settings(static_secret=_TEST_WH_SECRET, admin_dsn=_TEST_ADMIN_DSN),
+    )
     monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
     monkeypatch.setattr(wh, "_write_plan_tier_in_session", _fake_write)
-    monkeypatch.setattr(wh, "async_session_maker", _FakeFactory())
+    monkeypatch.setattr(wh, "_admin_session", lambda settings: _FakeSession())
 
     # First delivery: claim succeeds, event is processed.
     resp1 = await wh.lago_webhook(
@@ -622,14 +630,14 @@ async def test_webhook_activation_dispatches_expected_tier(monkeypatch):
         async def rollback(self):
             pass
 
-    class _FakeFactory:
-        def __call__(self):
-            return _FakeSession()
-
-    monkeypatch.setattr(wh, "get_settings", lambda: _fake_settings(static_secret=_TEST_WH_SECRET))
+    monkeypatch.setattr(
+        wh,
+        "get_settings",
+        lambda: _fake_settings(static_secret=_TEST_WH_SECRET, admin_dsn=_TEST_ADMIN_DSN),
+    )
     monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
     monkeypatch.setattr(wh, "_write_plan_tier_in_session", _fake_write)
-    monkeypatch.setattr(wh, "async_session_maker", _FakeFactory())
+    monkeypatch.setattr(wh, "_admin_session", lambda settings: _FakeSession())
 
     tenant_id = "11111111-1111-1111-1111-111111111111"
     body = {
@@ -645,6 +653,41 @@ async def test_webhook_activation_dispatches_expected_tier(monkeypatch):
     assert resp["status"] == "applied"
     assert calls["new_tier"] == "pro"
     assert str(calls["tenant_id"]) == tenant_id
+
+
+@pytest.mark.asyncio
+async def test_webhook_missing_admin_dsn_refuses_503_and_keeps_no_claim(monkeypatch):
+    """CNT57-R5-1: no admin DSN -> 503 before any claim, never the app role."""
+    from fastapi import HTTPException
+
+    import contact_ops.api.webhooks as wh
+
+    touched = {"claim": 0, "session": 0}
+
+    async def _fake_claim(session, event_key: str) -> bool:  # pragma: no cover
+        touched["claim"] += 1
+        return True
+
+    def _fake_admin_session(settings):  # pragma: no cover
+        touched["session"] += 1
+        raise AssertionError("no session may open without an admin DSN")
+
+    monkeypatch.setattr(wh, "get_settings", lambda: _fake_settings(static_secret=_TEST_WH_SECRET))
+    monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
+    monkeypatch.setattr(wh, "_admin_session", _fake_admin_session)
+
+    body = {
+        "id": "evt_no_admin",
+        "webhook_type": "subscription.created",
+        "subscription": {
+            "external_customer_id": "11111111-1111-1111-1111-111111111111",
+            "plan_code": "professional",
+        },
+    }
+    with pytest.raises(HTTPException) as ei:
+        await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, body))
+    assert ei.value.status_code == 503
+    assert touched == {"claim": 0, "session": 0}
 
 
 @pytest.mark.asyncio

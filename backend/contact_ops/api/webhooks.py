@@ -41,11 +41,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -54,11 +56,16 @@ from fastapi import APIRouter, HTTPException, Request, status
 from jose import jwt as jose_jwt
 from jose.exceptions import JWTError
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from contact_ops.billing.catalog import DEFAULT_TIER, tier_for_lago_plan_code
-from contact_ops.billing.plan_admin import PlanTierError, set_tenant_plan_tier
+from contact_ops.billing.plan_admin import (
+    PlanTierError,
+    _admin_async_url,
+    set_tenant_plan_tier,
+)
 from contact_ops.core.config import get_settings
-from contact_ops.core.database import async_session_maker
 
 logger = structlog.get_logger(__name__)
 
@@ -404,6 +411,41 @@ async def _claim_lago_event(session: Any, event_key: str) -> bool:
     return inserted
 
 
+class _AdminDsnMissing(RuntimeError):
+    """No admin (BYPASSRLS) DSN is configured, so no plan write is possible."""
+
+
+@contextlib.asynccontextmanager
+async def _admin_session(settings: Any) -> AsyncIterator[AsyncSession]:
+    """Open ONE session on the admin (BYPASSRLS) ``MIGRATION_DATABASE_URL``.
+
+    CNT57-R5-1: the dedupe claim and the plan-tier write MUST run on the admin
+    engine, in the same transaction. The runtime ``contact_ops_app`` role is
+    NOBYPASSRLS and a webhook carries no ``app.tenant_id`` GUC, so under it the
+    ``tenants`` row is invisible: the write would report "tenant not found" and
+    the entitlement would be silently lost while the claim was kept. See
+    :mod:`contact_ops.billing.plan_admin` for why plan writes never use the app
+    role. Raises :class:`_AdminDsnMissing` when no admin DSN is configured; the
+    caller refuses rather than falling back to the app role.
+
+    The engine is per-delivery with ``NullPool`` (the same short-lived engine
+    :func:`set_tenant_plan_tier` opens): Lago subscription events are rare, and
+    a long-lived pool of superuser connections would sit idle.
+    """
+    admin_url = _admin_async_url(settings)
+    if not admin_url:
+        raise _AdminDsnMissing
+    engine = create_async_engine(admin_url, poolclass=NullPool)
+    try:
+        maker = async_sessionmaker(
+            bind=engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with maker() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
 async def _write_plan_tier_in_session(
     session: Any,
     *,
@@ -413,17 +455,15 @@ async def _write_plan_tier_in_session(
     webhook_type: str,
     plan_code: str | None,
 ) -> bool:
-    """Write the plan tier change inside the caller's open session.
+    """Write the plan tier change inside the caller's open admin session.
 
     CNT57-R2-1: this runs in the SAME transaction as the dedupe claim so the
     claim and the entitlement change commit atomically. If the tier write fails
     the transaction rolls back, including the claim, so the event is not marked
     as seen and the next delivery is not lost.
 
-    Returns True when the claim should be kept (actionable change written, or
-    unknown tenant which is a benign no-op that should not be retried), False
-    when the claim should be rolled back (the change failed and the event
-    should be retried on the next delivery).
+    Returns True when the change was written (commit the claim with it), False
+    for an unknown tenant (the caller rolls back, so no claim is kept).
     """
     try:
         await set_tenant_plan_tier(
@@ -439,14 +479,12 @@ async def _write_plan_tier_in_session(
     except PlanTierError as exc:
         msg = str(exc)
         if "not found" in msg:
-            # Unknown tenant: benign no-op. Keep the claim so Lago does not
-            # retry an event we cannot act on.
             logger.warning(
                 "lago_webhook_unknown_tenant",
                 webhook_type=webhook_type,
                 tenant_id=str(tenant_id),
             )
-            return True
+            return False
         logger.error("lago_webhook_write_unavailable", error=msg)
         raise
 
@@ -524,23 +562,34 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
         )
         return {"status": "ignored", "reason": "missing/invalid external_customer_id"}
 
-    # Dedupe + tier write in ONE transaction (CNT57-R2-1): the claim and the
-    # entitlement change commit atomically, so a failure in the tier write
-    # rolls back the claim and the next delivery is not lost. A duplicate
-    # delivery (claim already present) is acked as a no-op so Lago does not
-    # retry. If the DB is unavailable we fail CLOSED (503) so Lago retries
-    # rather than skipping the dedup guard (CNT57-R2-2).
+    # Dedupe + tier write in ONE transaction on the ADMIN engine (CNT57-R2-1,
+    # CNT57-R5-1): the claim and the entitlement change commit or roll back
+    # together. A duplicate delivery (claim already present) is acked as a
+    # no-op so Lago does not retry. An unknown tenant rolls back, so it keeps
+    # NO claim (same as every other unactionable event above). If the DB is
+    # unavailable we fail CLOSED (503) so Lago retries (CNT57-R2-2).
     raw_body = await request.body()
     event_key = _lago_event_key(body, raw_body)
 
+    if not _admin_async_url(settings):
+        # Config error: without the admin DSN no plan write can land. Refuse
+        # with 503 and keep NO claim, so Lago retries once it is configured.
+        logger.error(
+            "lago_webhook_admin_dsn_missing",
+            event_key=event_key,
+            webhook_type=webhook_type,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="lago webhook plan writes not configured",
+        )
+
+    tenant_known = True
     try:
-        async with async_session_maker() as session:
+        async with _admin_session(settings) as session:
             first_seen = await _claim_lago_event(session, event_key)
             if first_seen:
-                # Same transaction: the entitlement change and the claim commit
-                # together. A tier-write failure rolls the claim back so the
-                # event is not marked as seen (no lost update).
-                keep_claim = await _write_plan_tier_in_session(
+                tenant_known = await _write_plan_tier_in_session(
                     session,
                     tenant_id=tenant_id,
                     new_tier=target_tier,
@@ -548,7 +597,7 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
                     webhook_type=webhook_type,
                     plan_code=plan_code,
                 )
-                if keep_claim:
+                if tenant_known:
                     await session.commit()
                 else:
                     await session.rollback()
@@ -564,6 +613,9 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
     if not first_seen:
         logger.info("lago_webhook_duplicate", event_key=event_key)
         return {"status": "duplicate", "reason": "event already processed"}
+
+    if not tenant_known:
+        return {"status": "ignored", "reason": "unknown tenant"}
 
     return {
         "status": "applied",
