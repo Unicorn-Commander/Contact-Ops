@@ -233,3 +233,77 @@ async def test_list_relationships_refuses_personal_anchor_for_service_without_sc
 async def test_list_relationships_returns_personal_with_scope_or_human(kind: str, scope: str) -> None:
     names = await _relationships(kind, scope, ContactCategory.PROSPECT)
     assert sorted(names) == ["Other Personal", "Other Prospect"]
+
+
+# CNT-MCP-PERSONAL-1d
+
+
+def make_role(person_id: uuid.UUID, org_id: uuid.UUID) -> Any:
+    from datetime import UTC, datetime
+
+    from contact_ops.models import PersonOrgRole
+    from contact_ops.models.enums import RoleType, SeniorityLevel
+
+    return PersonOrgRole(
+        id=uuid.uuid4(),
+        person_id=person_id,
+        organization_id=org_id,
+        role_type=RoleType.employee,
+        seniority=SeniorityLevel.unknown,
+        is_primary=False,
+        updated_at=datetime.now(UTC),
+    )
+
+
+def _employment_db() -> tuple[FakeDB, Person, Person, uuid.UUID]:
+    from contact_ops.models import Organization
+
+    org = Organization(id=uuid.uuid4(), display_name="Example Co", canonical_owner_tenant_id=TENANT)
+    prospect = make_person("Role Prospect", ContactCategory.PROSPECT)
+    personal = make_person("Role Personal", ContactCategory.PERSONAL)
+    db = FakeDB([prospect, personal], [[make_role(prospect.id, org.id), make_role(personal.id, org.id)]])
+    original_get = db.get
+
+    async def get(model: Any, ident: Any) -> Any:
+        return org if model is Organization else await original_get(model, ident)
+
+    db.get = get  # type: ignore[method-assign]
+    return db, prospect, personal, org.id
+
+
+async def _employed_people(kind: str, scopes: str) -> list[uuid.UUID]:
+    from contact_ops.mcp.tools.employment import ListEmploymentsInput, list_employments
+
+    db, _prospect, _personal, org_id = _employment_db()
+    out = await list_employments(
+        make_ctx(db, kind, f"org:read person:read {scopes}"), ListEmploymentsInput(org_id=org_id)
+    )
+    return [item["person_id"] for item in out.items]
+
+
+@pytest.mark.asyncio
+async def test_list_employments_org_path_excludes_personal_for_service_without_scope() -> None:
+    from contact_ops.mcp.tools.employment import ListEmploymentsInput, list_employments
+
+    db, prospect, _personal, org_id = _employment_db()
+    out = await list_employments(
+        make_ctx(db, "service", "org:read person:read"), ListEmploymentsInput(org_id=org_id)
+    )
+    assert [item["person_id"] for item in out.items] == [str(prospect.id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,scope", [("service", READ_PERSONAL_SCOPE), ("human", "")])
+async def test_list_employments_org_path_includes_personal_with_scope_or_human(kind: str, scope: str) -> None:
+    assert len(await _employed_people(kind, scope)) == 2
+
+
+@pytest.mark.asyncio
+async def test_list_employments_person_path_refuses_personal_for_service_without_scope() -> None:
+    from contact_ops.mcp.tools.employment import ListEmploymentsInput, list_employments
+
+    personal = make_person("Role Personal", ContactCategory.PERSONAL)
+    ctx = make_ctx(FakeDB([personal]), "service", "org:read person:read")
+    with pytest.raises(ToolError) as exc:
+        await list_employments(ctx, ListEmploymentsInput(person_id=personal.id))
+    assert exc.value.code == INSUFFICIENT_SCOPE
