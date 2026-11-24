@@ -12,8 +12,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from contact_ops.mcp.audit_helper import emit_action_event
-from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
-from contact_ops.mcp.rbac import require_role, require_scopes
+from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, VALIDATION_FAILED, ToolError
+from contact_ops.mcp.rbac import get_role, get_scopes, require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, register
 from contact_ops.models.personal_access_token import PersonalAccessToken
@@ -74,6 +74,7 @@ async def issue_personal_access_token(
 ) -> IssuePersonalAccessTokenOutput:
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("pat:write",))
+    _validate_pat_scopes(ctx, req.scopes or [])
 
     plaintext = _new_plaintext_token()
     now = datetime.now(UTC)
@@ -189,6 +190,30 @@ def _new_plaintext_token() -> str:
 
 def _token_hash(plaintext: str) -> bytes:
     return hashlib.sha256(plaintext.encode()).digest()
+
+
+def _validate_pat_scopes(ctx: MCPContext, requested: list[str]) -> None:
+    """Enforce that requested PAT scopes are a subset of the caller's scopes.
+
+    A caller may only mint a PAT that carries scopes they already hold.
+    The ``pat:write`` scope is additionally restricted to ADMIN callers so a
+    STAFF user cannot escalate a PAT into a token that can itself issue
+    further tokens.
+    """
+    caller_scopes = get_scopes(ctx.claims)
+    missing = sorted(set(requested) - caller_scopes)
+    if missing:
+        raise ToolError(
+            INSUFFICIENT_SCOPE,
+            f"cannot grant PAT scope(s) the caller does not hold: {', '.join(missing)}",
+            retryable=False,
+        )
+    if "pat:write" in requested and get_role(ctx.claims) != "ADMIN":
+        raise ToolError(
+            INSUFFICIENT_SCOPE,
+            "granting pat:write on a PAT requires the ADMIN role",
+            retryable=False,
+        )
 
 
 def _uc_uid(ctx: MCPContext) -> str:
