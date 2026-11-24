@@ -68,6 +68,7 @@ from sqlalchemy.pool import NullPool
 
 from contact_ops.billing.catalog import DEFAULT_TIER, tier_for_lago_plan_code
 from contact_ops.billing.plan_admin import (
+    PlanTierChange,
     PlanTierError,
     _admin_async_url,
     set_tenant_plan_tier,
@@ -461,7 +462,7 @@ async def _write_plan_tier_in_session(
     settings: Any,
     webhook_type: str,
     plan_code: str | None,
-) -> bool:
+) -> PlanTierChange | None:
     """Write the plan tier change inside the caller's open admin session.
 
     CNT57-R2-1: this runs in the SAME transaction as the dedupe claim so the
@@ -469,11 +470,12 @@ async def _write_plan_tier_in_session(
     the transaction rolls back, including the claim, so the event is not marked
     as seen and the next delivery is not lost.
 
-    Returns True when the change was written (commit the claim with it), False
-    for an unknown tenant (the caller rolls back, so no claim is kept).
+    Returns the :class:`PlanTierChange` (a real change or an idempotent no-op;
+    the caller commits the claim with it), or None for an unknown tenant (the
+    caller rolls back, so no claim is kept).
     """
     try:
-        await set_tenant_plan_tier(
+        return await set_tenant_plan_tier(
             tenant_id=tenant_id,
             new_tier=new_tier,
             settings=settings,
@@ -482,7 +484,6 @@ async def _write_plan_tier_in_session(
             source="lago_webhook",
             session=session,
         )
-        return True
     except PlanTierError as exc:
         msg = str(exc)
         if "not found" in msg:
@@ -491,7 +492,7 @@ async def _write_plan_tier_in_session(
                 webhook_type=webhook_type,
                 tenant_id=str(tenant_id),
             )
-            return False
+            return None
         raise
 
 
@@ -610,12 +611,12 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
             detail="lago webhook plan writes not configured",
         )
 
-    tenant_known = True
+    change: PlanTierChange | None = None
     try:
         async with _admin_session(settings) as session:
             first_seen = await _claim_lago_event(session, event_key)
             if first_seen:
-                tenant_known = await _write_plan_tier_in_session(
+                change = await _write_plan_tier_in_session(
                     session,
                     tenant_id=tenant_id,
                     new_tier=target_tier,
@@ -623,7 +624,7 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
                     webhook_type=webhook_type,
                     plan_code=plan_code,
                 )
-                if tenant_known:
+                if change is not None:
                     await session.commit()
                 else:
                     await session.rollback()
@@ -679,11 +680,16 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
         logger.info("lago_webhook_duplicate", event_key=event_key)
         return {"status": "duplicate", "reason": "event already processed"}
 
-    if not tenant_known:
+    if change is None:
         return {"status": "ignored", "reason": "unknown tenant"}
 
+    # CNT57-R5-4: report what actually happened. "applied" = the tier moved
+    # (with the audit event id); "noop" = already on that tier, no event.
     return {
-        "status": "applied",
+        "status": "applied" if change.changed else "noop",
         "tenant_id": str(tenant_id),
+        "before": change.before,
+        "after": change.after,
+        "event_id": str(change.event_id) if change.event_id else None,
         "event_key": event_key,
     }

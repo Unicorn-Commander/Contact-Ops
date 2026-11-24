@@ -109,6 +109,21 @@ class _FakeRequest:
 _TEST_WH_SECRET = "s3cr3t"  # noqa: S105 — obvious test fixture value
 # A fictional admin DSN: only its presence matters, it is never connected to.
 _TEST_ADMIN_DSN = "${CONTACT_OPS_DATABASE_URL}"
+_FIXED_EVENT_ID = uuid.UUID("22222222-2222-2222-2222-222222222222")
+
+
+def _change(tenant_id, before: str, after: str):
+    """A PlanTierChange as set_tenant_plan_tier would return it."""
+    from contact_ops.billing.plan_admin import PlanTierChange
+
+    changed = before != after
+    return PlanTierChange(
+        tenant_id=uuid.UUID(str(tenant_id)),
+        before=before,
+        after=after,
+        changed=changed,
+        event_id=_FIXED_EVENT_ID if changed else None,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -493,9 +508,9 @@ async def test_webhook_duplicate_event_is_noop(monkeypatch):
 
     async def _fake_write(
         session, *, tenant_id, new_tier, settings, webhook_type, plan_code
-    ) -> bool:
+    ):
         calls["n"] += 1
-        return True  # keep the claim
+        return _change(tenant_id, "free", new_tier)  # keep the claim
 
     # Track which event keys have been "claimed" to simulate the DB table.
     claimed: set[str] = set()
@@ -612,7 +627,7 @@ async def test_webhook_activation_dispatches_expected_tier(monkeypatch):
             tenant_id=tenant_id, new_tier=new_tier,
             webhook_type=webhook_type, plan_code=plan_code,
         )
-        return True  # keep the claim
+        return _change(tenant_id, "free", new_tier)  # keep the claim
 
     class _FakeSession:
         async def __aenter__(self):
@@ -653,6 +668,44 @@ async def test_webhook_activation_dispatches_expected_tier(monkeypatch):
     assert resp["status"] == "applied"
     assert calls["new_tier"] == "pro"
     assert str(calls["tenant_id"]) == tenant_id
+    # CNT57-R5-4: the real result, not a bare "applied".
+    assert resp["before"] == "free"
+    assert resp["after"] == "pro"
+    assert resp["event_id"] == str(_FIXED_EVENT_ID)
+
+
+@pytest.mark.asyncio
+async def test_webhook_noop_change_reports_noop(monkeypatch):
+    """CNT57-R5-4: already on the tier -> "noop" with before == after, no event."""
+    import contact_ops.api.webhooks as wh
+
+    async def _claim(session, event_key):
+        return True
+
+    async def _write(session, *, tenant_id, new_tier, **kwargs):
+        return _change(tenant_id, new_tier, new_tier)
+
+    monkeypatch.setattr(
+        wh,
+        "get_settings",
+        lambda: _fake_settings(static_secret=_TEST_WH_SECRET, admin_dsn=_TEST_ADMIN_DSN),
+    )
+    monkeypatch.setattr(wh, "_claim_lago_event", _claim)
+    monkeypatch.setattr(wh, "_write_plan_tier_in_session", _write)
+    monkeypatch.setattr(wh, "_admin_session", lambda settings: _NullSession())
+
+    body = {
+        "id": "evt_noop",
+        "webhook_type": "subscription.created",
+        "subscription": {
+            "external_customer_id": "11111111-1111-1111-1111-111111111111",
+            "plan_code": "professional",
+        },
+    }
+    resp = await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, body))
+    assert resp["status"] == "noop"
+    assert resp["before"] == resp["after"] == "pro"
+    assert resp["event_id"] is None
 
 
 @pytest.mark.asyncio
@@ -743,7 +796,7 @@ def _wire_failure(monkeypatch, *, claim_exc=None, write_exc=None):
     async def _write(session, **kwargs):
         if write_exc is not None:
             raise write_exc
-        return True
+        return _change(kwargs["tenant_id"], "free", kwargs["new_tier"])
 
     monkeypatch.setattr(wh, "logger", rec)
     monkeypatch.setattr(

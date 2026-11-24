@@ -203,13 +203,31 @@ async def test_webhook_changes_tier_with_non_bypass_runtime_role(
 
     resp = await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
     assert resp["status"] == "applied"
+    assert (resp["before"], resp["after"]) == ("free", "pro")
     assert await _tier(db_engine, tid) == "pro"
     assert await _tier_events(db_engine, tid) == 1
     assert await _claims(db_engine, _key(body)) == 1
+    async with db_engine.connect() as conn:
+        audited = await conn.scalar(
+            text(
+                "SELECT event_id::text FROM action_event WHERE tenant_id = :t "
+                "AND event_type = 'tenant.plan_tier_change'"
+            ),
+            {"t": tid},
+        )
+    assert resp["event_id"] == audited
 
     again = await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
     assert again["status"] == "duplicate"
     assert await _tier(db_engine, tid) == "pro"
+    assert await _tier_events(db_engine, tid) == 1
+
+    # A distinct event for the tier the tenant already holds: a real "noop".
+    same = _event(f"evt_role_{uuid.uuid4().hex}", tid)
+    committed_tenant["keys"].append(_key(same))
+    noop = await wh.lago_webhook(_Request(same))  # type: ignore[arg-type]
+    assert noop["status"] == "noop"
+    assert (noop["before"], noop["after"], noop["event_id"]) == ("pro", "pro", None)
     assert await _tier_events(db_engine, tid) == 1
 
 
