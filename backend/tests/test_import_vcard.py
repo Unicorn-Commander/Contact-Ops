@@ -134,7 +134,7 @@ def test_rest_and_mcp_return_identical_shape(
     """
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
-    original = JWTValidationMiddleware._standalone_claims
+    original = JWTValidationMiddleware._standalone_claims  # unpatched, for the wrapper
 
     def _claims_with_import_role(self) -> dict:
         claims = original(self)
@@ -142,8 +142,12 @@ def test_rest_and_mcp_return_identical_shape(
         claims["scope"] = "person:write person:bulk"
         return claims
 
-    JWTValidationMiddleware._standalone_claims = _claims_with_import_role
-    _set_standalone(True)
+    monkeypatch.setattr(
+        JWTValidationMiddleware, "_standalone_claims", _claims_with_import_role
+    )
+    from contact_ops.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "STANDALONE_MODE", True)
     monkeypatch.setattr(import_vcard_api, "async_session_maker", _session_factory())
     monkeypatch.setattr(import_vcard_api, "audit_session_maker", _session_factory())
 
@@ -156,14 +160,11 @@ def test_rest_and_mcp_return_identical_shape(
     assert response.status_code == 200
     rest_payload = response.json()
 
-    try:
-        mcp_payload = _run_async(
-            propose_vcard_records(
-                _ctx(), ProposeVCardRecordsInput(vcard_text=VCARD_ONE, dry_run=True)
-            )
-        ).model_dump(mode="json")
-    finally:
-        JWTValidationMiddleware._standalone_claims = original
+    mcp_payload = _run_async(
+        propose_vcard_records(
+            _ctx(), ProposeVCardRecordsInput(vcard_text=VCARD_ONE, dry_run=True)
+        )
+    ).model_dump(mode="json")
 
     assert set(rest_payload) == set(mcp_payload)
     assert rest_payload == mcp_payload
@@ -210,12 +211,6 @@ class _FakeSession:
 
     async def rollback(self) -> None:
         return None
-
-
-def _set_standalone(value: bool) -> None:
-    from contact_ops.core.config import get_settings
-
-    get_settings().STANDALONE_MODE = value
 
 
 def _run_async(awaitable: Awaitable[Any]) -> Any:
