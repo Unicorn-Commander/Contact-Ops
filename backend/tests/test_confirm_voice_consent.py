@@ -59,16 +59,19 @@ def _voice_consent_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give this module a test-only consent secret.
 
     The service reads the secret from Settings on first use and caches it on
-    the singleton, so each test gets a fresh env var (monkeypatch restores it
-    afterwards) and a reset settings cache. The service singleton is reset too
-    so no earlier test's cached secret leaks in.
+    the service singleton, so each test patches the attribute on the EXISTING
+    Settings singleton (monkeypatch restores it afterwards) and resets the
+    service singleton so no earlier test's cached secret leaks in.
+
+    Never call ``get_settings.cache_clear()`` here: the JWT middleware holds
+    the Settings instance it was built with, so a cleared cache hands later
+    tests a different object and their ``STANDALONE_MODE = True`` never
+    reaches the middleware (CNT56-R5-1: nine /mcp tests got 401).
     """
     reset_voice_consent_service()
-    monkeypatch.setenv("VOICE_CONSENT_JWT_SECRET", _TEST_SECRET)
-    get_settings.cache_clear()
+    monkeypatch.setattr(get_settings(), "VOICE_CONSENT_JWT_SECRET", _TEST_SECRET)
     yield
     reset_voice_consent_service()
-    get_settings.cache_clear()
 
 
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
@@ -742,11 +745,9 @@ def test_consent_token_fail_closed_without_secret(
     """With no VOICE_CONSENT_JWT_SECRET, issue AND verify both refuse, and a
     31-byte secret is refused too (HMAC-SHA256 needs at least 32 bytes)."""
     for secret_value in (None, "x" * 31):
-        if secret_value is None:
-            monkeypatch.delenv("VOICE_CONSENT_JWT_SECRET", raising=False)
-        else:
-            monkeypatch.setenv("VOICE_CONSENT_JWT_SECRET", secret_value)
-        get_settings.cache_clear()
+        monkeypatch.setattr(
+            get_settings(), "VOICE_CONSENT_JWT_SECRET", secret_value or ""
+        )
         reset_voice_consent_service()
         service = VoiceConsentService()
         # Issuance refuses.
@@ -758,7 +759,7 @@ def test_consent_token_fail_closed_without_secret(
                 consent_text_version=CURRENT_CONSENT_TEXT_VERSION,
             )
         # Verification refuses (the cached secret on a fresh singleton is
-        # re-read from the environment, so the refusal is not a stale cache).
+        # re-read from Settings, so the refusal is not a stale cache).
         with pytest.raises(ConsentTokenSecretError):
             service.verify_consent_token("garbage.token.value")
         # The MCP-level gate sees the same refusal through the singleton the
