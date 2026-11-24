@@ -457,8 +457,9 @@ def test_lago_event_key_falls_back_to_body_hash():
 async def test_webhook_duplicate_event_is_noop(monkeypatch):
     """A second delivery of the same Lago event is acked as a duplicate.
 
-    Mocks _claim_lago_event to simulate the DB dedup table without requiring
-    a real database connection.
+    Mocks _claim_lago_event and _write_plan_tier_in_session to simulate the
+    DB dedup table and tier write without requiring a real database connection.
+    CNT57-R2-1: the tier write runs inside the same session as the claim.
     """
     import contact_ops.api.webhooks as wh
 
@@ -474,25 +475,22 @@ async def test_webhook_duplicate_event_is_noop(monkeypatch):
 
     calls = {"n": 0}
 
-    async def _fake_set(**kwargs):
+    async def _fake_claim(session, event_key: str) -> bool:
+        # Track which event keys have been "claimed" to simulate the DB table.
+        key = event_key
+        if key in claimed:
+            return False
+        claimed.add(key)
+        return True
+
+    async def _fake_write(
+        session, *, tenant_id, new_tier, settings, webhook_type, plan_code
+    ) -> bool:
         calls["n"] += 1
-
-        class _Change:
-            changed = True
-            before = "free"
-            after = kwargs["new_tier"]
-            event_id = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
-
-        return _Change()
+        return True  # keep the claim
 
     # Track which event keys have been "claimed" to simulate the DB table.
     claimed: set[str] = set()
-
-    async def _fake_claim(session, event_key: str) -> bool:
-        if event_key in claimed:
-            return False
-        claimed.add(event_key)
-        return True
 
     class _FakeSession:
         async def __aenter__(self):
@@ -507,13 +505,16 @@ async def test_webhook_duplicate_event_is_noop(monkeypatch):
         async def commit(self):
             pass
 
+        async def rollback(self):
+            pass
+
     class _FakeFactory:
         def __call__(self):
             return _FakeSession()
 
     monkeypatch.setattr(wh, "get_settings", lambda: _fake_settings(static_secret=_TEST_WH_SECRET))
-    monkeypatch.setattr(wh, "set_tenant_plan_tier", _fake_set)
     monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
+    monkeypatch.setattr(wh, "_write_plan_tier_in_session", _fake_write)
     monkeypatch.setattr(wh, "async_session_maker", _FakeFactory())
 
     # First delivery: claim succeeds, event is processed.
@@ -528,7 +529,7 @@ async def test_webhook_duplicate_event_is_noop(monkeypatch):
         _FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, body)
     )
     assert resp2["status"] == "duplicate"
-    assert calls["n"] == 1  # set_tenant_plan_tier NOT called again
+    assert calls["n"] == 1  # _write_plan_tier_in_session NOT called again
 
 
 # --- opt-in static-secret path (proxy-injected deployments) -----------------
@@ -584,23 +585,51 @@ async def test_webhook_unconfigured_secret_fails_closed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_webhook_activation_dispatches_expected_tier(monkeypatch):
+    """CNT57-R2-1: the tier write runs inside the same session as the claim.
+
+    Mocks the dedupe claim and the in-session tier write so the test exercises
+    the handler's dispatch logic without a real DB.
+    """
     import contact_ops.api.webhooks as wh
 
     calls: dict = {}
 
-    async def _fake_set(**kwargs):
-        calls.update(kwargs)
+    async def _fake_claim(session, event_key: str) -> bool:
+        return True  # first-seen
 
-        class _Change:
-            changed = True
-            before = "free"
-            after = kwargs["new_tier"]
-            event_id = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
+    async def _fake_write(
+        session, *, tenant_id, new_tier, settings, webhook_type, plan_code
+    ) -> bool:
+        calls.update(
+            tenant_id=tenant_id, new_tier=new_tier,
+            webhook_type=webhook_type, plan_code=plan_code,
+        )
+        return True  # keep the claim
 
-        return _Change()
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, *args, **kwargs):
+            pass
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    class _FakeFactory:
+        def __call__(self):
+            return _FakeSession()
 
     monkeypatch.setattr(wh, "get_settings", lambda: _fake_settings(static_secret=_TEST_WH_SECRET))
-    monkeypatch.setattr(wh, "set_tenant_plan_tier", _fake_set)
+    monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
+    monkeypatch.setattr(wh, "_write_plan_tier_in_session", _fake_write)
+    monkeypatch.setattr(wh, "async_session_maker", _FakeFactory())
 
     tenant_id = "11111111-1111-1111-1111-111111111111"
     body = {
@@ -614,9 +643,7 @@ async def test_webhook_activation_dispatches_expected_tier(monkeypatch):
         _FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, body)
     )
     assert resp["status"] == "applied"
-    assert resp["after"] == "pro"
     assert calls["new_tier"] == "pro"
-    assert calls["source"] == "lago_webhook"
     assert str(calls["tenant_id"]) == tenant_id
 
 

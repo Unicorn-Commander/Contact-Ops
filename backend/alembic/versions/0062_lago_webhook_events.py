@@ -14,6 +14,10 @@ Key derivation: prefer the Lago event id (``body["id"]``) when present; fall
 back to the SHA-256 hex digest of the raw request body. The key is a 64-char
 SHA-256 hex string in either case, so the column width is fixed.
 
+CNT57-R2-4: ``first_seen`` is refreshed by the ON CONFLICT UPDATE when a key
+reappears after 24h (treated as new). Rows older than 7 days are pruned on
+every write; the ``first_seen`` index makes that prune a fast range scan.
+
 No tenant column: the event id is globally unique in Lago and the dedup is a
 platform-level nonce store (same pattern as ``provisioning_jti`` and
 ``voice_consent_jti_used``), so no RLS is needed.
@@ -40,9 +44,13 @@ def upgrade() -> None:
         )
         """
     )
+    op.execute(
+        "CREATE INDEX IF NOT EXISTS lago_webhook_events_first_seen_idx "
+        "ON lago_webhook_events (first_seen)"
+    )
     op.execute("REVOKE ALL ON lago_webhook_events FROM PUBLIC")
     op.execute(
-        "GRANT SELECT, INSERT ON lago_webhook_events TO contact_ops_app"
+        "GRANT SELECT, INSERT, DELETE ON lago_webhook_events TO contact_ops_app"
     )
 
 

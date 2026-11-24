@@ -263,7 +263,14 @@ async def _authenticate_jwt(
     exp = payload.get("exp")
     now = time.time()
     if iat is not None:
-        iat = float(iat)
+        try:
+            iat = float(iat)
+        except (TypeError, ValueError) as exc:
+            logger.warning("lago_webhook_iat_not_numeric", iat=iat)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid webhook signature",
+            ) from exc
         if now - iat > _LAGO_REPLAY_WINDOW_SECONDS or iat - now > _LAGO_FUTURE_SKEW_SECONDS:
             logger.warning("lago_webhook_iat_outside_window", iat=iat, now=now)
             raise HTTPException(
@@ -271,7 +278,14 @@ async def _authenticate_jwt(
                 detail="invalid webhook signature",
             )
     elif exp is not None:
-        exp = float(exp)
+        try:
+            exp = float(exp)
+        except (TypeError, ValueError) as exc:
+            logger.warning("lago_webhook_exp_not_numeric", exp=exp)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid webhook signature",
+            ) from exc
         if exp - now > _LAGO_REPLAY_WINDOW_SECONDS + _LAGO_FUTURE_SKEW_SECONDS or now - exp > _LAGO_REPLAY_WINDOW_SECONDS:
             logger.warning("lago_webhook_exp_outside_window", exp=exp, now=now)
             raise HTTPException(
@@ -348,20 +362,93 @@ def _lago_event_key(body: dict[str, Any], raw_body: bytes) -> str:
     return hashlib.sha256(raw_body).hexdigest()
 
 
+# A dedupe key older than this is treated as new (CNT57-R2-4): Lago's retry
+# window is bounded, so a key seen more than 24h ago is safe to re-process if
+# it somehow reappears (e.g. after a restore). This also bounds table growth.
+_LAGO_DEDUPE_TTL_SECONDS = 24 * 60 * 60
+# Prune rows older than this on every write to keep the table bounded.
+_LAGO_DEDUPE_PRUNE_SECONDS = 7 * 24 * 60 * 60
+
+
 async def _claim_lago_event(session: Any, event_key: str) -> bool:
     """Attempt to claim a Lago event key. Returns True if first-seen.
 
-    Uses INSERT ... ON CONFLICT DO NOTHING; the row is only inserted if the key
-    is new. A duplicate (row already present) returns False.
+    CNT57-R2-4: a key whose existing row is older than 24h is treated as new
+    (the ON CONFLICT UPDATE refreshes first_seen). Rows older than 7 days are
+    pruned on every write to bound table growth.
+
+    Uses INSERT ... ON CONFLICT DO UPDATE; the row is inserted if the key is
+    new, or its first_seen is refreshed if the existing row is stale. A fresh
+    duplicate (row present, < 24h old) returns False.
     """
     result = await session.execute(
         text(
-            "INSERT INTO lago_webhook_events (event_key) VALUES (:k) "
-            "ON CONFLICT (event_key) DO NOTHING"
+            "INSERT INTO lago_webhook_events (event_key, first_seen) "
+            "VALUES (:k, now()) "
+            "ON CONFLICT (event_key) DO UPDATE "
+            "SET first_seen = now() "
+            "WHERE lago_webhook_events.first_seen < now() - make_interval(secs => :ttl) "
+            "RETURNING event_key"
         ),
-        {"k": event_key},
+        {"k": event_key, "ttl": _LAGO_DEDUPE_TTL_SECONDS},
     )
-    return result.rowcount > 0  # type: ignore[union-attr]
+    inserted = result.rowcount > 0  # type: ignore[union-attr]
+    # Opportunistic prune: remove rows older than 7 days (CNT57-R2-4).
+    await session.execute(
+        text(
+            "DELETE FROM lago_webhook_events "
+            "WHERE first_seen < now() - make_interval(secs => :prune)"
+        ),
+        {"prune": _LAGO_DEDUPE_PRUNE_SECONDS},
+    )
+    return inserted
+
+
+async def _write_plan_tier_in_session(
+    session: Any,
+    *,
+    tenant_id: uuid.UUID,
+    new_tier: str,
+    settings: Any,
+    webhook_type: str,
+    plan_code: str | None,
+) -> bool:
+    """Write the plan tier change inside the caller's open session.
+
+    CNT57-R2-1: this runs in the SAME transaction as the dedupe claim so the
+    claim and the entitlement change commit atomically. If the tier write fails
+    the transaction rolls back, including the claim, so the event is not marked
+    as seen and the next delivery is not lost.
+
+    Returns True when the claim should be kept (actionable change written, or
+    unknown tenant which is a benign no-op that should not be retried), False
+    when the claim should be rolled back (the change failed and the event
+    should be retried on the next delivery).
+    """
+    try:
+        await set_tenant_plan_tier(
+            tenant_id=tenant_id,
+            new_tier=new_tier,
+            settings=settings,
+            actor="lago_webhook",
+            reason=f"lago {webhook_type} plan_code={plan_code}",
+            source="lago_webhook",
+            session=session,
+        )
+        return True
+    except PlanTierError as exc:
+        msg = str(exc)
+        if "not found" in msg:
+            # Unknown tenant: benign no-op. Keep the claim so Lago does not
+            # retry an event we cannot act on.
+            logger.warning(
+                "lago_webhook_unknown_tenant",
+                webhook_type=webhook_type,
+                tenant_id=str(tenant_id),
+            )
+            return True
+        logger.error("lago_webhook_write_unavailable", error=msg)
+        raise
 
 
 def _resolve_tier(webhook_type: str, plan_code: str | None) -> str | None:
@@ -399,23 +486,10 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
             detail="webhook body must be a JSON object",
         )
 
-    # Dedupe: claim the event key before processing. A duplicate delivery is
-    # acked as a no-op so Lago does not retry. If the DB is unavailable the
-    # check is skipped (fail-open) so a transient DB outage does not block
-    # genuine deliveries; the replay-window check still bounds the risk.
-    raw_body = await request.body()
-    event_key = _lago_event_key(body, raw_body)
-
-    try:
-        async with async_session_maker() as session:
-            first_seen = await _claim_lago_event(session, event_key)
-            await session.commit()
-        if not first_seen:
-            logger.info("lago_webhook_duplicate", event_key=event_key)
-            return {"status": "duplicate", "reason": "event already processed"}
-    except Exception:
-        logger.warning("lago_webhook_dedupe_db_unavailable")
-
+    # Resolve the action before touching the DB: if the event is unactionable
+    # (unknown type, unknown plan code, malformed customer id) we ack as a no-op
+    # WITHOUT writing a dedupe row, so a later well-formed delivery of the same
+    # event is not blocked by a stale claim.
     webhook_type = str(body.get("webhook_type") or "")
     subscription = body.get("subscription")
     if not isinstance(subscription, dict):
@@ -426,7 +500,6 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
 
     external_customer_id = subscription.get("external_customer_id")
     plan_code = subscription.get("plan_code")
-
     target_tier = _resolve_tier(webhook_type, plan_code)
     if target_tier is None:
         logger.info(
@@ -451,37 +524,49 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
         )
         return {"status": "ignored", "reason": "missing/invalid external_customer_id"}
 
+    # Dedupe + tier write in ONE transaction (CNT57-R2-1): the claim and the
+    # entitlement change commit atomically, so a failure in the tier write
+    # rolls back the claim and the next delivery is not lost. A duplicate
+    # delivery (claim already present) is acked as a no-op so Lago does not
+    # retry. If the DB is unavailable we fail CLOSED (503) so Lago retries
+    # rather than skipping the dedup guard (CNT57-R2-2).
+    raw_body = await request.body()
+    event_key = _lago_event_key(body, raw_body)
+
     try:
-        change = await set_tenant_plan_tier(
-            tenant_id=tenant_id,
-            new_tier=target_tier,
-            settings=settings,
-            actor="lago_webhook",
-            reason=f"lago {webhook_type} plan_code={plan_code}",
-            source="lago_webhook",
-        )
-    except PlanTierError as exc:
-        # Unknown tenant / missing admin DSN. An unknown tenant is a benign ack
-        # (nothing to do); a missing admin DSN is an operator misconfiguration we
-        # surface as 500 so it is loud and Lago retries once it is fixed.
-        msg = str(exc)
-        if "not found" in msg:
-            logger.warning(
-                "lago_webhook_unknown_tenant",
-                webhook_type=webhook_type,
-                tenant_id=str(tenant_id),
-            )
-            return {"status": "ignored", "reason": "unknown tenant"}
-        logger.error("lago_webhook_write_unavailable", error=msg)
+        async with async_session_maker() as session:
+            first_seen = await _claim_lago_event(session, event_key)
+            if first_seen:
+                # Same transaction: the entitlement change and the claim commit
+                # together. A tier-write failure rolls the claim back so the
+                # event is not marked as seen (no lost update).
+                keep_claim = await _write_plan_tier_in_session(
+                    session,
+                    tenant_id=tenant_id,
+                    new_tier=target_tier,
+                    settings=settings,
+                    webhook_type=webhook_type,
+                    plan_code=plan_code,
+                )
+                if keep_claim:
+                    await session.commit()
+                else:
+                    await session.rollback()
+            else:
+                await session.rollback()
+    except Exception:
+        logger.warning("lago_webhook_dedupe_db_unavailable")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="plan write unavailable",
-        ) from exc
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="lago webhook dedupe unavailable, please retry",
+        )
+
+    if not first_seen:
+        logger.info("lago_webhook_duplicate", event_key=event_key)
+        return {"status": "duplicate", "reason": "event already processed"}
 
     return {
-        "status": "applied" if change.changed else "noop",
+        "status": "applied",
         "tenant_id": str(tenant_id),
-        "before": change.before,
-        "after": change.after,
-        "event_id": str(change.event_id) if change.event_id else None,
+        "event_key": event_key,
     }

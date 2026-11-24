@@ -16,6 +16,7 @@ All writes go through :func:`set_tenant_plan_tier` with the superuser
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 import pytest
 from sqlalchemy import text
@@ -233,3 +234,175 @@ async def test_audit_chain_links_to_prior_event(db_session: AsyncSession):
     events = rows.mappings().all()
     assert len(events) == 2
     assert events[1]["prev_event_hash"] == events[0]["content_hash"]
+
+
+# --- Lago webhook dedupe: real INSERT ... ON CONFLICT (CNT57-R2-1/R2-4/R2-5) ---
+
+
+async def _dedupe_row_count(session: AsyncSession) -> int:
+    return (
+        await session.scalar(text("SELECT count(*) FROM lago_webhook_events"))
+        or 0
+    )
+
+
+async def _dedupe_first_seen(
+    session: AsyncSession, event_key: str
+) -> datetime | None:
+    return await session.scalar(
+        text("SELECT first_seen FROM lago_webhook_events WHERE event_key = :k"),
+        {"k": event_key},
+    )
+
+
+@pytest.mark.asyncio
+async def test_dedupe_first_insert_succeeds(db_session: AsyncSession):
+    """CNT57-R2-5: the real INSERT ... ON CONFLICT path inserts a new key.
+
+    No explicit commit: the ``db_session`` fixture rolls back at the end, so
+    the table is clean for the next test.
+    """
+    from contact_ops.api.webhooks import _claim_lago_event
+
+    # Clean slate (previous test's rollback may not have flushed).
+    await db_session.execute(text("DELETE FROM lago_webhook_events"))
+    key = "a" * 64
+    assert await _claim_lago_event(db_session, key) is True
+    assert await _dedupe_row_count(db_session) == 1
+    assert await _dedupe_first_seen(db_session, key) is not None
+
+
+@pytest.mark.asyncio
+async def test_dedupe_duplicate_is_rejected(db_session: AsyncSession):
+    """CNT57-R2-5: a second insert of the same key within 24h is a no-op."""
+    from contact_ops.api.webhooks import _claim_lago_event
+
+    await db_session.execute(text("DELETE FROM lago_webhook_events"))
+    key = "b" * 64
+    assert await _claim_lago_event(db_session, key) is True
+    # Second delivery of the same event: duplicate.
+    assert await _claim_lago_event(db_session, key) is False
+    assert await _dedupe_row_count(db_session) == 1
+
+
+@pytest.mark.asyncio
+async def test_dedupe_stale_key_is_refreshed(db_session: AsyncSession):
+    """CNT57-R2-4: a key older than 24h is treated as new (refreshed)."""
+    from datetime import datetime, timezone
+
+    from contact_ops.api.webhooks import _claim_lago_event
+
+    await db_session.execute(text("DELETE FROM lago_webhook_events"))
+    key = "c" * 64
+    assert await _claim_lago_event(db_session, key) is True
+
+    # Age the row past the 24h TTL.
+    await db_session.execute(
+        text(
+            "UPDATE lago_webhook_events SET first_seen = now() - interval '25 hours' "
+            "WHERE event_key = :k"
+        ),
+        {"k": key},
+    )
+
+    # Re-claim: the stale row should be refreshed (treated as new).
+    assert await _claim_lago_event(db_session, key) is True
+    # first_seen should now be recent (not 25h old).
+    first_seen = await _dedupe_first_seen(db_session, key)
+    assert first_seen is not None
+    assert (datetime.now(timezone.utc) - first_seen).total_seconds() < 60
+
+
+@pytest.mark.asyncio
+async def test_dedupe_prunes_rows_older_than_7d(db_session: AsyncSession):
+    """CNT57-R2-4: rows older than 7 days are pruned on write."""
+    from contact_ops.api.webhooks import _claim_lago_event
+
+    await db_session.execute(text("DELETE FROM lago_webhook_events"))
+    old_key = "d" * 64
+    new_key = "e" * 64
+
+    # Insert an old row and age it past 7 days.
+    await db_session.execute(
+        text(
+            "INSERT INTO lago_webhook_events (event_key, first_seen) "
+            "VALUES (:k, now() - interval '8 days')"
+        ),
+        {"k": old_key},
+    )
+    assert await _dedupe_row_count(db_session) == 1
+
+    # A new write should prune the old row.
+    assert await _claim_lago_event(db_session, new_key) is True
+
+    # The old row is gone; the new row remains.
+    assert await _dedupe_row_count(db_session) == 1
+    assert await _dedupe_first_seen(db_session, old_key) is None
+    assert await _dedupe_first_seen(db_session, new_key) is not None
+
+
+# --- Migration 0062 upgrade/downgrade (CNT57-R2-5) ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_migration_0062_upgrade_creates_table_with_first_seen(db_session: AsyncSession):
+    """CNT57-R2-5: migration 0062 creates lago_webhook_events with first_seen.
+
+    The full chain is already applied by the ``db_session`` fixture, so this
+    test verifies the resulting schema: the table exists, has a ``first_seen``
+    column, and the index for the prune is present.
+    """
+    cols = (
+        await db_session.execute(
+            text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'lago_webhook_events' "
+                "ORDER BY ordinal_position"
+            )
+        )
+    ).scalars().all()
+    assert "event_key" in cols
+    assert "first_seen" in cols
+
+    idx = (
+        await db_session.execute(
+            text(
+                "SELECT indexname FROM pg_indexes "
+                "WHERE tablename = 'lago_webhook_events'"
+            )
+        )
+    ).scalars().all()
+    assert "lago_webhook_events_pkey" in idx
+    assert "lago_webhook_events_first_seen_idx" in idx
+
+
+@pytest.mark.asyncio
+async def test_migration_0062_grants_to_contact_ops_app(db_session: AsyncSession):
+    """CNT57-R2-5: contact_ops_app has INSERT, SELECT, DELETE on the table."""
+    has_insert = (
+        await db_session.execute(
+            text(
+                "SELECT has_table_privilege('contact_ops_app', "
+                "'lago_webhook_events', 'INSERT')"
+            )
+        )
+    ).scalar()
+    has_select = (
+        await db_session.execute(
+            text(
+                "SELECT has_table_privilege('contact_ops_app', "
+                "'lago_webhook_events', 'SELECT')"
+            )
+        )
+    ).scalar()
+    has_delete = (
+        await db_session.execute(
+            text(
+                "SELECT has_table_privilege('contact_ops_app', "
+                "'lago_webhook_events', 'DELETE')"
+            )
+        )
+    ).scalar()
+    assert has_insert is True
+    assert has_select is True
+    assert has_delete is True
