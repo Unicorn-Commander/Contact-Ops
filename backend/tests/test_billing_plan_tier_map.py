@@ -83,7 +83,7 @@ def test_resolve_tier_unhandled_event_is_none():
 
 
 class _FakeRequest:
-    """Minimal stand-in for a Starlette Request (headers + json())."""
+    """Minimal stand-in for a Starlette Request (headers + json() + body())."""
 
     def __init__(self, headers: dict[str, str], body):
         self.headers = headers
@@ -93,6 +93,15 @@ class _FakeRequest:
         if isinstance(self._body, Exception):
             raise self._body
         return self._body
+
+    async def body(self) -> bytes:
+        if isinstance(self._body, Exception):
+            raise self._body
+        if isinstance(self._body, bytes):
+            return self._body
+        import json as _json
+
+        return _json.dumps(self._body).encode("utf-8")
 
 
 # A test webhook secret. Built from a variable (not a literal assigned to a
@@ -162,7 +171,8 @@ def _fake_settings(
 # --- default path: RS256 JWT signature verification -------------------------
 
 
-def test_authenticate_jwt_accepts_valid_lago_signature(lago_keypair):
+@pytest.mark.asyncio
+async def test_authenticate_jwt_accepts_valid_lago_signature(lago_keypair):
     from contact_ops.api.webhooks import _authenticate
 
     body = {"webhook_type": "subscription.created"}
@@ -170,10 +180,11 @@ def test_authenticate_jwt_accepts_valid_lago_signature(lago_keypair):
     settings = _fake_settings(public_key=lago_keypair["public_pem"])
 
     # A genuine Lago-signed delivery must NOT raise.
-    _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
+    await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
 
 
-def test_authenticate_jwt_accepts_base64_encoded_public_key(lago_keypair):
+@pytest.mark.asyncio
+async def test_authenticate_jwt_accepts_base64_encoded_public_key(lago_keypair):
     """Lago's /webhooks/public_key returns a base64-encoded PEM — accept it."""
     import base64
 
@@ -183,10 +194,11 @@ def test_authenticate_jwt_accepts_base64_encoded_public_key(lago_keypair):
     b64_pem = base64.b64encode(lago_keypair["public_pem"].encode()).decode()
     settings = _fake_settings(public_key=b64_pem)
 
-    _authenticate(_FakeRequest({"X-Lago-Signature": token}, {}), settings)
+    await _authenticate(_FakeRequest({"X-Lago-Signature": token}, {}), settings)
 
 
-def test_authenticate_jwt_rejects_signature_from_wrong_key(lago_keypair):
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_signature_from_wrong_key(lago_keypair):
     from fastapi import HTTPException
 
     from contact_ops.api.webhooks import _authenticate
@@ -202,11 +214,12 @@ def test_authenticate_jwt_rejects_signature_from_wrong_key(lago_keypair):
     settings = _fake_settings(public_key=lago_keypair["public_pem"])
 
     with pytest.raises(HTTPException) as ei:
-        _authenticate(_FakeRequest({"X-Lago-Signature": forged}, {}), settings)
+        await _authenticate(_FakeRequest({"X-Lago-Signature": forged}, {}), settings)
     assert ei.value.status_code == 401
 
 
-def test_authenticate_jwt_rejects_garbage_and_missing_signature(lago_keypair):
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_garbage_and_missing_signature(lago_keypair):
     from fastapi import HTTPException
 
     from contact_ops.api.webhooks import _authenticate
@@ -214,15 +227,72 @@ def test_authenticate_jwt_rejects_garbage_and_missing_signature(lago_keypair):
     settings = _fake_settings(public_key=lago_keypair["public_pem"])
 
     with pytest.raises(HTTPException) as ei:
-        _authenticate(_FakeRequest({"X-Lago-Signature": "not-a-jwt"}, {}), settings)
+        await _authenticate(_FakeRequest({"X-Lago-Signature": "not-a-jwt"}, {}), settings)
     assert ei.value.status_code == 401
 
     with pytest.raises(HTTPException) as ei2:
-        _authenticate(_FakeRequest({}, {}), settings)
+        await _authenticate(_FakeRequest({}, {}), settings)
     assert ei2.value.status_code == 401
 
 
-def test_authenticate_jwt_rejects_alg_none(lago_keypair):
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_token_with_different_body(lago_keypair):
+    """A valid token signed for body A must NOT validate against body B.
+
+    This is the core CNT-LAGO-1 fix: without the data-claim binding, a single
+    captured genuine token could be attached to any body (setting any tenant's
+    plan tier).
+    """
+    from fastapi import HTTPException
+
+    from contact_ops.api.webhooks import _authenticate
+
+    body_a = {"webhook_type": "subscription.created", "plan_code": "enterprise"}
+    body_b = {"webhook_type": "subscription.created", "plan_code": "free"}
+    token = _sign_lago_jwt(lago_keypair["private_pem"], body_a)
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    with pytest.raises(HTTPException) as ei:
+        await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body_b), settings)
+    assert ei.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_accepts_token_matching_body(lago_keypair):
+    """A valid token whose data claim equals the raw body is accepted."""
+    from contact_ops.api.webhooks import _authenticate
+
+    body = {"webhook_type": "subscription.started", "plan_code": "professional"}
+    token = _sign_lago_jwt(lago_keypair["private_pem"], body)
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_token_missing_data_claim(lago_keypair):
+    """A validly-signed token without a data claim is refused."""
+    from fastapi import HTTPException
+
+    from contact_ops.api.webhooks import _authenticate
+
+    # Sign a token with NO data claim (only iss).
+    token_no_data = jose_jwt.encode(
+        {"iss": "http://lago"},
+        lago_keypair["private_pem"],
+        algorithm="RS256",
+    )
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    with pytest.raises(HTTPException) as ei:
+        await _authenticate(
+            _FakeRequest({"X-Lago-Signature": token_no_data}, {}), settings
+        )
+    assert ei.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_alg_none(lago_keypair):
     """An unsigned (alg:none) token must never validate against the public key."""
     import base64 as _b64
     import json as _json
@@ -240,51 +310,55 @@ def test_authenticate_jwt_rejects_alg_none(lago_keypair):
     settings = _fake_settings(public_key=lago_keypair["public_pem"])
 
     with pytest.raises(HTTPException) as ei:
-        _authenticate(_FakeRequest({"X-Lago-Signature": unsigned}, {}), settings)
+        await _authenticate(_FakeRequest({"X-Lago-Signature": unsigned}, {}), settings)
     assert ei.value.status_code == 401
 
 
-def test_authenticate_unconfigured_fails_closed():
+@pytest.mark.asyncio
+async def test_authenticate_unconfigured_fails_closed():
     """No public key AND no static secret => endpoint disabled (503)."""
     from fastapi import HTTPException
 
     from contact_ops.api.webhooks import _authenticate
 
     with pytest.raises(HTTPException) as ei:
-        _authenticate(_FakeRequest({"X-Lago-Signature": "x"}, {}), _fake_settings())
+        await _authenticate(_FakeRequest({"X-Lago-Signature": "x"}, {}), _fake_settings())
     assert ei.value.status_code == 503
 
 
 # --- opt-in static-secret path (proxy-injected deployments) -----------------
 
 
-def test_authenticate_static_accepts_matching_signature_header():
+@pytest.mark.asyncio
+async def test_authenticate_static_accepts_matching_signature_header():
     from contact_ops.api.webhooks import _authenticate
 
     req = _FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, {})
     # Should not raise.
-    _authenticate(req, _fake_settings(static_secret=_TEST_WH_SECRET))
+    await _authenticate(req, _fake_settings(static_secret=_TEST_WH_SECRET))
 
 
-def test_authenticate_static_accepts_matching_bearer():
+@pytest.mark.asyncio
+async def test_authenticate_static_accepts_matching_bearer():
     from contact_ops.api.webhooks import _authenticate
 
     req = _FakeRequest({"Authorization": f"Bearer {_TEST_WH_SECRET}"}, {})
-    _authenticate(req, _fake_settings(static_secret=_TEST_WH_SECRET))
+    await _authenticate(req, _fake_settings(static_secret=_TEST_WH_SECRET))
 
 
-def test_authenticate_static_rejects_wrong_or_missing_secret():
+@pytest.mark.asyncio
+async def test_authenticate_static_rejects_wrong_or_missing_secret():
     from fastapi import HTTPException
 
     from contact_ops.api.webhooks import _authenticate
 
     settings = _fake_settings(static_secret=_TEST_WH_SECRET)
     with pytest.raises(HTTPException) as ei:
-        _authenticate(_FakeRequest({"X-Lago-Signature": "nope"}, {}), settings)
+        await _authenticate(_FakeRequest({"X-Lago-Signature": "nope"}, {}), settings)
     assert ei.value.status_code == 401
 
     with pytest.raises(HTTPException) as ei2:
-        _authenticate(_FakeRequest({}, {}), settings)
+        await _authenticate(_FakeRequest({}, {}), settings)
     assert ei2.value.status_code == 401
 
 

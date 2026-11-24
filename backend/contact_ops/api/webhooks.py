@@ -191,11 +191,18 @@ def _fetch_lago_public_key(api_url: str) -> str | None:
     return pem
 
 
-def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
+async def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
     """Verify the ``X-Lago-Signature`` RS256 JWT against Lago's public key.
 
     Fails closed (401) on a missing token or any signature/decode error. Only
     RS256 is accepted; ``none`` and HMAC algs are rejected before decode.
+
+    The token's ``data`` claim must equal the raw request body (decoded as
+    UTF-8). Lago signs the exact bytes it sends, so a captured token cannot be
+    attached to a different body: the RSA signature proves authenticity of the
+    *token*, and the ``data`` binding proves the *body* is the one that token
+    was minted for. Without this check a single captured genuine token would
+    validate against any body, letting an attacker set any tenant's plan tier.
     """
     token = _provided_signature(request)
     if not token:
@@ -218,11 +225,10 @@ def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
             detail="invalid webhook signature",
         )
     try:
-        # Signature (+ exp, if present) verification. Lago's token carries an
-        # ``iss``/``data`` payload we do not need to trust here — the RSA
-        # signature against Lago's public key is the authenticity proof. Audience
-        # is not asserted by Lago, so do not require it.
-        jose_jwt.decode(
+        # Signature verification; the decoded payload is checked against the
+        # raw body below. ``data`` is required (Lago always sends it); ``exp``
+        # is verified when present. Audience is not asserted by Lago.
+        payload = jose_jwt.decode(
             token,
             public_key_pem,
             algorithms=_LAGO_JWT_ALGORITHMS,
@@ -235,8 +241,28 @@ def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
             detail="invalid webhook signature",
         ) from exc
 
+    data_claim = payload.get("data")
+    if not isinstance(data_claim, str) or not data_claim:
+        logger.warning("lago_webhook_missing_data_claim")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid webhook signature",
+        )
 
-def _authenticate(request: Request, settings: Any) -> None:
+    raw = await request.body()
+    try:
+        raw_text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raw_text = None
+    if raw_text != data_claim:
+        logger.warning("lago_webhook_body_mismatch")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid webhook signature",
+        )
+
+
+async def _authenticate(request: Request, settings: Any) -> None:
     """Authenticate an inbound Lago webhook. Raises 503/401 on failure.
 
     Default: verify the per-payload RS256 JWT against Lago's public key
@@ -257,7 +283,7 @@ def _authenticate(request: Request, settings: Any) -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="lago webhook not configured",
         )
-    _authenticate_jwt(request, public_key_pem)
+    await _authenticate_jwt(request, public_key_pem)
 
 
 def _resolve_tier(webhook_type: str, plan_code: str | None) -> str | None:
@@ -280,7 +306,7 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
 
     # Fail closed: no verifiable signature (no public key AND no static secret)
     # => the endpoint is disabled, never open.
-    _authenticate(request, settings)
+    await _authenticate(request, settings)
 
     try:
         body = await request.json()
