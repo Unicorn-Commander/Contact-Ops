@@ -425,9 +425,10 @@ async def _prune_lago_events(session: Any) -> int:
     """Delete up to :data:`_LAGO_DEDUPE_PRUNE_LIMIT` rows older than 7 days.
 
     CNT57-R5-5: capped (see the constant for why) and ``SKIP LOCKED`` so two
-    concurrent deliveries never wait on each other's prune. Runs only after an
-    applied (or noop) claim, inside the same admin transaction, never on a
-    duplicate, ignored or failed delivery. Returns the number of rows removed.
+    concurrent deliveries never wait on each other's prune. Returns the number
+    of rows removed. The webhook calls it through
+    :func:`_prune_lago_events_best_effort`, only AFTER the claim + tier write
+    committed, never on a duplicate, ignored or failed delivery.
     """
     result = await session.execute(
         text(
@@ -439,6 +440,28 @@ async def _prune_lago_events(session: Any) -> int:
         {"prune": _LAGO_DEDUPE_PRUNE_SECONDS, "lim": _LAGO_DEDUPE_PRUNE_LIMIT},
     )
     return int(result.rowcount or 0)
+
+
+async def _prune_lago_events_best_effort(session: Any, event_key: str) -> None:
+    """Run the dedupe prune in its own short transaction; never raise.
+
+    CNT58-R6-1: called only after the claim + tier write COMMITTED, so a prune
+    failure (statement timeout, lock, serialization, a dropped connection)
+    cannot roll back a correct entitlement change or turn the delivery into an
+    error. The failure is logged by type only (no exception text, body or
+    token) and the next applied delivery prunes instead.
+    """
+    try:
+        await _prune_lago_events(session)
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001 - housekeeping must never fail the delivery
+        logger.warning(
+            "lago_webhook_prune_failed",
+            error_type=type(exc).__name__,
+            event_key=event_key,
+        )
+        with contextlib.suppress(Exception):
+            await session.rollback()
 
 
 class _AdminDsnMissingError(RuntimeError):
@@ -614,7 +637,8 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
     # together. A duplicate delivery (claim already present) is acked as a
     # no-op so Lago does not retry. An unknown tenant rolls back, so it keeps
     # NO claim (same as every other unactionable event above). If the DB is
-    # unavailable we fail CLOSED (503) so Lago retries (CNT57-R2-2).
+    # unavailable we fail CLOSED (503) so Lago retries (CNT57-R2-2). The dedupe
+    # prune runs only after that commit, in its own transaction (CNT58-R6-1).
     raw_body = await request.body()
     event_key = _lago_event_key(body, raw_body)
 
@@ -645,8 +669,11 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
                     plan_code=plan_code,
                 )
                 if change is not None:
-                    await _prune_lago_events(session)
                     await session.commit()
+                    # CNT58-R6-1: the claim + tier write are committed above;
+                    # the prune is housekeeping in its OWN transaction and can
+                    # never roll back or fail the delivery.
+                    await _prune_lago_events_best_effort(session, event_key)
                 else:
                     await session.rollback()
             else:

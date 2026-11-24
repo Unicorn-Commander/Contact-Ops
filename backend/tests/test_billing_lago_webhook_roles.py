@@ -259,3 +259,40 @@ async def test_webhook_unknown_tenant_is_ignored_and_keeps_no_claim(
     assert resp["reason"] == "unknown tenant"
     assert await _claims(db_engine, _key(body)) == 0
     assert await _tier_events(db_engine, ghost) == 0
+
+
+@pytest.mark.asyncio
+async def test_prune_failure_after_commit_keeps_the_tier_write(
+    monkeypatch: pytest.MonkeyPatch,
+    app_role_maker: Any,
+    committed_tenant: dict[str, Any],
+    db_engine: Any,
+    postgres_container: str,
+) -> None:
+    """CNT58-R6-1: a raising prune cannot roll back or fail a committed write."""
+    import contact_ops.api.webhooks as wh
+
+    _force_runtime_role(monkeypatch, app_role_maker)
+    monkeypatch.setattr(wh, "get_settings", lambda: _settings(postgres_container))
+    pruned: list[bool] = []
+
+    async def _raising_prune(session: Any) -> int:
+        # Do real work in the prune's transaction first, then fail, so the test
+        # also proves the prune transaction is the one that rolls back.
+        await session.execute(text("SELECT 1"))
+        pruned.append(True)
+        raise RuntimeError("fixture: statement timeout")
+
+    monkeypatch.setattr(wh, "_prune_lago_events", _raising_prune)
+
+    tid = committed_tenant["tenant_id"]
+    body = _event(f"evt_prune_{uuid.uuid4().hex}", tid)
+    committed_tenant["keys"].append(_key(body))
+
+    resp = await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
+    assert pruned == [True]
+    assert resp["status"] == "applied"
+    assert (resp["before"], resp["after"]) == ("free", "pro")
+    assert await _tier(db_engine, tid) == "pro"
+    assert await _tier_events(db_engine, tid) == 1
+    assert await _claims(db_engine, _key(body)) == 1
