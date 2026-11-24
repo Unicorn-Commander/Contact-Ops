@@ -25,3 +25,15 @@
   PAT acts with the owner's current role capped at STAFF, and a demoted
   owner's PATs lose the scopes the new role does not carry (admin-only
   scopes for manager or member, everything but `*:read` for viewer).
+- **`confirm_voice_upload` now requires a voice consent token** (CNT-SEC-4,
+  CNT59-R2-3). It indexes speaker embeddings into the same Qdrant
+  collection as `enroll_voice`, so it now enforces the same biometric
+  consent gate: the caller needs the `consent:write` scope (alongside
+  `media:write` and `voice:write`) and must pass `consent_token`, a token
+  from `record_consent` for the sample's person. The token is single-use
+  (its jti is claimed on success; a replay is refused with
+  `CONSENT_TOKEN_INVALID`), must reference an active, unrevoked consent at
+  the current consent text version, and a sample with no person is
+  refused. A call without a token is rejected before anything is indexed.
+  Clients that call `confirm_voice_upload` must call `record_consent`
+  first and pass the returned `consent_token`.
