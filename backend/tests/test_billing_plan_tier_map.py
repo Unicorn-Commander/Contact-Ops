@@ -854,14 +854,88 @@ async def test_webhook_db_connectivity_error_is_503_with_cause(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_webhook_connection_refused_is_503(monkeypatch):
-    """CNT57-R5-3: asyncpg's bare OSError on connect is connectivity too."""
+async def test_webhook_driver_connect_failure_is_503(monkeypatch, tmp_path):
+    """CNT58-R6-3: asyncpg's bare OSError on connect (driver path) is a 503.
+
+    The admin DSN points at a Unix socket directory that has no server, so
+    the real asyncpg connect fails locally with a bare OSError raised inside
+    asyncpg / SQLAlchemy frames. No network is touched.
+    """
     from fastapi import HTTPException
 
-    wh, _rec = _wire_failure(monkeypatch, claim_exc=ConnectionRefusedError("fixture"))
+    import contact_ops.api.webhooks as wh
+
+    rec = _RecordingLogger()
+    dsn = f"${CONTACT_OPS_DATABASE_URL}"
+    monkeypatch.setattr(wh, "logger", rec)
+    monkeypatch.setattr(
+        wh,
+        "get_settings",
+        lambda: _fake_settings(static_secret=_TEST_WH_SECRET, admin_dsn=dsn),
+    )
     with pytest.raises(HTTPException) as ei:
         await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, _R5_3_BODY))
     assert ei.value.status_code == 503
+    assert isinstance(ei.value.__cause__, OSError)
+    events = {e: kw for _lvl, e, kw in rec.records}
+    assert "lago_webhook_db_unavailable" in events
+    _assert_no_secret_logged(rec)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionRefusedError("fixture"),
+        FileNotFoundError("fixture"),
+        TimeoutError("fixture"),
+    ],
+)
+async def test_webhook_os_error_outside_driver_is_not_503(monkeypatch, exc):
+    """CNT58-R6-3: an OSError / TimeoutError NOT from the DB driver is a bug.
+
+    Raised from our own code in the claim + write block, it propagates as a
+    logged 500 instead of being retried forever as "database unavailable".
+    """
+    wh, rec = _wire_failure(monkeypatch, write_exc=exc)
+    with pytest.raises(type(exc)):
+        await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, _R5_3_BODY))
+    events = {e: kw for _lvl, e, kw in rec.records}
+    assert "lago_webhook_db_unavailable" not in events
+    assert events["lago_webhook_unexpected_error"]["error_type"] == type(exc).__name__
+    _assert_no_secret_logged(rec)
+
+
+def test_db_unavailable_classifies_by_origin():
+    """CNT58-R6-3: same OSError type, different origin, different answer."""
+    import asyncio
+
+    from sqlalchemy.exc import OperationalError
+
+    from contact_ops.api.webhooks import _db_unavailable
+
+    assert _db_unavailable(OperationalError("SELECT 1", {}, OSError("fixture")))
+    try:
+        raise ConnectionRefusedError("fixture")
+    except ConnectionRefusedError as plain:
+        assert not _db_unavailable(plain)
+
+    async def _connect() -> BaseException:
+        import asyncpg
+
+        try:
+            await asyncpg.connect(host="/nonexistent-contact-ops-socket-dir", port=5999)
+        except Exception as driver_exc:  # noqa: BLE001 - the error is the subject
+            return driver_exc
+        raise AssertionError("connect unexpectedly succeeded")
+
+    loop = asyncio.new_event_loop()
+    try:
+        driver = loop.run_until_complete(_connect())
+    finally:
+        loop.close()
+    assert isinstance(driver, OSError)
+    assert _db_unavailable(driver)
 
 
 @pytest.mark.asyncio

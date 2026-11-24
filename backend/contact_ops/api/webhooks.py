@@ -540,23 +540,48 @@ async def _write_plan_tier_in_session(
 
 
 # Errors that mean "the database could not be reached or dropped us", where a
-# retry can succeed: these map to 503 so Lago redelivers (CNT57-R5-3). A
-# connection refused at connect time surfaces as a bare OSError from asyncpg.
+# retry can succeed: these map to 503 so Lago redelivers (CNT57-R5-3).
 _DB_UNAVAILABLE_ERRORS: tuple[type[BaseException], ...] = (
     OperationalError,
     InterfaceError,
     DisconnectionError,
     PoolTimeoutError,
-    OSError,
-    TimeoutError,
 )
+
+# Modules whose frames mark the DB driver path. asyncpg raises a bare OSError
+# (ConnectionRefusedError, FileNotFoundError for a missing socket, ...) or a
+# TimeoutError at connect time, and SQLAlchemy does not wrap those.
+_DB_DRIVER_MODULES: tuple[str, ...] = ("asyncpg", "sqlalchemy")
+
+
+def _raised_in_db_driver(exc: BaseException) -> bool:
+    """True when ``exc``'s traceback passes through asyncpg or SQLAlchemy."""
+    tb = exc.__traceback__
+    while tb is not None:
+        module = str(tb.tb_frame.f_globals.get("__name__", ""))
+        if module.split(".", 1)[0] in _DB_DRIVER_MODULES:
+            return True
+        tb = tb.tb_next
+    return False
 
 
 def _db_unavailable(exc: BaseException) -> bool:
-    """True when ``exc`` is a transient DB connectivity failure (retryable)."""
+    """True when ``exc`` is a transient DB connectivity failure (retryable).
+
+    CNT58-R6-3: a bare ``OSError`` / ``TimeoutError`` counts ONLY when it was
+    raised on the DB driver path (its traceback runs through asyncpg or
+    SQLAlchemy). The same types raised anywhere else in the claim + write
+    block (a file, a socket, a timeout in our own code) are bugs, not
+    connectivity, and surface as a logged 500 instead of a 503 retry loop.
+    """
     if isinstance(exc, _DB_UNAVAILABLE_ERRORS):
         return True
-    return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)
+    if isinstance(exc, DBAPIError) and bool(exc.connection_invalidated):
+        return True
+    # TimeoutError is an OSError subclass on 3.11+, so this covers both.
+    if isinstance(exc, OSError):
+        return _raised_in_db_driver(exc)
+    return False
 
 
 def _resolve_tier(webhook_type: str, plan_code: str | None) -> str | None:
