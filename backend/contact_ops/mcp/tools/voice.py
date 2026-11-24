@@ -32,17 +32,23 @@ from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, load_person, register
 from contact_ops.models import MediaAsset, Person, Tenant, VoiceSample
 from contact_ops.models.enums import RetentionClass
+from contact_ops.models.voice_consent import VoiceConsent
 from contact_ops.services.qdrant_voice import (
     EMBEDDING_DIM,
     QdrantVoiceService,
     get_voice_service,
 )
 from contact_ops.services.storage import get_storage_service
+from contact_ops.services.voice_consent import (
+    CURRENT_CONSENT_TEXT_VERSION,
+    get_voice_consent_service,
+)
 
 VOICE_SAMPLE_NOT_FOUND = "VOICE_SAMPLE_NOT_FOUND"
 UPLOAD_NOT_PRESENT = "UPLOAD_NOT_PRESENT"
 EMBEDDING_DIMENSION_MISMATCH = "EMBEDDING_DIMENSION_MISMATCH"
 EMBEDDING_REQUIRED = "EMBEDDING_REQUIRED"
+CONSENT_TOKEN_INVALID = "CONSENT_TOKEN_INVALID"  # noqa: S105
 
 ALLOWED_AUDIO_TYPES = (
     "audio/wav",
@@ -225,6 +231,7 @@ class ConfirmVoiceUploadInput(BaseModel):
     sha256_hex: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     skip_storage_check: bool = False
     confidence: float = Field(default=1.0, ge=0, le=1)
+    consent_token: str = Field(min_length=1)
 
 
 class ConfirmVoiceUploadOutput(ToolOutput):
@@ -237,11 +244,82 @@ class ConfirmVoiceUploadOutput(ToolOutput):
     event_id: uuid.UUID | None = None
 
 
+async def _verify_and_claim_consent(
+    ctx: MCPContext, person_id: uuid.UUID, consent_token: str
+) -> None:
+    """Verify a consent token and claim its jti (single-use).
+
+    Mirrors the consent flow in enroll_voice (voice_match_admin.py):
+    verify the token, check person_id match, load the consent row, and
+    atomically claim the jti in voice_consent_jti_used.
+    """
+    consent_service = get_voice_consent_service()
+
+    try:
+        claims = consent_service.verify_consent_token(consent_token)
+    except Exception as exc:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            f"consent token verification failed: {exc}",
+        ) from exc
+
+    if claims.get("person_id") != str(person_id):
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token person_id does not match voice sample person",
+        )
+
+    jti_raw = claims.get("jti")
+    if not isinstance(jti_raw, str) or not jti_raw:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token missing jti claim",
+        )
+    try:
+        consent_record_id = uuid.UUID(jti_raw)
+    except ValueError as exc:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token jti is not a valid uuid",
+        ) from exc
+
+    consent_row = await ctx.db.get(VoiceConsent, consent_record_id)
+    if (
+        consent_row is None
+        or consent_row.person_id != person_id
+        or consent_row.tenant_id != ctx.tenant_id
+        or consent_row.consent_revoked_at is not None
+        or consent_row.consent_text_version != CURRENT_CONSENT_TEXT_VERSION
+    ):
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token does not reference an active consent for this person",
+        )
+
+    # Claim the jti. ON CONFLICT DO NOTHING makes this atomic: the first
+    # confirm inserts the row, a replay finds it already present and gets no
+    # row back, so it is refused before any Qdrant write.
+    from sqlalchemy import text
+
+    claimed = await ctx.db.execute(
+        text(
+            "INSERT INTO voice_consent_jti_used (jti) VALUES (:jti) "
+            "ON CONFLICT (jti) DO NOTHING RETURNING jti"
+        ),
+        {"jti": str(consent_record_id)},
+    )
+    if claimed.first() is None:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "consent token has already been used",
+        )
+
+
 async def confirm_voice_upload(
     ctx: MCPContext, req: ConfirmVoiceUploadInput
 ) -> ConfirmVoiceUploadOutput:
     require_role(ctx, "STAFF")
-    require_scopes(ctx, ["media:write", "voice:write"])
+    require_scopes(ctx, ["media:write", "voice:write", "consent:write"])
 
     sample = await ctx.db.get(VoiceSample, req.voice_sample_id)
     if sample is None:
@@ -251,6 +329,12 @@ async def confirm_voice_upload(
         raise ToolError(
             VOICE_SAMPLE_NOT_FOUND, "voice sample asset not found in tenant"
         )
+
+    # CNT-SEC-4: verify consent token before writing to Qdrant.
+    # Reuse the same flow as enroll_voice: verify token, check person_id
+    # match, claim the jti (single-use).
+    if sample.person_id is not None:
+        await _verify_and_claim_consent(ctx, sample.person_id, req.consent_token)
 
     if not req.skip_storage_check:
         storage = get_storage_service()
@@ -474,16 +558,16 @@ def register_voice_tools() -> None:
     register(
         name="confirm_voice_upload",
         description=(
-            "Verify the uploaded audio exists, record sha256/size, upsert "
-            "the speaker embedding into Qdrant, and emit the "
-            "voice_sample.confirm action_event. Requires STAFF and "
-            "media:write + voice:write."
+            "Verify the uploaded audio exists, record sha256/size, verify "
+            "the consent token, upsert the speaker embedding into Qdrant, "
+            "and emit the voice_sample.confirm action_event. Requires STAFF "
+            "and media:write + voice:write + consent:write."
         ),
         input_model=ConfirmVoiceUploadInput,
         output_model=ConfirmVoiceUploadOutput,
         handler=confirm_voice_upload,
         required_role="STAFF",
-        required_scopes=("media:write", "voice:write"),
+        required_scopes=("media:write", "voice:write", "consent:write"),
         annotations={
             "readOnlyHint": False,
             "destructiveHint": False,
