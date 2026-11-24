@@ -1313,30 +1313,25 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def _pat_inherited_scope() -> str:
+        """Read-only scopes inherited by PATs with no explicit scope list.
+
+        A PAT minted before CNT-SEC-2 may have an empty ``scopes`` array.
+        Rather than granting a broad default (which included write and admin
+        scopes), an empty-scope PAT is restricted to read-only access so it
+        cannot mutate data, issue further tokens, or apply proposals.
+        """
         return (
             " ".join(
                 [
                     "people:read",
-                    "people:write",
                     "orgs:read",
-                    "orgs:write",
                     "relationships:read",
-                    "relationships:write",
                     "inbox:read",
-                    "inbox:write",
                     "connectors:read",
-                    "connectors:write",
                     "carddav:read",
-                    "carddav:write",
-                    "carddav:admin",
                     "contactops:inbox.review",
                     "dedup:read",
-                    "dedup:propose",
                     "pat:read",
-                    "pat:write",
-                    "dedup:apply",
-                    "proposal:auto-apply",
-                    "proposal:archive",
                 ]
             )
         )
