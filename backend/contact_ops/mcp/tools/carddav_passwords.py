@@ -31,6 +31,7 @@ from contact_ops.mcp.audit_helper import emit_action_event
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
+from contact_ops.mcp.scope_subset import validate_credential_scope_subset
 from contact_ops.mcp.tools.common import ToolOutput, register
 from contact_ops.models.carddav_app_password import CarddavAppPassword
 
@@ -60,6 +61,10 @@ async def generate_carddav_app_password(
 ) -> GenerateAppPasswordOutput:
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("carddav:admin",))
+    # CNT56-R3-3: the app password's scopes are replayed by carddav auth on
+    # every request, so they must be a subset of the caller's scopes (same
+    # class of escalation as the PAT mint; shared helper with the PAT tool).
+    validate_credential_scope_subset(ctx.claims, req.scopes, credential="CardDAV app password")
 
     # 192-bit URL-safe token; ~32 ASCII chars after base64url. Long
     # enough to resist offline brute force, short enough that iOS's

@@ -13,6 +13,8 @@ from contact_ops.core.database import (
     audit_session_maker,
     bind_session_context,
 )
+from contact_ops.mcp.errors import INSUFFICIENT_ROLE, INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.rbac import require_import_role_and_scopes
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.services.vcard_import import (
     MAX_VCARD_SIZE_BYTES,
@@ -36,6 +38,7 @@ async def import_vcard_endpoint(
     auto_approve: str = AUTO_APPROVE_FIELD,
 ) -> VCardImportResult:
     ctx_base = _context_from_request(request)
+    _enforce_import_rbac(ctx_base, _parse_bool(auto_approve))
     body = await _read_limited(file)
     try:
         text_body = decode_vcard_bytes(body)
@@ -126,3 +129,15 @@ def _state_dict(request: Request, key: str, default: dict[str, Any]) -> dict[str
 
 def _parse_bool(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _enforce_import_rbac(ctx: MCPContext, auto_approve: bool) -> None:
+    """Apply the same RBAC as the MCP import tool (shared helper)."""
+    try:
+        require_import_role_and_scopes(ctx, auto_approve)
+    except ToolError as exc:
+        status_code = status.HTTP_403_FORBIDDEN if exc.code in (
+            INSUFFICIENT_ROLE,
+            INSUFFICIENT_SCOPE,
+        ) else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc

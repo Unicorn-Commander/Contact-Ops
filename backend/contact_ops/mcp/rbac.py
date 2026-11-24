@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable
 from typing import Any
 
-from contact_ops.mcp.errors import INSUFFICIENT_ROLE, INSUFFICIENT_SCOPE, ToolError
+import structlog
+
+from contact_ops.mcp.errors import (
+    INSUFFICIENT_ROLE,
+    INSUFFICIENT_SCOPE,
+    TENANT_MISMATCH,
+    ToolError,
+)
 from contact_ops.mcp.registry import MCPContext
 
 ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 KNOWN_SCOPES = frozenset({"admin:debug"})
+
+logger = structlog.get_logger(__name__)
+
+# CNT59-R2-2: PAT ids already warned about, so the WARN fires once per PAT
+# per process. Bounded so a flood of distinct PATs cannot grow it forever.
+_EMPTY_SCOPE_PAT_WARNED: set[str] = set()
+_EMPTY_SCOPE_PAT_WARNED_MAX = 10_000
 
 
 def get_role(claims: dict[str, Any]) -> str:
@@ -45,8 +60,66 @@ def require_scopes(ctx: MCPContext, scopes: Iterable[str]) -> None:
     granted = get_scopes(ctx.claims)
     missing = sorted(required - granted)
     if missing:
+        _warn_empty_scope_pat_write(ctx.claims, missing)
         raise ToolError(
             INSUFFICIENT_SCOPE,
             f"missing required scope(s): {', '.join(missing)}",
             retryable=False,
         )
+
+
+def _warn_empty_scope_pat_write(claims: dict[str, Any], missing: list[str]) -> None:
+    """WARN once when an empty-scope PAT is refused a write (CNT59-R2-2).
+
+    Empty-scope PATs became read-only in CNT-SEC-3. Their owners get one log
+    line (PAT id prefix and owner id, never the token) so an operator can
+    tell them to re-mint the PAT with an explicit scopes list.
+    """
+    if not claims.get("pat_empty_scope"):
+        return
+    if all(scope.endswith(":read") for scope in missing):
+        return
+    pat_id = str(claims.get("pat_id") or "")
+    if not pat_id or pat_id in _EMPTY_SCOPE_PAT_WARNED:
+        return
+    if len(_EMPTY_SCOPE_PAT_WARNED) >= _EMPTY_SCOPE_PAT_WARNED_MAX:
+        _EMPTY_SCOPE_PAT_WARNED.clear()
+    _EMPTY_SCOPE_PAT_WARNED.add(pat_id)
+    logger.warning(
+        "empty_scope_pat_write_refused",
+        pat_id_prefix=pat_id[:8],
+        owner=str(claims.get("uc_uid") or claims.get("sub") or ""),
+    )
+
+
+def require_import_role_and_scopes(ctx: MCPContext, auto_approve: bool) -> None:
+    """RBAC for the CSV/vCard import tools, shared by MCP and REST.
+
+    STAFF + person:write + person:bulk are always required; auto-approving a
+    high-confidence row (auto_approve=True) additionally requires
+    proposal:auto-apply so the review inbox cannot be bypassed. Raises
+    ToolError, which the REST routes translate to 403.
+    """
+    require_role(ctx, "STAFF")
+    require_scopes(ctx, ("person:write", "person:bulk"))
+    if auto_approve:
+        require_scopes(ctx, ("proposal:auto-apply",))
+
+
+def require_tenant_access(ctx: MCPContext, target_tenant_id: uuid.UUID) -> None:
+    """Verify the caller may act on ``target_tenant_id``.
+
+    Canonical cross-tenant rule (CLAUDE.md): the caller's own tenant is always
+    allowed; any other tenant requires the ADMIN role, the only sanctioned
+    cross-tenant path. Raises TENANT_MISMATCH otherwise.
+    """
+    if target_tenant_id == ctx.tenant_id:
+        return
+    if get_role(ctx.claims) != "ADMIN":
+        raise ToolError(
+            TENANT_MISMATCH,
+            f"cross-tenant access to {target_tenant_id} requires ADMIN",
+            retryable=False,
+        )
+
+

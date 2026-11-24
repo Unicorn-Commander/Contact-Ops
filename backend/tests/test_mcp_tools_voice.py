@@ -106,11 +106,38 @@ async def test_upload_voice_sample_requires_staff() -> None:
 @pytest.mark.asyncio
 async def test_confirm_voice_upload_requires_staff() -> None:
     req = ConfirmVoiceUploadInput(
-        voice_sample_id=uuid.uuid4(), sha256_hex="a" * 64
+        voice_sample_id=uuid.uuid4(),
+        sha256_hex="a" * 64,
+        consent_token="dummy-token",
     )
     with pytest.raises(ToolError) as exc:
         await confirm_voice_upload(_ctx("CLIENT", "media:write voice:write"), req)
     assert exc.value.code == INSUFFICIENT_ROLE
+
+
+@pytest.mark.asyncio
+async def test_confirm_voice_upload_requires_consent_scope() -> None:
+    """STAFF with media:write + voice:write but no consent:write is rejected."""
+    req = ConfirmVoiceUploadInput(
+        voice_sample_id=uuid.uuid4(),
+        sha256_hex="a" * 64,
+        consent_token="dummy-token",
+    )
+    with pytest.raises(ToolError) as exc:
+        await confirm_voice_upload(
+            _ctx("STAFF", "media:write voice:write"), req
+        )
+    assert exc.value.code == "INSUFFICIENT_SCOPE"
+
+
+@pytest.mark.asyncio
+async def test_confirm_voice_upload_requires_consent_token() -> None:
+    """ConfirmVoiceUploadInput must include consent_token."""
+    with pytest.raises(ValueError):
+        ConfirmVoiceUploadInput(
+            voice_sample_id=uuid.uuid4(),
+            sha256_hex="a" * 64,
+        )
 
 
 @pytest.mark.asyncio

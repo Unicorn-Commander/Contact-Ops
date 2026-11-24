@@ -98,6 +98,8 @@ def _wrap_mutation(exc: InboxMutationError) -> ToolError:
 async def _handle_list_pending_proposals(
     ctx: MCPContext, payload: ListPendingProposalsInput
 ) -> ListPendingProposalsOutput:
+    # CNT56-R3-7: no tenant_ids body parameter (CLAUDE.md: tenant comes from
+    # the JWT claim). The query is always scoped to the caller's tenant.
     redis = _open_redis()
     try:
         return await list_pending_proposals(

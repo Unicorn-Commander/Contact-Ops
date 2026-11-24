@@ -37,12 +37,13 @@ export type InboxFilters = {
   hipaaOnly?: boolean;
   crossTenantOnly?: boolean;
   caseFileOnly?: boolean;
-  tenantIds?: UUID[];
 };
 
 const PAGE_LIMIT = 50;
 
 function toBackendArgs(f: InboxFilters, cursor?: string): Record<string, unknown> {
+  // CNT56-R3-7: the backend no longer accepts a tenant_ids filter; the list is
+  // always scoped to the caller's tenant (JWT claim). Do NOT send tenant_ids.
   return {
     status: f.status,
     agent_slugs: f.agentSlugs,
@@ -52,7 +53,6 @@ function toBackendArgs(f: InboxFilters, cursor?: string): Record<string, unknown
     hipaa_only: f.hipaaOnly,
     cross_tenant_only: f.crossTenantOnly,
     case_file_only: f.caseFileOnly,
-    tenant_ids: f.tenantIds,
     cursor,
     limit: PAGE_LIMIT,
   };

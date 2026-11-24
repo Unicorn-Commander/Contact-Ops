@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -120,8 +120,34 @@ async def test_dry_run_skips_proposals(monkeypatch: pytest.MonkeyPatch) -> None:
     assert proposed == []
 
 
-def test_rest_and_mcp_return_identical_shape(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_standalone(True)
+def test_rest_and_mcp_return_identical_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REST and MCP must produce identical payloads for the same caller and input.
+
+    Before CNT-SEC-1 the REST /import/vcard endpoint had no RBAC check at all,
+    so the standalone test identity (no roles, no scopes) could import contacts
+    while the MCP twin already required STAFF + person:write + person:bulk. The
+    standalone identity is therefore granted exactly the permissions the MCP
+    path demands for this one test, so both sides run under the same identity
+    through the same gate.
+    """
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    original = JWTValidationMiddleware._standalone_claims  # unpatched, for the wrapper
+
+    def _claims_with_import_role(self) -> dict:
+        claims = original(self)
+        claims["realm_access"] = {"roles": ["STAFF"]}
+        claims["scope"] = "person:write person:bulk"
+        return claims
+
+    monkeypatch.setattr(
+        JWTValidationMiddleware, "_standalone_claims", _claims_with_import_role
+    )
+    from contact_ops.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "STANDALONE_MODE", True)
     monkeypatch.setattr(import_vcard_api, "async_session_maker", _session_factory())
     monkeypatch.setattr(import_vcard_api, "audit_session_maker", _session_factory())
 
@@ -135,8 +161,11 @@ def test_rest_and_mcp_return_identical_shape(monkeypatch: pytest.MonkeyPatch) ->
     rest_payload = response.json()
 
     mcp_payload = _run_async(
-        propose_vcard_records(_ctx(), ProposeVCardRecordsInput(vcard_text=VCARD_ONE, dry_run=True))
+        propose_vcard_records(
+            _ctx(), ProposeVCardRecordsInput(vcard_text=VCARD_ONE, dry_run=True)
+        )
     ).model_dump(mode="json")
+
     assert set(rest_payload) == set(mcp_payload)
     assert rest_payload == mcp_payload
 
@@ -182,12 +211,6 @@ class _FakeSession:
 
     async def rollback(self) -> None:
         return None
-
-
-def _set_standalone(value: bool) -> None:
-    from contact_ops.core.config import get_settings
-
-    get_settings().STANDALONE_MODE = value
 
 
 def _run_async(awaitable: Awaitable[Any]) -> Any:

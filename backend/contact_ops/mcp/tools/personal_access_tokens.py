@@ -15,6 +15,7 @@ from contact_ops.mcp.audit_helper import emit_action_event
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
+from contact_ops.mcp.scope_subset import _validate_pat_scopes
 from contact_ops.mcp.tools.common import ToolOutput, register
 from contact_ops.models.personal_access_token import PersonalAccessToken
 
@@ -74,6 +75,7 @@ async def issue_personal_access_token(
 ) -> IssuePersonalAccessTokenOutput:
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("pat:write",))
+    _validate_pat_scopes(ctx, req.scopes or [])
 
     plaintext = _new_plaintext_token()
     now = datetime.now(UTC)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import uuid
 from datetime import datetime
 from typing import Any, cast
 
@@ -16,7 +15,6 @@ from contact_ops.services.brigade_registration import registration_status
 
 
 class RunDedupAgentNowInput(BaseModel):
-    tenant_id: uuid.UUID | None = None
     since: datetime | None = None
 
 
@@ -25,12 +23,10 @@ class AgentRunOutput(ToolOutput):
 
 
 class RunConfidenceApproverNowInput(BaseModel):
-    tenant_id: uuid.UUID | None = None
     dry_run: bool = False
 
 
 class RunQualityFilterNowInput(BaseModel):
-    tenant_id: uuid.UUID | None = None
     dry_run: bool = False
 
 
@@ -45,10 +41,11 @@ class GetBrigadeRegistrationStatusOutput(ToolOutput):
 
 
 async def run_dedup_agent_now(ctx: MCPContext, req: RunDedupAgentNowInput) -> AgentRunOutput:
+    # CNT56-R3-7: no tenant_id body parameter (CLAUDE.md: tenant comes from
+    # the JWT claim); the agent runs for the caller's tenant only.
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("dedup:apply",))
-    tenant_id = req.tenant_id or ctx.tenant_id
-    result = await run_dedup_agent(ctx.db, tenant_id=tenant_id, since=req.since)
+    result = await run_dedup_agent(ctx.db, tenant_id=ctx.tenant_id, since=req.since)
     return AgentRunOutput(result=result)
 
 
@@ -58,17 +55,17 @@ async def run_confidence_approver_now(
 ) -> AgentRunOutput:
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("proposal:auto-apply",))
-    tenant_id = req.tenant_id or ctx.tenant_id
     return AgentRunOutput(
-        result=await run_confidence_approver(ctx.db, tenant_id=tenant_id, dry_run=req.dry_run)
+        result=await run_confidence_approver(
+            ctx.db, tenant_id=ctx.tenant_id, dry_run=req.dry_run
+        )
     )
 
 
 async def run_quality_filter_now(ctx: MCPContext, req: RunQualityFilterNowInput) -> AgentRunOutput:
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("proposal:archive",))
-    tenant_id = req.tenant_id or ctx.tenant_id
-    result = await run_quality_filter(ctx.db, tenant_id=tenant_id, dry_run=req.dry_run)
+    result = await run_quality_filter(ctx.db, tenant_id=ctx.tenant_id, dry_run=req.dry_run)
     return AgentRunOutput(result=result)
 
 
