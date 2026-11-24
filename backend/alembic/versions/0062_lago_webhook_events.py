@@ -1,0 +1,50 @@
+"""lago_webhook_events: dedupe Lago webhook deliveries (CNT-LAGO-2).
+
+Revision ID: 0062
+Revises: 0061
+Create Date: 2026-11-23
+
+Lago retries failed deliveries and may deliver the same event more than once.
+Without dedup, a replayed (or redelivered) ``subscription.created`` would
+re-run the tier write and emit a duplicate audit event. This table records the
+first-seen key of each Lago event so a duplicate is acked as a no-op (HTTP 200)
+without re-applying the entitlement change.
+
+Key derivation: prefer the Lago event id (``body["id"]``) when present; fall
+back to the SHA-256 hex digest of the raw request body. The key is a 64-char
+SHA-256 hex string in either case, so the column width is fixed.
+
+No tenant column: the event id is globally unique in Lago and the dedup is a
+platform-level nonce store (same pattern as ``provisioning_jti`` and
+``voice_consent_jti_used``), so no RLS is needed.
+
+Downgrade drops the table.
+"""
+
+from collections.abc import Sequence
+
+from alembic import op
+
+revision: str = "0062"
+down_revision: str | None = "0061"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    op.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lago_webhook_events (
+            event_key  text PRIMARY KEY CHECK (length(event_key) = 64),
+            first_seen timestamptz NOT NULL DEFAULT now()
+        )
+        """
+    )
+    op.execute("REVOKE ALL ON lago_webhook_events FROM PUBLIC")
+    op.execute(
+        "GRANT SELECT, INSERT ON lago_webhook_events TO contact_ops_app"
+    )
+
+
+def downgrade() -> None:
+    op.execute("DROP TABLE IF EXISTS lago_webhook_events")

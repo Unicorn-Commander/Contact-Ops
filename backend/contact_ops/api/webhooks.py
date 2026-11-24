@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import hmac
 import threading
 import time
@@ -52,14 +53,22 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request, status
 from jose import jwt as jose_jwt
 from jose.exceptions import JWTError
+from sqlalchemy import text
 
 from contact_ops.billing.catalog import DEFAULT_TIER, tier_for_lago_plan_code
 from contact_ops.billing.plan_admin import PlanTierError, set_tenant_plan_tier
 from contact_ops.core.config import get_settings
+from contact_ops.core.database import async_session_maker
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(tags=["Webhooks"])
+
+# Replay window: a Lago token's iat (or exp) must be within this many seconds
+# of the server clock, allowing up to 2 minutes of future skew. Tokens outside
+# this window are refused, bounding the useful lifetime of a captured token.
+_LAGO_REPLAY_WINDOW_SECONDS = 10 * 60
+_LAGO_FUTURE_SKEW_SECONDS = 2 * 60
 
 # Lago event types that create/refresh an active paid subscription. Lago has used
 # both ``subscription.started`` and ``subscription.created`` across versions; we
@@ -191,7 +200,9 @@ def _fetch_lago_public_key(api_url: str) -> str | None:
     return pem
 
 
-async def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
+async def _authenticate_jwt(
+    request: Request, public_key_pem: str
+) -> dict[str, Any]:
     """Verify the ``X-Lago-Signature`` RS256 JWT against Lago's public key.
 
     Fails closed (401) on a missing token or any signature/decode error. Only
@@ -203,6 +214,12 @@ async def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
     *token*, and the ``data`` binding proves the *body* is the one that token
     was minted for. Without this check a single captured genuine token would
     validate against any body, letting an attacker set any tenant's plan tier.
+
+    The token must carry an ``iat`` or ``exp`` claim within the replay window
+    (10 minutes past, 2 minutes future skew). Tokens without either claim are
+    refused. This bounds the useful lifetime of a captured token.
+
+    Returns the decoded payload on success.
     """
     token = _provided_signature(request)
     if not token:
@@ -241,6 +258,33 @@ async def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
             detail="invalid webhook signature",
         ) from exc
 
+    # Replay window: require iat or exp within the allowed window.
+    iat = payload.get("iat")
+    exp = payload.get("exp")
+    now = time.time()
+    if iat is not None:
+        iat = float(iat)
+        if now - iat > _LAGO_REPLAY_WINDOW_SECONDS or iat - now > _LAGO_FUTURE_SKEW_SECONDS:
+            logger.warning("lago_webhook_iat_outside_window", iat=iat, now=now)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid webhook signature",
+            )
+    elif exp is not None:
+        exp = float(exp)
+        if exp - now > _LAGO_REPLAY_WINDOW_SECONDS + _LAGO_FUTURE_SKEW_SECONDS or now - exp > _LAGO_REPLAY_WINDOW_SECONDS:
+            logger.warning("lago_webhook_exp_outside_window", exp=exp, now=now)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid webhook signature",
+            )
+    else:
+        logger.warning("lago_webhook_no_iat_or_exp")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid webhook signature",
+        )
+
     data_claim = payload.get("data")
     if not isinstance(data_claim, str) or not data_claim:
         logger.warning("lago_webhook_missing_data_claim")
@@ -261,8 +305,12 @@ async def _authenticate_jwt(request: Request, public_key_pem: str) -> None:
             detail="invalid webhook signature",
         )
 
+    return payload
 
-async def _authenticate(request: Request, settings: Any) -> None:
+
+async def _authenticate(
+    request: Request, settings: Any
+) -> dict[str, Any] | None:
     """Authenticate an inbound Lago webhook. Raises 503/401 on failure.
 
     Default: verify the per-payload RS256 JWT against Lago's public key
@@ -270,11 +318,13 @@ async def _authenticate(request: Request, settings: Any) -> None:
     key can be obtained (endpoint disabled). Opt-in: when
     ``LAGO_WEBHOOK_STATIC_SECRET`` is set, constant-time-compare that shared
     secret instead (proxy-injected deployments).
+
+    Returns the decoded JWT payload (JWT path) or None (static-secret path).
     """
     static_secret = (getattr(settings, "LAGO_WEBHOOK_STATIC_SECRET", "") or "").strip()
     if static_secret:
         _authenticate_static(request, static_secret)
-        return
+        return None
 
     public_key_pem = _public_key_cache.get(settings)
     if not public_key_pem:
@@ -283,7 +333,35 @@ async def _authenticate(request: Request, settings: Any) -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="lago webhook not configured",
         )
-    await _authenticate_jwt(request, public_key_pem)
+    return await _authenticate_jwt(request, public_key_pem)
+
+
+def _lago_event_key(body: dict[str, Any], raw_body: bytes) -> str:
+    """Derive a 64-char dedup key for a Lago event.
+
+    Prefers the Lago event id (``body["id"]``) when present; falls back to the
+    SHA-256 hex digest of the raw request body. Both produce a 64-char string.
+    """
+    event_id = body.get("id")
+    if isinstance(event_id, str) and event_id:
+        return hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+    return hashlib.sha256(raw_body).hexdigest()
+
+
+async def _claim_lago_event(session: Any, event_key: str) -> bool:
+    """Attempt to claim a Lago event key. Returns True if first-seen.
+
+    Uses INSERT ... ON CONFLICT DO NOTHING; the row is only inserted if the key
+    is new. A duplicate (row already present) returns False.
+    """
+    result = await session.execute(
+        text(
+            "INSERT INTO lago_webhook_events (event_key) VALUES (:k) "
+            "ON CONFLICT (event_key) DO NOTHING"
+        ),
+        {"k": event_key},
+    )
+    return result.rowcount > 0  # type: ignore[union-attr]
 
 
 def _resolve_tier(webhook_type: str, plan_code: str | None) -> str | None:
@@ -306,7 +384,7 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
 
     # Fail closed: no verifiable signature (no public key AND no static secret)
     # => the endpoint is disabled, never open.
-    await _authenticate(request, settings)
+    jwt_payload = await _authenticate(request, settings)
 
     try:
         body = await request.json()
@@ -320,6 +398,23 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="webhook body must be a JSON object",
         )
+
+    # Dedupe: claim the event key before processing. A duplicate delivery is
+    # acked as a no-op so Lago does not retry. If the DB is unavailable the
+    # check is skipped (fail-open) so a transient DB outage does not block
+    # genuine deliveries; the replay-window check still bounds the risk.
+    raw_body = await request.body()
+    event_key = _lago_event_key(body, raw_body)
+
+    try:
+        async with async_session_maker() as session:
+            first_seen = await _claim_lago_event(session, event_key)
+            await session.commit()
+        if not first_seen:
+            logger.info("lago_webhook_duplicate", event_key=event_key)
+            return {"status": "duplicate", "reason": "event already processed"}
+    except Exception:
+        logger.warning("lago_webhook_dedupe_db_unavailable")
 
     webhook_type = str(body.get("webhook_type") or "")
     subscription = body.get("subscription")

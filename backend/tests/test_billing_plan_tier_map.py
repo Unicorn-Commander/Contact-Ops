@@ -133,12 +133,30 @@ def lago_keypair():
     return {"private_pem": private_pem, "public_pem": public_pem}
 
 
-def _sign_lago_jwt(private_pem: str, body: dict | None = None) -> str:
-    """Sign a webhook body the way real Lago does (RS256, ``data`` claim)."""
+def _sign_lago_jwt(
+    private_pem: str,
+    body: dict | None = None,
+    *,
+    iat: int | None = None,
+    exp: int | None = None,
+) -> str:
+    """Sign a webhook body the way real Lago does (RS256, ``data`` claim).
+
+    Includes ``iat`` (and optionally ``exp``) so the replay-window check passes.
+    """
     import json as _json
+    import time as _time
+
+    claims: dict = {
+        "data": _json.dumps(body or {}),
+        "iss": "http://lago",
+    }
+    claims["iat"] = iat if iat is not None else int(_time.time())
+    if exp is not None:
+        claims["exp"] = exp
 
     return jose_jwt.encode(
-        {"data": _json.dumps(body or {}), "iss": "http://lago"},
+        claims,
         private_pem,
         algorithm="RS256",
     )
@@ -324,6 +342,193 @@ async def test_authenticate_unconfigured_fails_closed():
     with pytest.raises(HTTPException) as ei:
         await _authenticate(_FakeRequest({"X-Lago-Signature": "x"}, {}), _fake_settings())
     assert ei.value.status_code == 503
+
+
+# --- replay window (CNT-LAGO-2) ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_stale_iat(lago_keypair):
+    """A token with iat more than 10 minutes in the past is refused."""
+    import time as _time
+
+    from fastapi import HTTPException
+
+    from contact_ops.api.webhooks import _authenticate
+
+    body = {"webhook_type": "subscription.created"}
+    stale_iat = int(_time.time()) - 11 * 60  # 11 minutes ago
+    token = _sign_lago_jwt(lago_keypair["private_pem"], body, iat=stale_iat)
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    with pytest.raises(HTTPException) as ei:
+        await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
+    assert ei.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_future_iat(lago_keypair):
+    """A token with iat more than 2 minutes in the future is refused."""
+    import time as _time
+
+    from fastapi import HTTPException
+
+    from contact_ops.api.webhooks import _authenticate
+
+    body = {"webhook_type": "subscription.created"}
+    future_iat = int(_time.time()) + 3 * 60  # 3 minutes in the future
+    token = _sign_lago_jwt(lago_keypair["private_pem"], body, iat=future_iat)
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    with pytest.raises(HTTPException) as ei:
+        await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
+    assert ei.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_accepts_fresh_iat(lago_keypair):
+    """A token with iat within the last 10 minutes is accepted."""
+    import time as _time
+
+    from contact_ops.api.webhooks import _authenticate
+
+    body = {"webhook_type": "subscription.created"}
+    fresh_iat = int(_time.time()) - 5 * 60  # 5 minutes ago
+    token = _sign_lago_jwt(lago_keypair["private_pem"], body, iat=fresh_iat)
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_no_iat_no_exp(lago_keypair):
+    """A token with neither iat nor exp is refused."""
+    import json as _json
+
+    from fastapi import HTTPException
+
+    from contact_ops.api.webhooks import _authenticate
+
+    # Sign a token with no iat and no exp.
+    token_no_time = jose_jwt.encode(
+        {"data": _json.dumps({}), "iss": "http://lago"},
+        lago_keypair["private_pem"],
+        algorithm="RS256",
+    )
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    with pytest.raises(HTTPException) as ei:
+        await _authenticate(
+            _FakeRequest({"X-Lago-Signature": token_no_time}, {}), settings
+        )
+    assert ei.value.status_code == 401
+
+
+# --- event dedupe (CNT-LAGO-2) ----------------------------------------------
+
+
+def test_lago_event_key_prefers_event_id():
+    """The dedup key uses the Lago event id when present."""
+    from contact_ops.api.webhooks import _lago_event_key
+
+    body = {"id": "evt_abc123", "webhook_type": "subscription.created"}
+    key = _lago_event_key(body, b"raw")
+    # Key is the sha256 of the event id, not the raw body.
+    import hashlib
+
+    assert key == hashlib.sha256(b"evt_abc123").hexdigest()
+    assert len(key) == 64
+
+
+def test_lago_event_key_falls_back_to_body_hash():
+    """Without an event id, the key is the sha256 of the raw body."""
+    from contact_ops.api.webhooks import _lago_event_key
+
+    import hashlib
+
+    body = {"webhook_type": "subscription.created"}
+    raw = b'{"webhook_type": "subscription.created"}'
+    key = _lago_event_key(body, raw)
+    assert key == hashlib.sha256(raw).hexdigest()
+    assert len(key) == 64
+
+
+@pytest.mark.asyncio
+async def test_webhook_duplicate_event_is_noop(monkeypatch):
+    """A second delivery of the same Lago event is acked as a duplicate.
+
+    Mocks _claim_lago_event to simulate the DB dedup table without requiring
+    a real database connection.
+    """
+    import contact_ops.api.webhooks as wh
+
+    tenant_id = "11111111-1111-1111-1111-111111111111"
+    body = {
+        "id": "evt_test_001",
+        "webhook_type": "subscription.created",
+        "subscription": {
+            "external_customer_id": tenant_id,
+            "plan_code": "professional",
+        },
+    }
+
+    calls = {"n": 0}
+
+    async def _fake_set(**kwargs):
+        calls["n"] += 1
+
+        class _Change:
+            changed = True
+            before = "free"
+            after = kwargs["new_tier"]
+            event_id = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
+
+        return _Change()
+
+    # Track which event keys have been "claimed" to simulate the DB table.
+    claimed: set[str] = set()
+
+    async def _fake_claim(session, event_key: str) -> bool:
+        if event_key in claimed:
+            return False
+        claimed.add(event_key)
+        return True
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, *args, **kwargs):
+            pass
+
+        async def commit(self):
+            pass
+
+    class _FakeFactory:
+        def __call__(self):
+            return _FakeSession()
+
+    monkeypatch.setattr(wh, "get_settings", lambda: _fake_settings(static_secret=_TEST_WH_SECRET))
+    monkeypatch.setattr(wh, "set_tenant_plan_tier", _fake_set)
+    monkeypatch.setattr(wh, "_claim_lago_event", _fake_claim)
+    monkeypatch.setattr(wh, "async_session_maker", _FakeFactory())
+
+    # First delivery: claim succeeds, event is processed.
+    resp1 = await wh.lago_webhook(
+        _FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, body)
+    )
+    assert resp1["status"] == "applied"
+    assert calls["n"] == 1
+
+    # Second delivery of the same event: deduped, no-op.
+    resp2 = await wh.lago_webhook(
+        _FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, body)
+    )
+    assert resp2["status"] == "duplicate"
+    assert calls["n"] == 1  # set_tenant_plan_tier NOT called again
 
 
 # --- opt-in static-secret path (proxy-injected deployments) -----------------
