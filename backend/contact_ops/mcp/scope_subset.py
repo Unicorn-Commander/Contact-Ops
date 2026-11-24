@@ -66,4 +66,8 @@ def _validate_pat_scopes(ctx: MCPContext, requested: list[str]) -> None:
     )
 
 
-__all__ = ["PRIVILEGED_CREDENTIAL_SCOPES", "_validate_pat_scopes", "validate_credential_scope_subset"]
+__all__ = [
+    "PRIVILEGED_CREDENTIAL_SCOPES",
+    "_validate_pat_scopes",
+    "validate_credential_scope_subset",
+]

@@ -192,9 +192,8 @@ async def list_pending_proposals(
 ) -> ListPendingProposalsOutput:
     """Execute the inbox list query and assemble Proposals + Clusters.
 
-    ``caller_tenant_id`` is the tenant whose RLS context is active. When
-    ``payload.tenant_ids`` is None we pass ``caller_tenant_id`` only;
-    "all tenants" mode is left to a future federation-aware version.
+    ``caller_tenant_id`` is the tenant whose RLS context is active; the list
+    is always scoped to it (no cross-tenant filter exists on the input).
     """
     where, params, target_status = _build_where(payload, caller_tenant_id)
 
@@ -526,13 +525,8 @@ def _build_where(
     where: list[str] = []
     params: dict[str, Any] = {}
 
-    if payload.tenant_ids is None:
-        where.append("ae.tenant_id = CAST(:tenant AS uuid)")
-        params["tenant"] = str(caller_tenant_id)
-    else:
-        ids = [str(t) for t in payload.tenant_ids]
-        where.append("ae.tenant_id = ANY(CAST(:tenants AS uuid[]))")
-        params["tenants"] = ids
+    where.append("ae.tenant_id = CAST(:tenant AS uuid)")
+    params["tenant"] = str(caller_tenant_id)
 
     target_status = payload.status
     if target_status == "resolved":

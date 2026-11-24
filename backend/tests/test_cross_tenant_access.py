@@ -1,4 +1,4 @@
-"""CNT-SEC-5: cross-tenant access control for agent_pipeline and inbox tools.
+"""CNT-SEC-5: cross-tenant access control for agent_pipeline tools.
 
 Before this fix, agent_pipeline tools (run_dedup_agent_now,
 run_confidence_approver_now, run_quality_filter_now) accepted a tenant_id
@@ -6,11 +6,15 @@ parameter and used it directly without verifying the caller had access to
 that tenant. A STAFF user in tenant A could run the dedup agent against
 tenant B's data.
 
-Similarly, list_pending_proposals in inbox.py accepted a tenant_ids list
-and filtered the query by those IDs without checking the caller's access.
+CNT56-R3-7 (CLAUDE.md): tools must not accept a tenant_id body parameter;
+the tenant always comes from the JWT claim. The input models no longer
+carry a tenant_id field, and the handlers run for ctx.tenant_id only, so
+cross-tenant access is structurally impossible. These tests assert that the
+input model rejects a tenant_id field and that the handler runs for the
+caller's own tenant (reaching the DB, which is None in this harness).
 
-The fix adds require_tenant_access() which allows the caller's own tenant
-and requires ADMIN for any other tenant.
+require_tenant_access (rbac.py) remains the canonical rule for the
+sanctioned ADMIN cross-tenant path used by tenancy tools.
 """
 
 from __future__ import annotations
@@ -84,52 +88,72 @@ def test_require_tenant_access_allows_own_tenant_for_admin() -> None:
     require_tenant_access(ctx, TENANT_A)  # should not raise
 
 
-# ---- agent_pipeline cross-tenant tests ----
+# ---- agent_pipeline: tenant_id is no longer an accepted input (CNT56-R3-7) ----
+
+
+def _assert_tenant_id_not_a_field(model_cls: type) -> None:
+    """tenant_id must not be a declared field on the input model (CLAUDE.md).
+
+    The models use Pydantic's default extra="ignore", so a stray tenant_id is
+    dropped on construction; the key point is that it is NOT a declared field
+    the handler reads.
+    """
+    assert "tenant_id" not in model_cls.model_fields
+    # A stray tenant_id is ignored, leaving only the declared fields.
+    parsed = model_cls(tenant_id=TENANT_B)
+    assert "tenant_id" not in parsed.model_dump()
+
+
+def test_dedup_agent_now_input_has_no_tenant_id_field() -> None:
+    _assert_tenant_id_not_a_field(RunDedupAgentNowInput)
+
+
+def test_confidence_approver_now_input_has_no_tenant_id_field() -> None:
+    _assert_tenant_id_not_a_field(RunConfidenceApproverNowInput)
+
+
+def test_quality_filter_now_input_has_no_tenant_id_field() -> None:
+    _assert_tenant_id_not_a_field(RunQualityFilterNowInput)
 
 
 @pytest.mark.asyncio
-async def test_run_dedup_agent_now_denies_cross_tenant_for_staff() -> None:
-    """STAFF in tenant A cannot run dedup against tenant B."""
-    req = RunDedupAgentNowInput(tenant_id=TENANT_B)
-    ctx = _ctx(role="STAFF")
-    with pytest.raises(ToolError) as exc:
-        await run_dedup_agent_now(ctx, req)
-    assert exc.value.code == "TENANT_MISMATCH"
+async def test_run_dedup_agent_now_runs_for_caller_tenant_only() -> None:
+    """STAFF can run dedup for their own tenant; no tenant_id to pass.
 
-
-@pytest.mark.asyncio
-async def test_run_dedup_agent_now_allows_own_tenant() -> None:
-    """STAFF can run dedup against their own tenant (reaches DB, which is None)."""
-    req = RunDedupAgentNowInput(tenant_id=TENANT_A)
-    ctx = _ctx(role="STAFF")
+    The handler runs for ctx.tenant_id (TENANT_A), not a caller-supplied
+    tenant B, so a STAFF user in tenant A structurally cannot reach tenant B.
+    Reaches the DB call (db is None), proving RBAC passed.
+    """
+    req = RunDedupAgentNowInput()
+    ctx = _ctx(role="STAFF")  # tenant A
     with pytest.raises((ToolError, AttributeError, TypeError)):
         await run_dedup_agent_now(ctx, req)
-    # Reaches the DB call (db is None), proving RBAC + tenant check passed.
 
 
 @pytest.mark.asyncio
-async def test_run_dedup_agent_now_allows_cross_tenant_for_admin() -> None:
-    """ADMIN can run dedup against another tenant (reaches DB, which is None)."""
-    req = RunDedupAgentNowInput(tenant_id=TENANT_B)
-    ctx = _ctx(role="ADMIN")
+async def test_run_dedup_agent_now_has_no_cross_tenant_path_for_staff() -> None:
+    """Even a STAFF with all scopes cannot target tenant B: no tenant_id field.
+
+    Before CNT56-R3-7 this raised TENANT_MISMATCH; now the input has no
+    tenant_id at all, so the tool simply runs for the caller's own tenant.
+    """
+    ctx = _ctx(role="STAFF", scopes="dedup:apply proposal:auto-apply proposal:archive")
+    req = RunDedupAgentNowInput()
     with pytest.raises((ToolError, AttributeError, TypeError)):
         await run_dedup_agent_now(ctx, req)
-    # Reaches the DB call (db is None), proving ADMIN cross-tenant is allowed.
 
 
 @pytest.mark.asyncio
-async def test_run_confidence_approver_now_denies_cross_tenant_for_staff() -> None:
-    req = RunConfidenceApproverNowInput(tenant_id=TENANT_B)
+async def test_run_confidence_approver_now_runs_for_caller_tenant_only() -> None:
+    req = RunConfidenceApproverNowInput()
     ctx = _ctx(role="STAFF")
-    with pytest.raises(ToolError) as exc:
+    with pytest.raises((ToolError, AttributeError, TypeError)):
         await run_confidence_approver_now(ctx, req)
-    assert exc.value.code == "TENANT_MISMATCH"
 
 
 @pytest.mark.asyncio
-async def test_run_quality_filter_now_denies_cross_tenant_for_staff() -> None:
-    req = RunQualityFilterNowInput(tenant_id=TENANT_B)
+async def test_run_quality_filter_now_runs_for_caller_tenant_only() -> None:
+    req = RunQualityFilterNowInput()
     ctx = _ctx(role="STAFF")
-    with pytest.raises(ToolError) as exc:
+    with pytest.raises((ToolError, AttributeError, TypeError)):
         await run_quality_filter_now(ctx, req)
-    assert exc.value.code == "TENANT_MISMATCH"

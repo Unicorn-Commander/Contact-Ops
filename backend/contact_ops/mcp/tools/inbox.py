@@ -30,7 +30,6 @@ from redis.asyncio import Redis
 
 from contact_ops.core.config import get_settings
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
-from contact_ops.mcp.rbac import require_tenant_access
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import register
 from contact_ops.schemas.inbox import (
@@ -99,12 +98,8 @@ def _wrap_mutation(exc: InboxMutationError) -> ToolError:
 async def _handle_list_pending_proposals(
     ctx: MCPContext, payload: ListPendingProposalsInput
 ) -> ListPendingProposalsOutput:
-    # CNT-SEC-5: verify each requested tenant is the caller's own or the
-    # caller is ADMIN. Without this, a STAFF user could pass tenant_ids for
-    # other tenants and read their proposals.
-    if payload.tenant_ids:
-        for tid in payload.tenant_ids:
-            require_tenant_access(ctx, tid)
+    # CNT56-R3-7: no tenant_ids body parameter (CLAUDE.md: tenant comes from
+    # the JWT claim). The query is always scoped to the caller's tenant.
     redis = _open_redis()
     try:
         return await list_pending_proposals(

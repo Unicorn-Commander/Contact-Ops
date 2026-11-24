@@ -156,7 +156,6 @@ function InboxCockpit() {
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
   const [bulkConfirmCount, setBulkConfirmCount] = useState(0);
   const [conflictsOnly, setConflictsOnly] = useState(false);
-  const [tenantIds, setTenantIds] = useState<string[] | undefined>(undefined);
   const [agentFilter, setAgentFilter] = useState<string | null>(null);
   const [hipaaOnlyFromUrl, setHipaaOnlyFromUrl] = useState(false);
   const [qualityFilter, setQualityFilter] = useState<QualityFilterState>(EMPTY_QUALITY_FILTER);
@@ -177,10 +176,8 @@ function InboxCockpit() {
 
   function readUrlParams() {
     const params = new URLSearchParams(window.location.search);
-    const tenantParam = params.get("tenant");
     const agentParam = params.get("agent");
     const hipaaParam = params.get("hipaa_only");
-    setTenantIds(tenantParam ? [tenantParam] : undefined);
     setAgentFilter(agentParam);
     setHipaaOnlyFromUrl(hipaaParam === "true");
     setQualityFilter(readQualityFilterFromUrl(params));
@@ -202,11 +199,10 @@ function InboxCockpit() {
     () => ({
       status: view === "needs-review" ? "proposed" : view === "snoozed" ? "snoozed" : "resolved",
       conflictsOnly: conflictsOnly || undefined,
-      tenantIds: tenantIds,
       agentSlugs: agentFilter ? [agentFilter] : undefined,
       hipaaOnly: hipaaOnlyFromUrl || undefined,
     }),
-    [view, conflictsOnly, tenantIds, agentFilter, hipaaOnlyFromUrl],
+    [view, conflictsOnly, agentFilter, hipaaOnlyFromUrl],
   );
   const list = useInboxList(filters);
   const approve = useApproveMutation(filters);

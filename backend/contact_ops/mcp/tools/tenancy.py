@@ -33,11 +33,15 @@ from contact_ops.mcp.errors import (
     INSUFFICIENT_ROLE,
     PERSON_NOT_FOUND,
     STALE_ETAG,
-    TENANT_MISMATCH,
     ToolError,
 )
 from contact_ops.mcp.idempotency import check_or_register, store_result
-from contact_ops.mcp.rbac import get_role, require_role, require_scopes
+from contact_ops.mcp.rbac import (
+    get_role,
+    require_role,
+    require_scopes,
+    require_tenant_access,
+)
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, register, stable_hash
 from contact_ops.models import (
@@ -74,17 +78,12 @@ CONSENT_BASES = tuple(member.value for member in ConsentBasis)
 
 
 def _require_target_tenant(ctx: MCPContext, target_tenant_id: uuid.UUID) -> None:
-    """STAFF/MANAGER cannot reach across tenants; ADMIN can."""
-    if target_tenant_id == ctx.tenant_id:
-        return
-    role_roles = ctx.claims.get("realm_access", {}).get("roles", [])
-    roles_upper = {str(role).upper() for role in role_roles}
-    if "ADMIN" not in roles_upper:
-        raise ToolError(
-            TENANT_MISMATCH,
-            "target tenant does not match caller's tenant",
-            hint="ADMIN role required for cross-tenant operations",
-        )
+    """STAFF/MANAGER cannot reach across tenants; ADMIN can.
+
+    Shared implementation in mcp/rbac.py (require_tenant_access) so the
+    cross-tenant rule is enforced identically by every tenant-scoped tool.
+    """
+    require_tenant_access(ctx, target_tenant_id)
 
 
 async def _load_tenant(

@@ -113,14 +113,13 @@ class ProposalCluster(BaseModel):
 class ListPendingProposalsInput(BaseModel):
     """Filter shape locked-in by Aaron's B1 answer.
 
-    tenant_ids=None means 'all tenants the caller can see' (frontend "All
-    tenants" mode). Personal-org separation is enforced backend-side per
+    The list is always scoped to the caller's tenant (JWT claim); there is no
+    tenant_ids filter. Personal-org separation is enforced backend-side per
     C2/D6 — see services/inbox_query.py.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    tenant_ids: list[uuid.UUID] | None = None
     status: ProposalStatusFilter = "proposed"
     agent_slugs: list[str] | None = None
     confidence_min: float | None = Field(default=None, ge=0, le=1)
