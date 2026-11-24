@@ -462,6 +462,7 @@ async def test_get_person_contact_expansions_use_person_read_scope(db_session):
         writer,
         CreatePersonInput(
             display_name="PAT Expansion Target",
+            category="PROSPECT",
             emails=[{"address": "REMOVED"}],
             phones=[{"e164": "+15551230001"}],
         ),
