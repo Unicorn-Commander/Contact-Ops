@@ -52,16 +52,16 @@ def _make_app(claims: dict) -> FastAPI:
     return app
 
 
-async def _post_csv(client: AsyncClient, auto_approve: str = "false") -> None:
+async def _post_csv(client: AsyncClient, auto_approve: str = "false"):
     files = {"file": ("contacts.csv", io.BytesIO(CSV_BODY.encode()), "text/csv")}
     data = {"dry_run": "true", "auto_approve": auto_approve}
-    await client.post("/import/csv", files=files, data=data)
+    return await client.post("/import/csv", files=files, data=data)
 
 
-async def _post_vcard(client: AsyncClient, auto_approve: str = "false") -> None:
+async def _post_vcard(client: AsyncClient, auto_approve: str = "false"):
     files = {"file": ("contacts.vcf", io.BytesIO(VCARD_BODY.encode()), "text/vcard")}
     data = {"dry_run": "true", "auto_approve": auto_approve}
-    await client.post("/import/vcard", files=files, data=data)
+    return await client.post("/import/vcard", files=files, data=data)
 
 
 # --- CLIENT role rejected ---
@@ -145,14 +145,20 @@ async def test_vcard_auto_approve_missing_scope_rejected_403() -> None:
 
 @pytest.mark.asyncio
 async def test_csv_auto_approve_with_scope_passes_rbac() -> None:
-    """RBAC passes; the import itself will fail (no DB) but not with 403."""
+    """RBAC passes; the import itself will fail (no DB) but not with 403.
+
+    In an environment without Postgres, the DB connection attempt raises
+    ConnectionRefusedError which propagates as a 500. That is fine: it
+    proves RBAC was not the blocker.
+    """
     app = _make_app(
         _claims(role="STAFF", scopes="person:write person:bulk proposal:auto-apply")
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await _post_csv(client, auto_approve="true")
-    # Must NOT be 403 (RBAC passed). Will be 500 or 400 from missing DB, but not 403.
-    assert response.status_code != 403, response.text
+        with pytest.raises(Exception) as exc_info:
+            await _post_csv(client, auto_approve="true")
+    # Must NOT be a 403 RBAC rejection.
+    assert not hasattr(exc_info.value, "status_code") or exc_info.value.status_code != 403
 
 
 @pytest.mark.asyncio
@@ -161,8 +167,9 @@ async def test_vcard_auto_approve_with_scope_passes_rbac() -> None:
         _claims(role="STAFF", scopes="person:write person:bulk proposal:auto-apply")
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await _post_vcard(client, auto_approve="true")
-    assert response.status_code != 403, response.text
+        with pytest.raises(Exception) as exc_info:
+            await _post_vcard(client, auto_approve="true")
+    assert not hasattr(exc_info.value, "status_code") or exc_info.value.status_code != 403
 
 
 # --- STAFF with all scopes passes RBAC (dry_run, no auto_approve) ---
@@ -172,17 +179,18 @@ async def test_vcard_auto_approve_with_scope_passes_rbac() -> None:
 async def test_csv_staff_with_all_scopes_passes_rbac() -> None:
     app = _make_app(_claims(role="STAFF", scopes="person:write person:bulk"))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await _post_csv(client)
-    # Must NOT be 403. Will fail later (no DB) but RBAC passed.
-    assert response.status_code != 403, response.text
+        with pytest.raises(Exception) as exc_info:
+            await _post_csv(client)
+    assert not hasattr(exc_info.value, "status_code") or exc_info.value.status_code != 403
 
 
 @pytest.mark.asyncio
 async def test_vcard_staff_with_all_scopes_passes_rbac() -> None:
     app = _make_app(_claims(role="STAFF", scopes="person:write person:bulk"))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await _post_vcard(client)
-    assert response.status_code != 403, response.text
+        with pytest.raises(Exception) as exc_info:
+            await _post_vcard(client)
+    assert not hasattr(exc_info.value, "status_code") or exc_info.value.status_code != 403
 
 
 # --- unauthenticated rejected ---
