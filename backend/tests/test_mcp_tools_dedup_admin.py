@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import text
-from contact_ops.mcp.errors import HIPAA_BLOCKED, INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.errors import HIPAA_BLOCKED, PERSON_NOT_FOUND, ToolError
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.dedup_admin import (
     DedupStatusInput,
@@ -128,7 +128,7 @@ async def test_propose_merge_personal_refused_for_service_without_scope(db_sessi
             ctx,
             ProposeMergeInput(person_a_id=a_id, person_b_id=b_id, reason="probe"),
         )
-    assert exc_info.value.code == INSUFFICIENT_SCOPE
+    assert exc_info.value.code == PERSON_NOT_FOUND
 
 
 async def test_propose_merge_happy_path(db_session, seeded_tenants):

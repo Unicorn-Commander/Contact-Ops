@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.errors import PERSON_NOT_FOUND, ToolError
 from contact_ops.mcp.tools.people import IdentityLinkSearchInput, search_people_for_identity_link
 from contact_ops.models import Person
 from contact_ops.models.enums import ContactCategory, MergeStatus, PersonKind
@@ -148,7 +148,7 @@ async def test_person_readers_refuse_personal_for_service_without_scope(reader: 
     ctx = make_ctx(db, "service", "person:read name:read identifier:read relationship:read proposal:read")
     with pytest.raises(ToolError) as exc:
         await _call_reader(reader, ctx, personal.id)
-    assert exc.value.code == INSUFFICIENT_SCOPE
+    assert exc.value.code == PERSON_NOT_FOUND
     assert db.statements == []
 
 
@@ -225,7 +225,7 @@ async def test_list_relationships_skips_personal_other_for_service_without_scope
 async def test_list_relationships_refuses_personal_anchor_for_service_without_scope() -> None:
     with pytest.raises(ToolError) as exc:
         await _relationships("service", "", ContactCategory.PERSONAL)
-    assert exc.value.code == INSUFFICIENT_SCOPE
+    assert exc.value.code == PERSON_NOT_FOUND
 
 
 @pytest.mark.asyncio
@@ -306,4 +306,27 @@ async def test_list_employments_person_path_refuses_personal_for_service_without
     ctx = make_ctx(FakeDB([personal]), "service", "org:read person:read")
     with pytest.raises(ToolError) as exc:
         await list_employments(ctx, ListEmploymentsInput(person_id=personal.id))
-    assert exc.value.code == INSUFFICIENT_SCOPE
+    assert exc.value.code == PERSON_NOT_FOUND
+
+
+# CNT60-R4-4: a fenced point read is not an existence oracle
+
+
+@pytest.mark.asyncio
+async def test_fenced_point_read_matches_unknown_id_for_service() -> None:
+    from contact_ops.mcp.tools.common import load_person
+
+    personal = make_person("Pat Personal", ContactCategory.PERSONAL)
+    merged = make_person("Mia Merged", ContactCategory.PERSONAL)
+    merged.merge_status = MergeStatus.merged_into
+    merged.merged_into_id = uuid.uuid4()
+    ctx = make_ctx(FakeDB([personal, merged]), "service", "person:read")
+
+    seen = []
+    for pid in (uuid.uuid4(), personal.id, merged.id):
+        with pytest.raises(ToolError) as exc:
+            await load_person(ctx, pid, for_read=True)
+        seen.append((exc.value.code, exc.value.message, exc.value.hint))
+    assert seen[0] == (PERSON_NOT_FOUND, "person not found", None)
+    assert seen[1] == seen[0]
+    assert seen[2] == seen[0]  # no merged-into hint for a hidden id

@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.errors import PERSON_NOT_FOUND, ToolError
 from contact_ops.models.enums import ContactCategory
 from contact_ops.services.contact_category import READ_PERSONAL_SCOPE
 from tests.test_mcp_personal_fence import FakeDB, _Rows, make_ctx, make_person
@@ -53,8 +53,8 @@ async def expect(who_outcome: str, call: Any) -> Any:
     if who_outcome == "denied":
         with pytest.raises(ToolError) as exc:
             await call()
-        assert exc.value.code == INSUFFICIENT_SCOPE
-        assert "contacts:read_personal" in exc.value.message
+        assert exc.value.code == PERSON_NOT_FOUND
+        assert exc.value.message == "person not found"
         return None
     return await call()
 

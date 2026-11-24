@@ -9,13 +9,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 
-from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, VALIDATION_FAILED, ToolError
+from contact_ops.mcp.errors import PERSON_NOT_FOUND, VALIDATION_FAILED, ToolError
 from contact_ops.mcp.idempotency import check_or_register, store_result
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import personal_ids_among, register, stable_hash
 from contact_ops.models.note import Note
-from contact_ops.services.contact_category import READ_PERSONAL_SCOPE
 
 NOTE_NOT_FOUND = "NOTE_NOT_FOUND"
 NOTE_DELETE_FORBIDDEN = "NOTE_DELETE_FORBIDDEN"
@@ -151,11 +150,7 @@ async def _assert_person_target_readable(ctx: MCPContext, target_id: str) -> Non
     except ValueError:
         return
     if await personal_ids_among(ctx, [person_id]):
-        raise ToolError(
-            INSUFFICIENT_SCOPE,
-            f"missing required scope(s): {READ_PERSONAL_SCOPE}",
-            retryable=False,
-        )
+        raise ToolError(PERSON_NOT_FOUND, "person not found", retryable=False)
 
 
 def _resolve_target_id(ctx: MCPContext, target_type: TargetType, target_id: str | None) -> str:
