@@ -80,9 +80,9 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter(tags=["Webhooks"])
 
-# Replay window: a Lago token's iat (or exp) must be within this many seconds
-# of the server clock, allowing up to 2 minutes of future skew. Tokens outside
-# this window are refused, bounding the useful lifetime of a captured token.
+# Replay window: WHEN a Lago token carries iat (or exp), it must be within this
+# many seconds of the server clock, allowing up to 2 minutes of future skew.
+# Genuine Lago tokens carry neither (CNT58-R7-1); see _authenticate_jwt.
 _LAGO_REPLAY_WINDOW_SECONDS = 10 * 60
 _LAGO_FUTURE_SKEW_SECONDS = 2 * 60
 
@@ -231,9 +231,16 @@ async def _authenticate_jwt(
     was minted for. Without this check a single captured genuine token would
     validate against any body, letting an attacker set any tenant's plan tier.
 
-    The token must carry an ``iat`` or ``exp`` claim within the replay window
-    (10 minutes past, 2 minutes future skew). Tokens without either claim are
-    refused. This bounds the useful lifetime of a captured token.
+    Replay window (CNT58-R7-1): genuine Lago tokens are signed as
+    ``JWT.encode({data: payload.to_json, iss: LAGO_API_URL}, RS256)`` (lago-api
+    ``app/models/webhook.rb``) and carry NO ``iat``, ``exp``, ``nbf`` or
+    ``jti``. So the window is enforced ONLY when a time claim is present: an
+    ``iat`` more than 10 minutes old or more than 2 minutes in the future is
+    refused, and so is an expired ``exp`` (or one implausibly far ahead). A
+    token with neither claim is accepted; replay of such a token is then bounded
+    by the ``data`` to raw-body binding above plus the DB dedupe claim in
+    :func:`lago_webhook` (keyed on the signed body, and also on
+    ``X-Lago-Unique-Key`` when Lago sends it).
 
     Returns the decoded payload on success.
     """
@@ -274,7 +281,7 @@ async def _authenticate_jwt(
             detail="invalid webhook signature",
         ) from exc
 
-    # Replay window: require iat or exp within the allowed window.
+    # Replay window, only when Lago (or a future Lago) sends a time claim.
     iat = payload.get("iat")
     exp = payload.get("exp")
     now = time.time()
@@ -309,12 +316,8 @@ async def _authenticate_jwt(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="invalid webhook signature",
             )
-    else:
-        logger.warning("lago_webhook_no_iat_or_exp")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid webhook signature",
-        )
+    # Neither iat nor exp: the Lago default (CNT58-R7-1). Accept; the body
+    # binding below and the dedupe claim bound replay.
 
     data_claim = payload.get("data")
     if not isinstance(data_claim, str) or not data_claim:
@@ -377,6 +380,37 @@ def _lago_event_key(body: dict[str, Any], raw_body: bytes) -> str:
     if isinstance(event_id, str) and event_id:
         return hashlib.sha256(event_id.encode("utf-8")).hexdigest()
     return hashlib.sha256(raw_body).hexdigest()
+
+
+def _lago_unique_key(request: Request) -> str | None:
+    """Return Lago's ``X-Lago-Unique-Key`` delivery header, if present."""
+    value = request.headers.get("X-Lago-Unique-Key")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _lago_event_keys(
+    body: dict[str, Any], raw_body: bytes, unique_key: str | None
+) -> list[str]:
+    """All dedupe keys a delivery must claim (CNT58-R7-1).
+
+    The first key is always :func:`_lago_event_key`, derived from the SIGNED
+    body (the JWT ``data`` claim equals it). When Lago sends
+    ``X-Lago-Unique-Key`` a second, namespaced key is derived from it. The
+    delivery is first-seen only if EVERY key is new. The header is not covered
+    by the signature, so it can only ADD a dedupe hit, never remove one: an
+    attacker who replays a captured token and body with a fresh header still
+    collides on the body key.
+    """
+    keys = [_lago_event_key(body, raw_body)]
+    if unique_key:
+        keys.append(
+            hashlib.sha256(
+                ("x-lago-unique-key:" + unique_key).encode("utf-8")
+            ).hexdigest()
+        )
+    return keys
 
 
 # A dedupe key older than this is treated as new (CNT57-R2-4): Lago's retry
@@ -665,7 +699,8 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
     # unavailable we fail CLOSED (503) so Lago retries (CNT57-R2-2). The dedupe
     # prune runs only after that commit, in its own transaction (CNT58-R6-1).
     raw_body = await request.body()
-    event_key = _lago_event_key(body, raw_body)
+    event_keys = _lago_event_keys(body, raw_body, _lago_unique_key(request))
+    event_key = event_keys[0]
 
     if not _admin_async_url(settings):
         # Config error: without the admin DSN no plan write can land. Refuse
@@ -683,7 +718,10 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
     change: PlanTierChange | None = None
     try:
         async with _admin_session(settings) as session:
-            first_seen = await _claim_lago_event(session, event_key)
+            # The delivery is new only if EVERY key is (CNT58-R7-1). On a
+            # duplicate the transaction rolls back, so no partial claim stays.
+            claims = [await _claim_lago_event(session, k) for k in event_keys]
+            first_seen = all(claims)
             if first_seen:
                 change = await _write_plan_tier_in_session(
                     session,

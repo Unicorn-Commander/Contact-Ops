@@ -162,18 +162,22 @@ def _sign_lago_jwt(
     iat: int | None = None,
     exp: int | None = None,
 ) -> str:
-    """Sign a webhook body the way real Lago does (RS256, ``data`` claim).
+    """Sign a webhook body EXACTLY the way real Lago does (CNT58-R7-1).
 
-    Includes ``iat`` (and optionally ``exp``) so the replay-window check passes.
+    lago-api ``app/models/webhook.rb``:
+    ``JWT.encode({data: payload.to_json, iss: LAGO_API_URL}, key, "RS256")``.
+    So by default the token holds ONLY ``data`` and ``iss``: no ``iat``,
+    ``exp``, ``nbf`` or ``jti``. ``iat`` / ``exp`` are added only when a test
+    asks for them (the replay-window cases).
     """
     import json as _json
-    import time as _time
 
     claims: dict = {
         "data": _json.dumps(body or {}),
         "iss": "http://lago",
     }
-    claims["iat"] = iat if iat is not None else int(_time.time())
+    if iat is not None:
+        claims["iat"] = iat
     if exp is not None:
         claims["exp"] = exp
 
@@ -429,27 +433,95 @@ async def test_authenticate_jwt_accepts_fresh_iat(lago_keypair):
 
 
 @pytest.mark.asyncio
-async def test_authenticate_jwt_rejects_no_iat_no_exp(lago_keypair):
-    """A token with neither iat nor exp is refused."""
-    import json as _json
+async def test_authenticate_jwt_accepts_lago_shaped_token_without_time_claims(
+    lago_keypair,
+):
+    """CNT58-R7-1: a genuine Lago token (data + iss only) is accepted."""
+    from contact_ops.api.webhooks import _authenticate
+
+    body = {"webhook_type": "subscription.created"}
+    token = _sign_lago_jwt(lago_keypair["private_pem"], body)
+    claims = jose_jwt.get_unverified_claims(token)
+    assert set(claims) == {"data", "iss"}
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    payload = await _authenticate(
+        _FakeRequest({"X-Lago-Signature": token}, body), settings
+    )
+    assert payload is not None and payload["iss"] == "http://lago"
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_lago_shaped_token_still_bound_to_body(lago_keypair):
+    """Without time claims the data-to-body binding still refuses a swap."""
+    from fastapi import HTTPException
+
+    from contact_ops.api.webhooks import _authenticate
+
+    body_a = {"webhook_type": "subscription.created", "plan_code": "professional"}
+    body_b = {"webhook_type": "subscription.created", "plan_code": "enterprise"}
+    token = _sign_lago_jwt(lago_keypair["private_pem"], body_a)
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    with pytest.raises(HTTPException) as ei:
+        await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body_b), settings)
+    assert ei.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_expired_exp(lago_keypair):
+    """When exp is present and in the past, the token is refused."""
+    import time as _time
 
     from fastapi import HTTPException
 
     from contact_ops.api.webhooks import _authenticate
 
-    # Sign a token with no iat and no exp.
-    token_no_time = jose_jwt.encode(
-        {"data": _json.dumps({}), "iss": "http://lago"},
-        lago_keypair["private_pem"],
-        algorithm="RS256",
+    body = {"webhook_type": "subscription.created"}
+    token = _sign_lago_jwt(
+        lago_keypair["private_pem"], body, exp=int(_time.time()) - 60
     )
     settings = _fake_settings(public_key=lago_keypair["public_pem"])
 
     with pytest.raises(HTTPException) as ei:
-        await _authenticate(
-            _FakeRequest({"X-Lago-Signature": token_no_time}, {}), settings
-        )
+        await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
     assert ei.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_rejects_exp_far_in_future(lago_keypair):
+    """An exp beyond window + skew is refused (a long-lived captured token)."""
+    import time as _time
+
+    from fastapi import HTTPException
+
+    from contact_ops.api.webhooks import _authenticate
+
+    body = {"webhook_type": "subscription.created"}
+    token = _sign_lago_jwt(
+        lago_keypair["private_pem"], body, exp=int(_time.time()) + 60 * 60
+    )
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    with pytest.raises(HTTPException) as ei:
+        await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
+    assert ei.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticate_jwt_accepts_fresh_exp(lago_keypair):
+    """An exp a few minutes ahead (no iat) is accepted."""
+    import time as _time
+
+    from contact_ops.api.webhooks import _authenticate
+
+    body = {"webhook_type": "subscription.created"}
+    token = _sign_lago_jwt(
+        lago_keypair["private_pem"], body, exp=int(_time.time()) + 5 * 60
+    )
+    settings = _fake_settings(public_key=lago_keypair["public_pem"])
+
+    await _authenticate(_FakeRequest({"X-Lago-Signature": token}, body), settings)
 
 
 # --- event dedupe (CNT-LAGO-2) ----------------------------------------------
@@ -470,9 +542,9 @@ def test_lago_event_key_prefers_event_id():
 
 def test_lago_event_key_falls_back_to_body_hash():
     """Without an event id, the key is the sha256 of the raw body."""
-    from contact_ops.api.webhooks import _lago_event_key
-
     import hashlib
+
+    from contact_ops.api.webhooks import _lago_event_key
 
     body = {"webhook_type": "subscription.created"}
     raw = b'{"webhook_type": "subscription.created"}'
@@ -559,6 +631,183 @@ async def test_webhook_duplicate_event_is_noop(monkeypatch):
     )
     assert resp2["status"] == "duplicate"
     assert calls["n"] == 1  # _write_plan_tier_in_session NOT called again
+
+
+def _wire_lago_jwt_webhook(monkeypatch, lago_keypair):
+    """Wire lago_webhook to the JWT path with an in-memory dedupe table.
+
+    Returns (claimed keys, tier-write call counter). Settings carry ONLY the
+    Lago public key (no static secret), so every delivery goes through
+    _authenticate_jwt exactly as a real Lago delivery does.
+    """
+    import contact_ops.api.webhooks as wh
+
+    claimed: set[str] = set()
+    calls = {"n": 0}
+
+    async def _claim(session, event_key: str) -> bool:
+        if event_key in claimed:
+            return False
+        claimed.add(event_key)
+        return True
+
+    async def _write(session, *, tenant_id, new_tier, **kwargs):
+        calls["n"] += 1
+        return _change(tenant_id, "free", new_tier)
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            # Mirror the real rollback: a duplicate keeps no new claim. The
+            # handler rolls back only on a duplicate here, and every claim in
+            # that transaction was recorded in ``pending``.
+            for k in pending:
+                claimed.discard(k)
+
+        async def execute(self, *args, **kwargs):
+            pass
+
+    pending: list[str] = []
+
+    async def _claim_tracked(session, event_key: str) -> bool:
+        new = await _claim(session, event_key)
+        if new:
+            pending.append(event_key)
+        return new
+
+    def _session(settings):
+        pending.clear()
+        return _Session()
+
+    monkeypatch.setattr(
+        wh,
+        "get_settings",
+        lambda: _fake_settings(
+            public_key=lago_keypair["public_pem"], admin_dsn=_TEST_ADMIN_DSN
+        ),
+    )
+    monkeypatch.setattr(wh, "_claim_lago_event", _claim_tracked)
+    monkeypatch.setattr(wh, "_write_plan_tier_in_session", _write)
+    monkeypatch.setattr(wh, "_admin_session", _session)
+    monkeypatch.setattr(wh, "_prune_lago_events", _no_prune)
+    return claimed, calls
+
+
+# A Lago-shaped subscription webhook: no top-level id (Lago does not send
+# one), so the body-derived key is the sha256 of the signed raw body.
+_LAGO_SHAPED_BODY = {
+    "webhook_type": "subscription.started",
+    "object_type": "subscription",
+    "subscription": {
+        "external_customer_id": "33333333-3333-3333-3333-333333333333",
+        "plan_code": "professional",
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_webhook_lago_shaped_token_applies_once_then_duplicate(
+    monkeypatch, lago_keypair
+):
+    """CNT58-R7-1: a real-shaped Lago delivery (data + iss only) is applied
+    exactly once; replaying the same token and body is a 200 "duplicate"."""
+    import contact_ops.api.webhooks as wh
+
+    _claimed, calls = _wire_lago_jwt_webhook(monkeypatch, lago_keypair)
+    token = _sign_lago_jwt(lago_keypair["private_pem"], _LAGO_SHAPED_BODY)
+
+    resp1 = await wh.lago_webhook(
+        _FakeRequest({"X-Lago-Signature": token}, _LAGO_SHAPED_BODY)
+    )
+    assert resp1["status"] == "applied"
+    assert resp1["after"] == "pro"
+    assert calls["n"] == 1
+
+    resp2 = await wh.lago_webhook(
+        _FakeRequest({"X-Lago-Signature": token}, _LAGO_SHAPED_BODY)
+    )
+    assert resp2["status"] == "duplicate"
+    assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_webhook_unique_key_header_cannot_bypass_body_dedupe(
+    monkeypatch, lago_keypair
+):
+    """X-Lago-Unique-Key is unsigned: replaying a captured token + body with a
+    FRESH header value must still be a duplicate (it collides on the body
+    key), and the same header with the same body is a duplicate too."""
+    import contact_ops.api.webhooks as wh
+
+    _claimed, calls = _wire_lago_jwt_webhook(monkeypatch, lago_keypair)
+    token = _sign_lago_jwt(lago_keypair["private_pem"], _LAGO_SHAPED_BODY)
+
+    first = await wh.lago_webhook(
+        _FakeRequest(
+            {"X-Lago-Signature": token, "X-Lago-Unique-Key": "wh-0001"},
+            _LAGO_SHAPED_BODY,
+        )
+    )
+    assert first["status"] == "applied"
+
+    for unique_key in ("wh-0001", "wh-attacker-fresh"):
+        again = await wh.lago_webhook(
+            _FakeRequest(
+                {"X-Lago-Signature": token, "X-Lago-Unique-Key": unique_key},
+                _LAGO_SHAPED_BODY,
+            )
+        )
+        assert again["status"] == "duplicate"
+    assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_webhook_unique_key_header_adds_a_dedupe_hit(
+    monkeypatch, lago_keypair
+):
+    """A delivery whose X-Lago-Unique-Key was already processed is a duplicate
+    even if its body bytes differ (Lago re-sent the same webhook)."""
+    import contact_ops.api.webhooks as wh
+
+    _claimed, calls = _wire_lago_jwt_webhook(monkeypatch, lago_keypair)
+    body_b = dict(_LAGO_SHAPED_BODY, object_type="subscription ")
+    token_a = _sign_lago_jwt(lago_keypair["private_pem"], _LAGO_SHAPED_BODY)
+    token_b = _sign_lago_jwt(lago_keypair["private_pem"], body_b)
+
+    first = await wh.lago_webhook(
+        _FakeRequest(
+            {"X-Lago-Signature": token_a, "X-Lago-Unique-Key": "wh-0002"},
+            _LAGO_SHAPED_BODY,
+        )
+    )
+    assert first["status"] == "applied"
+    again = await wh.lago_webhook(
+        _FakeRequest(
+            {"X-Lago-Signature": token_b, "X-Lago-Unique-Key": "wh-0002"}, body_b
+        )
+    )
+    assert again["status"] == "duplicate"
+    assert calls["n"] == 1
+
+
+def test_lago_event_keys_body_key_first_then_header_key():
+    """The body key is always first (it is the reported event_key)."""
+    from contact_ops.api.webhooks import _lago_event_key, _lago_event_keys
+
+    raw = b'{"webhook_type": "subscription.started"}'
+    body = {"webhook_type": "subscription.started"}
+    assert _lago_event_keys(body, raw, None) == [_lago_event_key(body, raw)]
+    keys = _lago_event_keys(body, raw, "wh-1")
+    assert keys[0] == _lago_event_key(body, raw)
+    assert len(keys) == 2 and keys[1] != keys[0] and len(keys[1]) == 64
 
 
 # --- opt-in static-secret path (proxy-injected deployments) -----------------
@@ -981,13 +1230,13 @@ async def test_write_helper_returns_none_only_for_tenant_not_found(monkeypatch):
         # swallowed as an unknown tenant (the old string match did that).
         raise PlanTierError("admin DSN not found in settings")
 
-    kwargs = dict(
-        tenant_id=uuid.UUID("11111111-1111-1111-1111-111111111111"),
-        new_tier="pro",
-        settings=_fake_settings(),
-        webhook_type="subscription.created",
-        plan_code="professional",
-    )
+    kwargs = {
+        "tenant_id": uuid.UUID("11111111-1111-1111-1111-111111111111"),
+        "new_tier": "pro",
+        "settings": _fake_settings(),
+        "webhook_type": "subscription.created",
+        "plan_code": "professional",
+    }
     monkeypatch.setattr(wh, "set_tenant_plan_tier", _missing)
     assert await wh._write_plan_tier_in_session(object(), **kwargs) is None
 

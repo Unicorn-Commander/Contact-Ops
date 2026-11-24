@@ -362,3 +362,105 @@ async def test_tier_write_failure_after_claim_keeps_no_claim_and_retries(
     assert await _tier(db_engine, tid) == "pro"
     assert await _tier_events(db_engine, tid) == 1
     assert await _claims(db_engine, key) == 1
+
+
+def _lago_keypair() -> tuple[str, str]:
+    """A throwaway RS256 keypair standing in for Lago's webhook signing key."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+    public_pem = (
+        key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    return private_pem, public_pem
+
+
+class _LagoJwtRequest(_Request):
+    """A delivery signed EXACTLY as lago-api signs it: data + iss, RS256.
+
+    lago-api ``app/models/webhook.rb``:
+    ``JWT.encode({data: payload.to_json, iss: LAGO_API_URL}, key, "RS256")``,
+    so the token holds no iat, exp, nbf or jti.
+    """
+
+    def __init__(
+        self, body: dict[str, Any], private_pem: str, unique_key: str | None = None
+    ) -> None:
+        from jose import jwt as jose_jwt
+
+        super().__init__(body)
+        token = jose_jwt.encode(
+            {"data": self._raw.decode("utf-8"), "iss": "http://lago.example.com"},
+            private_pem,
+            algorithm="RS256",
+        )
+        self.headers = {"X-Lago-Signature": token}
+        if unique_key is not None:
+            self.headers["X-Lago-Unique-Key"] = unique_key
+
+
+@pytest.mark.asyncio
+async def test_lago_shaped_jwt_applies_once_and_replay_is_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+    app_role_maker: Any,
+    committed_tenant: dict[str, Any],
+    db_engine: Any,
+    postgres_container: str,
+) -> None:
+    """CNT58-R7-1, real PG: a Lago-shaped token (no time claims) on the default
+    JWT path is applied once; its replay, even with a fresh unsigned
+    X-Lago-Unique-Key, is a 200 "duplicate" with no second tier event."""
+    import hashlib
+
+    import contact_ops.api.webhooks as wh
+
+    private_pem, public_pem = _lago_keypair()
+
+    class _JwtSettings:
+        LAGO_WEBHOOK_STATIC_SECRET = ""
+        LAGO_WEBHOOK_PUBLIC_KEY = public_pem
+        LAGO_API_URL = ""
+        MIGRATION_DATABASE_URL = postgres_container
+
+    _force_runtime_role(monkeypatch, app_role_maker)
+    monkeypatch.setattr(wh, "get_settings", lambda: _JwtSettings())
+
+    tid = committed_tenant["tenant_id"]
+    # Lago bodies carry no top-level id: the key is the signed body's sha256.
+    body = _event("", tid)
+    del body["id"]
+    body_key = _key(body)
+    header_key = hashlib.sha256(b"x-lago-unique-key:wh-r7-0001").hexdigest()
+    fresh_key = hashlib.sha256(b"x-lago-unique-key:wh-r7-fresh").hexdigest()
+    committed_tenant["keys"].extend([body_key, header_key, fresh_key])
+
+    resp = await wh.lago_webhook(
+        _LagoJwtRequest(body, private_pem, "wh-r7-0001")  # type: ignore[arg-type]
+    )
+    assert resp["status"] == "applied"
+    assert (resp["before"], resp["after"]) == ("free", "pro")
+    assert resp["event_key"] == body_key
+    assert await _tier(db_engine, tid) == "pro"
+    assert await _tier_events(db_engine, tid) == 1
+    assert await _claims(db_engine, body_key) == 1
+    assert await _claims(db_engine, header_key) == 1
+
+    for unique_key in ("wh-r7-0001", "wh-r7-fresh", None):
+        again = await wh.lago_webhook(
+            _LagoJwtRequest(body, private_pem, unique_key)  # type: ignore[arg-type]
+        )
+        assert again["status"] == "duplicate"
+    assert await _tier_events(db_engine, tid) == 1
+    # The duplicate rolled back: the attacker's fresh header left no claim.
+    assert await _claims(db_engine, fresh_key) == 0
