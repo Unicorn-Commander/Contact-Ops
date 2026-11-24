@@ -296,3 +296,69 @@ async def test_prune_failure_after_commit_keeps_the_tier_write(
     assert await _tier(db_engine, tid) == "pro"
     assert await _tier_events(db_engine, tid) == 1
     assert await _claims(db_engine, _key(body)) == 1
+
+
+@pytest.mark.asyncio
+async def test_tier_write_failure_after_claim_keeps_no_claim_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    app_role_maker: Any,
+    committed_tenant: dict[str, Any],
+    db_engine: Any,
+    postgres_container: str,
+) -> None:
+    """CNT58-R6-2: a failed tier write is a 500 that rolls the claim back.
+
+    The failure is forced AFTER the claim and AFTER the real tenant UPDATE and
+    audit insert ran, so the test proves all three roll back together. A
+    second delivery of the same event is then processed, not "duplicate".
+    """
+    from fastapi import HTTPException
+
+    import contact_ops.api.webhooks as wh
+    from contact_ops.billing.plan_admin import PlanTierError
+
+    _force_runtime_role(monkeypatch, app_role_maker)
+    monkeypatch.setattr(wh, "get_settings", lambda: _settings(postgres_container))
+
+    real_write = wh.set_tenant_plan_tier
+    seen: dict[str, Any] = {}
+
+    async def _write_then_fail(**kwargs: Any) -> Any:
+        session = kwargs["session"]
+        seen["claims_in_txn"] = int(
+            await session.scalar(
+                text("SELECT count(*) FROM lago_webhook_events WHERE event_key = :k"),
+                {"k": key},
+            )
+            or 0
+        )
+        change = await real_write(**kwargs)
+        seen["tier_in_txn"] = await session.scalar(
+            text("SELECT plan_tier FROM tenants WHERE id = :t"), {"t": tid}
+        )
+        assert change.changed
+        raise PlanTierError("fixture: tenant update refused")
+
+    tid = committed_tenant["tenant_id"]
+    body = _event(f"evt_fail_{uuid.uuid4().hex}", tid)
+    key = _key(body)
+    committed_tenant["keys"].append(key)
+
+    monkeypatch.setattr(wh, "set_tenant_plan_tier", _write_then_fail)
+    with pytest.raises(HTTPException) as ei:
+        await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
+    assert ei.value.status_code == 500
+    # Inside the failed transaction the claim and the tier change were real.
+    assert seen == {"claims_in_txn": 1, "tier_in_txn": "pro"}
+    # After it: nothing kept.
+    assert await _claims(db_engine, key) == 0
+    assert await _tier(db_engine, tid) == "free"
+    assert await _tier_events(db_engine, tid) == 0
+
+    monkeypatch.setattr(wh, "set_tenant_plan_tier", real_write)
+    again = await wh.lago_webhook(_Request(body))  # type: ignore[arg-type]
+    assert again["status"] == "applied"
+    assert (again["before"], again["after"]) == ("free", "pro")
+    assert await _tier(db_engine, tid) == "pro"
+    assert await _tier_events(db_engine, tid) == 1
+    assert await _claims(db_engine, key) == 1
