@@ -195,7 +195,7 @@ def _fake_settings(
 
     ``static_secret`` populates LAGO_WEBHOOK_STATIC_SECRET (opt-in proxy path);
     ``public_key`` populates LAGO_WEBHOOK_PUBLIC_KEY (default JWT path); ``api_url``
-    populates LAGO_API_URL (fetch path — unused in these no-network tests);
+    populates LAGO_API_URL (fetch path, unused in these no-network tests);
     ``admin_dsn`` populates MIGRATION_DATABASE_URL (the admin engine the
     webhook writes through; never connected to here, ``_admin_session`` is
     monkeypatched).

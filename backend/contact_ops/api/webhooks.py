@@ -261,7 +261,7 @@ async def _authenticate_jwt(
         # Signature verification; the decoded payload is checked against the
         # raw body below. ``data`` is required (Lago always sends it); ``exp``
         # is verified when present. Audience is not asserted by Lago.
-        payload = jose_jwt.decode(
+        payload: dict[str, Any] = jose_jwt.decode(
             token,
             public_key_pem,
             algorithms=_LAGO_JWT_ALGORITHMS,
@@ -302,7 +302,8 @@ async def _authenticate_jwt(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="invalid webhook signature",
             ) from exc
-        if exp - now > _LAGO_REPLAY_WINDOW_SECONDS + _LAGO_FUTURE_SKEW_SECONDS or now - exp > _LAGO_REPLAY_WINDOW_SECONDS:
+        too_far_ahead = exp - now > _LAGO_REPLAY_WINDOW_SECONDS + _LAGO_FUTURE_SKEW_SECONDS
+        if too_far_ahead or now - exp > _LAGO_REPLAY_WINDOW_SECONDS:
             logger.warning("lago_webhook_exp_outside_window", exp=exp, now=now)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -440,7 +441,7 @@ async def _prune_lago_events(session: Any) -> int:
     return int(result.rowcount or 0)
 
 
-class _AdminDsnMissing(RuntimeError):
+class _AdminDsnMissingError(RuntimeError):
     """No admin (BYPASSRLS) DSN is configured, so no plan write is possible."""
 
 
@@ -454,7 +455,7 @@ async def _admin_session(settings: Any) -> AsyncIterator[AsyncSession]:
     ``tenants`` row is invisible: the write would report "tenant not found" and
     the entitlement would be silently lost while the claim was kept. See
     :mod:`contact_ops.billing.plan_admin` for why plan writes never use the app
-    role. Raises :class:`_AdminDsnMissing` when no admin DSN is configured; the
+    role. Raises :class:`_AdminDsnMissingError` when no admin DSN is configured; the
     caller refuses rather than falling back to the app role.
 
     The engine is per-delivery with ``NullPool`` (the same short-lived engine
@@ -463,7 +464,7 @@ async def _admin_session(settings: Any) -> AsyncIterator[AsyncSession]:
     """
     admin_url = _admin_async_url(settings)
     if not admin_url:
-        raise _AdminDsnMissing
+        raise _AdminDsnMissingError
     engine = create_async_engine(admin_url, poolclass=NullPool)
     try:
         maker = async_sessionmaker(
@@ -555,7 +556,7 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
 
     # Fail closed: no verifiable signature (no public key AND no static secret)
     # => the endpoint is disabled, never open.
-    jwt_payload = await _authenticate(request, settings)
+    await _authenticate(request, settings)
 
     try:
         body = await request.json()
@@ -650,7 +651,7 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
                     await session.rollback()
             else:
                 await session.rollback()
-    except _AdminDsnMissing as exc:
+    except _AdminDsnMissingError as exc:
         # Unreachable after the check above; kept so the guard cannot be lost.
         logger.error("lago_webhook_admin_dsn_missing", event_key=event_key)
         raise HTTPException(
