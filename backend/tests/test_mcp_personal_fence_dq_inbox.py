@@ -184,3 +184,82 @@ async def test_get_proposal_evidence_hides_personal(
         assert exc.value.code == "PROPOSAL_NOT_FOUND"
     else:
         assert await call() is sentinel
+
+
+# CNT60-R4-1: proposals that embed a PERSONAL person in their payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who,outcome", CASES)
+async def test_list_pending_proposals_drops_embedded_personal(
+    who: str, outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contact_ops.mcp.tools import inbox
+    from contact_ops.schemas.inbox import ListPendingProposalsInput
+
+    personal, prospect, db = seeded()
+    # PROSPECT entity (person_a) whose dedup evidence pack names the PERSONAL person_b.
+    prop, cluster = _proposal(prospect.id, "Pat Prospect")
+    prop.payload_before = None
+    prop.payload_after = {"person_b_id": str(personal.id), "person_b": {"display_name": "Pat Personal"}}
+    clean, clean_cluster = _proposal(prospect.id, "Pat Prospect")
+    clean.payload_before = None
+    clean.payload_after = {"field": "title"}
+    cluster.proposal_ids = [prop.proposal_id]
+
+    class Out:
+        proposals = [prop, clean]
+        clusters = [cluster, clean_cluster]
+
+        def model_copy(self, update: dict[str, Any]) -> Any:
+            return SimpleNamespace(**update)
+
+    class Redis:
+        async def aclose(self) -> None:
+            return None
+
+    async def fake_list(**_k: Any) -> Any:
+        return Out()
+
+    monkeypatch.setattr(inbox, "_open_redis", lambda: Redis())
+    monkeypatch.setattr(inbox, "list_pending_proposals", fake_list)
+    ctx = ctx_for(db, who, "contactops:inbox.read")
+    out = await inbox._handle_list_pending_proposals(ctx, ListPendingProposalsInput())
+    got = {p.proposal_id for p in out.proposals}
+    if outcome == "denied":
+        assert got == {clean.proposal_id}
+        assert all("Pat Personal" not in str(p.payload_after) for p in out.proposals)
+        assert cluster.cluster_id not in {c.cluster_id for c in out.clusters}
+    else:
+        assert got == {prop.proposal_id, clean.proposal_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who,outcome", CASES)
+async def test_get_proposal_evidence_hides_embedded_personal(
+    who: str, outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contact_ops.mcp.tools import inbox
+    from contact_ops.schemas.inbox import GetProposalEvidenceInput
+
+    personal, prospect, db = seeded()
+    evidence = SimpleNamespace(source_events=[{"payload": {"other": str(personal.id)}}])
+
+    async def fake_evidence(**_k: Any) -> Any:
+        return evidence
+
+    async def fake_aggregates(_ctx: Any, _pid: uuid.UUID) -> list[uuid.UUID]:
+        return [prospect.id]  # the aggregate itself is readable
+
+    monkeypatch.setattr(inbox, "get_proposal_evidence", fake_evidence)
+    monkeypatch.setattr(inbox, "_person_aggregate_ids", fake_aggregates)
+    ctx = ctx_for(db, who, "contactops:inbox.read")
+    call = lambda: inbox._handle_get_proposal_evidence(  # noqa: E731
+        ctx, GetProposalEvidenceInput(proposal_id=uuid.uuid4())
+    )
+    if outcome == "denied":
+        with pytest.raises(ToolError) as exc:
+            await call()
+        assert exc.value.code == "PROPOSAL_NOT_FOUND"
+    else:
+        assert await call() is evidence

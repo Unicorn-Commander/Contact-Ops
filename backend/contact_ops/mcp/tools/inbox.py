@@ -32,7 +32,7 @@ from sqlalchemy import text
 from contact_ops.core.config import get_settings
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import personal_ids_among, register
+from contact_ops.mcp.tools.common import personal_ids_among, register, uuids_in
 from contact_ops.schemas.inbox import (
     ApproveProposalInput,
     ApproveProposalOutput,
@@ -111,18 +111,26 @@ async def _handle_list_pending_proposals(
         )
     finally:
         await redis.aclose()
-    # A service without contacts:read_personal never sees proposals about a
-    # PERSONAL person (names and payload fields live in the proposal).
+    # A service without contacts:read_personal never sees a proposal that names
+    # a PERSONAL person anywhere: the entity, payload_before/after (dedup
+    # evidence packs embed the other person), or affected ids.
+    proposal_ids = {p.proposal_id: uuids_in(p) for p in result.proposals}
     hidden = await personal_ids_among(
-        ctx, {p.entity_id for p in result.proposals if p.entity_kind == "person"}
+        ctx, set().union(*proposal_ids.values()) if proposal_ids else set()
     )
     if not hidden:
         return result
-    kept = [p for p in result.proposals if p.entity_id not in hidden]
+    kept = [p for p in result.proposals if not (proposal_ids[p.proposal_id] & hidden)]
     kept_ids = {p.proposal_id for p in kept}
-    clusters = [c for c in result.clusters if c.entity_id not in hidden]
-    for cluster in clusters:
-        cluster.proposal_ids = [i for i in cluster.proposal_ids if i in kept_ids]
+    clusters = []
+    for cluster in result.clusters:
+        if cluster.entity_id in hidden:
+            continue
+        remaining = [i for i in cluster.proposal_ids if i in kept_ids]
+        if cluster.proposal_ids and not remaining:
+            continue
+        cluster.proposal_ids = remaining
+        clusters.append(cluster)
     return result.model_copy(update={"proposals": kept, "clusters": clusters})
 
 
@@ -271,7 +279,8 @@ async def _handle_get_proposal_evidence(
         proposal_id=payload.proposal_id,
     )
     if result is not None and await personal_ids_among(
-        ctx, await _person_aggregate_ids(ctx, payload.proposal_id)
+        ctx,
+        set(await _person_aggregate_ids(ctx, payload.proposal_id)) | uuids_in(result),
     ):
         result = None  # indistinguishable from an unknown proposal
     if result is None:
