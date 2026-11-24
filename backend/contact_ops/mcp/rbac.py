@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable
 from typing import Any
 
-from contact_ops.mcp.errors import INSUFFICIENT_ROLE, INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.errors import (
+    INSUFFICIENT_ROLE,
+    INSUFFICIENT_SCOPE,
+    TENANT_MISMATCH,
+    ToolError,
+)
 from contact_ops.mcp.registry import MCPContext
 
 ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
@@ -48,5 +54,25 @@ def require_scopes(ctx: MCPContext, scopes: Iterable[str]) -> None:
         raise ToolError(
             INSUFFICIENT_SCOPE,
             f"missing required scope(s): {', '.join(missing)}",
+            retryable=False,
+        )
+
+
+def require_tenant_access(
+    ctx: MCPContext, target_tenant_id: uuid.UUID
+) -> None:
+    """Verify the caller may act on ``target_tenant_id``.
+
+    The caller's own tenant is always allowed. Any other tenant requires
+    the ADMIN role (cross-tenant admin tools are the only sanctioned path).
+    Raises TENANT_MISMATCH otherwise.
+    """
+    if target_tenant_id == ctx.tenant_id:
+        return
+    current = get_role(ctx.claims)
+    if current != "ADMIN":
+        raise ToolError(
+            TENANT_MISMATCH,
+            f"cross-tenant access to {target_tenant_id} requires ADMIN",
             retryable=False,
         )
