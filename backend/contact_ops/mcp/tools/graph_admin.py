@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 
 from contact_ops.agents.graph_sync.cypher_queries import (
     DUPLICATES_GRAPH,
@@ -29,10 +29,12 @@ from contact_ops.mcp.tools.common import (
     ToolOutput,
     assert_person_readable,
     personal_ids_among,
+    read_category_filter,
     register,
     uuids_in,
 )
 from contact_ops.models import Person, Tenant
+from contact_ops.models.enums import ContactCategory
 
 
 class ShortestPathInput(BaseModel):
@@ -200,8 +202,24 @@ async def mutual_connections(ctx: MCPContext, input: MutualConnectionsInput) -> 
     return await _fenced_items(ctx, result)
 
 
+async def _target_is_hidden_person(ctx: MCPContext, target: str) -> bool:
+    """True when ``target`` (id or name) matches a PERSONAL person the caller may not read."""
+    if read_category_filter(ctx) is None:
+        return False
+    rows = await ctx.db.execute(
+        select(Person.id).where(
+            Person.canonical_owner_tenant_id == ctx.tenant_id,
+            Person.category == ContactCategory.PERSONAL,
+            or_(cast(Person.id, String) == target, Person.display_name == target),
+        )
+    )
+    return bool(rows.all())
+
+
 async def suggest_intro(ctx: MCPContext, input: SuggestIntroInput) -> ItemsOutput:
     await _assert_anchor_readable(ctx, input.from_person_id)
+    if await _target_is_hidden_person(ctx, input.to_topic_or_org):
+        return ItemsOutput(items=[], count=0)  # same answer as a target nobody knows
     result = await _query(
         ctx,
         SUGGEST_INTRO,

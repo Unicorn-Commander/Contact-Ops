@@ -171,3 +171,47 @@ async def test_ego_and_overview_drop_personal_nodes(
         assert ("Pat Personal" in {n.name for n in out.nodes}) is (outcome != "denied")
 
 
+
+
+# CNT60-R4-3: suggest_intro target
+
+
+class TargetDB(SiblingDB):
+    """Also answers the target lookup (PERSONAL person by id string or name)."""
+
+    async def execute(self, stmt: Any) -> _Rows:
+        compiled = stmt.compile(dialect=postgresql.dialect())
+        sql = str(compiled)
+        if "persons.display_name =" in sql and "persons.category" in sql:
+            wanted = {v for v in compiled.params.values() if isinstance(v, str)}
+            return _Rows(
+                [
+                    (p.id,)
+                    for p in self.people.values()
+                    if p.category is ContactCategory.PERSONAL
+                    and (str(p.id) in wanted or p.display_name in wanted)
+                ]
+            )
+        return await super().execute(stmt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["name", "id"])
+@pytest.mark.parametrize("who,outcome", CASES)
+async def test_suggest_intro_personal_target(
+    who: str, outcome: str, by: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contact_ops.mcp.tools import graph_admin as g
+
+    personal, prospect, _ = seeded()
+    db = TargetDB([personal, prospect])
+    broker = ["broker-id", "Broker Prospect", 0.9, 0.9]
+
+    async def fake_query(*_a: Any, **_k: Any) -> Any:
+        return SimpleNamespace(rows=[broker])
+
+    monkeypatch.setattr(g, "_query", fake_query)
+    ctx = ctx_for(db, who, "person:read")  # type: ignore[arg-type]
+    target = personal.display_name if by == "name" else str(personal.id)
+    out = await g.suggest_intro(ctx, g.SuggestIntroInput(from_person_id=prospect.id, to_topic_or_org=target))
+    assert out.count == (0 if outcome == "denied" else 1)
