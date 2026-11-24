@@ -183,3 +183,53 @@ async def _call_reader(reader: str, ctx: Any, person_id: uuid.UUID) -> Any:
     return await relationships.suggest_relationships(
         ctx, relationships.SuggestRelationshipsInput(person_id=person_id)
     )
+
+
+# CNT-MCP-PERSONAL-1c
+
+
+def make_edge(left: uuid.UUID, right: uuid.UUID) -> Any:
+    from contact_ops.models import PersonPersonRelation
+    from contact_ops.models.enums import RelationType
+
+    return PersonPersonRelation(
+        id=uuid.uuid4(),
+        from_person_id=left,
+        to_person_id=right,
+        relation_type=RelationType.colleague_of,
+        tenant_visibility=TENANT,
+    )
+
+
+async def _relationships(kind: str, scopes: str, anchor_cat: ContactCategory) -> list[str]:
+    from contact_ops.mcp.tools.relationships import ListRelationshipsInput, list_relationships
+
+    anchor = make_person("Anchor", anchor_cat)
+    prospect = make_person("Other Prospect", ContactCategory.PROSPECT)
+    personal = make_person("Other Personal", ContactCategory.PERSONAL)
+    edges = [make_edge(anchor.id, prospect.id), make_edge(anchor.id, personal.id)]
+    db = FakeDB([anchor, prospect, personal], [edges])
+    out = await list_relationships(
+        make_ctx(db, kind, f"relationship:read {scopes}"),
+        ListRelationshipsInput(person_id=anchor.id),
+    )
+    return [item.other_person_summary.display_name for item in out.items]
+
+
+@pytest.mark.asyncio
+async def test_list_relationships_skips_personal_other_for_service_without_scope() -> None:
+    assert await _relationships("service", "", ContactCategory.PROSPECT) == ["Other Prospect"]
+
+
+@pytest.mark.asyncio
+async def test_list_relationships_refuses_personal_anchor_for_service_without_scope() -> None:
+    with pytest.raises(ToolError) as exc:
+        await _relationships("service", "", ContactCategory.PERSONAL)
+    assert exc.value.code == INSUFFICIENT_SCOPE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,scope", [("service", READ_PERSONAL_SCOPE), ("human", "")])
+async def test_list_relationships_returns_personal_with_scope_or_human(kind: str, scope: str) -> None:
+    names = await _relationships(kind, scope, ContactCategory.PROSPECT)
+    assert sorted(names) == ["Other Personal", "Other Prospect"]

@@ -26,6 +26,7 @@ from contact_ops.mcp.tools.common import (
     ToolOutput,
     load_person,
     person_summary,
+    read_category_filter,
     register,
     stable_hash,
 )
@@ -508,7 +509,8 @@ async def list_relationships(ctx: MCPContext, args: BaseModel) -> ListRelationsh
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ("relationship:read",))
     data = ListRelationshipsInput.model_validate(args)
-    await load_person(ctx, data.person_id)
+    await load_person(ctx, data.person_id, for_read=True)
+    visible_category = read_category_filter(ctx)
     stmt = select(PersonPersonRelation).where(
         PersonPersonRelation.tenant_visibility == ctx.tenant_id
     )
@@ -549,6 +551,8 @@ async def list_relationships(ctx: MCPContext, args: BaseModel) -> ListRelationsh
         )
         other = await ctx.db.get(Person, other_id)
         if other is None:
+            continue
+        if visible_category is not None and other.category != visible_category:
             continue
         items.append(
             RelationItem(
