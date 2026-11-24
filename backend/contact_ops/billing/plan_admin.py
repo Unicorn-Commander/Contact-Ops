@@ -62,6 +62,15 @@ class PlanTierError(ValueError):
     """Raised for a caller error (unknown tenant, invalid tier, no admin DSN)."""
 
 
+class TenantNotFoundError(PlanTierError):
+    """The tenant row does not exist (or is invisible to the session's role).
+
+    A subclass so callers that treat an unknown tenant as a benign no-op (the
+    Lago webhook) can match on the type instead of the message text; existing
+    ``except PlanTierError`` callers are unaffected.
+    """
+
+
 @dataclass(frozen=True)
 class PlanTierChange:
     """Result of a :func:`set_tenant_plan_tier` call.
@@ -122,7 +131,7 @@ async def _write_change(
     )
     before = current.scalar()
     if before is None:
-        raise PlanTierError(f"tenant {tenant_id} not found")
+        raise TenantNotFoundError(f"tenant {tenant_id} not found")
     before = str(before)
 
     if before == new_tier:
@@ -253,9 +262,13 @@ async def set_tenant_plan_tier(
         reason: human-readable justification, recorded on the event.
         source: ``"operator_cli"`` or ``"lago_webhook"`` — sets the audit
             actor_type and appears in the evidence.
-        session: an already-open BYPASSRLS session (tests only). When provided,
-            the caller owns the transaction (commit/rollback); when omitted, this
-            function owns a self-contained transaction.
+        session: an already-open BYPASSRLS session. Tests inject one, and the
+            Lago webhook passes its admin-engine session so the dedupe claim
+            and the tier write share one transaction. NEVER a runtime app-role
+            session: under ``contact_ops_app`` the tenants row is invisible and
+            the write fails as "not found". When provided, the caller owns the
+            transaction (commit/rollback); when omitted, this function owns a
+            self-contained transaction.
 
     Returns:
         A :class:`PlanTierChange` describing the (possibly no-op) transition.
@@ -269,7 +282,8 @@ async def set_tenant_plan_tier(
         )
 
     if session is not None:
-        # Caller-owned transaction (tests inject a BYPASSRLS session).
+        # Caller-owned transaction on a BYPASSRLS session (tests, or the Lago
+        # webhook's admin-engine session).
         return await _write_change(
             session,
             tenant_id=tenant_id,
