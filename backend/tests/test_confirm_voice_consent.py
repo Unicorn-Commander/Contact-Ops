@@ -25,6 +25,7 @@ import pytest
 from sqlalchemy import text
 
 import contact_ops.mcp.tools.voice as voice_mod
+from contact_ops.core.config import get_settings
 from contact_ops.mcp.errors import ToolError
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.voice import (
@@ -37,12 +38,38 @@ from contact_ops.services.voice_consent import (
     CONSENT_TOKEN_AUDIENCE,
     CURRENT_CONSENT_TEXT_VERSION,
     MIN_CONSENT_TOKEN_SECRET_BYTES,
+    ConsentTokenSecretError,
     VoiceConsentService,
+    get_voice_consent_service,
     reset_voice_consent_service,
 )
 
+# Test-only secret (not a real one). The service refuses to issue or verify
+# consent tokens when VOICE_CONSENT_JWT_SECRET is unset or shorter than
+# MIN_CONSENT_TOKEN_SECRET_BYTES, so every test in this file that mints or
+# verifies a token needs the env var set to a valid value. The autouse
+# fixture below provides it; the fail-closed behaviour itself is covered by
+# test_consent_token_fail_closed_without_secret.
 _TEST_SECRET = "test-voice-consent-secret-not-a-real-value-0123456789"
 assert len(_TEST_SECRET.encode("utf-8")) >= MIN_CONSENT_TOKEN_SECRET_BYTES
+
+
+@pytest.fixture(autouse=True)
+def _voice_consent_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give this module a test-only consent secret.
+
+    The service reads the secret from Settings on first use and caches it on
+    the singleton, so each test gets a fresh env var (monkeypatch restores it
+    afterwards) and a reset settings cache. The service singleton is reset too
+    so no earlier test's cached secret leaks in.
+    """
+    reset_voice_consent_service()
+    monkeypatch.setenv("VOICE_CONSENT_JWT_SECRET", _TEST_SECRET)
+    get_settings.cache_clear()
+    yield
+    reset_voice_consent_service()
+    get_settings.cache_clear()
+
 
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 PERSON_ID = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
@@ -203,7 +230,8 @@ async def test_confirm_voice_upload_rejects_without_consent_scope(
 # full confirm_voice_upload handler against a real database: happy path,
 # jti replay, revoked consent, other-tenant token, expired token, and the
 # shared-jti interaction. The VOICE_CONSENT_JWT_SECRET env var must be set
-# (>= 32 bytes) for these to pass; the test runner provides it.
+# (>= 32 bytes) for these to pass; the autouse _voice_consent_secret fixture
+# in this module provides it.
 #
 # All async tests in this module use a real db_session (no db=None fakes).
 # A db=None async test that raises mid-call aborts the shared session event
@@ -698,3 +726,43 @@ async def test_enroll_then_confirm_shares_single_use_jti(
         await confirm_voice_upload(ctx, req)
     assert exc.value.code == CONSENT_TOKEN_INVALID
     assert "already been used" in exc.value.message
+
+
+# ---------------------------------------------------------------------------
+# CNT56-R4-1: fail-closed when the secret is unset or too short.
+#
+# A release must set VOICE_CONSENT_JWT_SECRET (>= 32 bytes); until it does,
+# consent tokens cannot be issued or verified and both paths refuse.
+# ---------------------------------------------------------------------------
+
+
+def test_consent_token_fail_closed_without_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no VOICE_CONSENT_JWT_SECRET, issue AND verify both refuse, and a
+    31-byte secret is refused too (HMAC-SHA256 needs at least 32 bytes)."""
+    for secret_value in (None, "x" * 31):
+        if secret_value is None:
+            monkeypatch.delenv("VOICE_CONSENT_JWT_SECRET", raising=False)
+        else:
+            monkeypatch.setenv("VOICE_CONSENT_JWT_SECRET", secret_value)
+        get_settings.cache_clear()
+        reset_voice_consent_service()
+        service = VoiceConsentService()
+        # Issuance refuses.
+        with pytest.raises(ConsentTokenSecretError):
+            service.issue_consent_token(
+                consent_id=uuid.uuid4(),
+                person_id=uuid.uuid4(),
+                tenant_id=uuid.uuid4(),
+                consent_text_version=CURRENT_CONSENT_TEXT_VERSION,
+            )
+        # Verification refuses (the cached secret on a fresh singleton is
+        # re-read from the environment, so the refusal is not a stale cache).
+        with pytest.raises(ConsentTokenSecretError):
+            service.verify_consent_token("garbage.token.value")
+        # The MCP-level gate sees the same refusal through the singleton the
+        # confirm/enroll handlers use.
+        get_voice_consent_service()
+        with pytest.raises(ConsentTokenSecretError):
+            get_voice_consent_service().verify_consent_token("garbage.token.value")
