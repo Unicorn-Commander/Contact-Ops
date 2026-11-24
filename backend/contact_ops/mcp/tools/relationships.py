@@ -569,7 +569,7 @@ async def suggest_relationships(ctx: MCPContext, args: BaseModel) -> SuggestRela
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("relationship:read", "proposal:read"))
     data = SuggestRelationshipsInput.model_validate(args)
-    await load_person(ctx, data.person_id)
+    await load_person(ctx, data.person_id, for_read=True)
     return SuggestRelationshipsOutput(items=[], count=0)
 
 

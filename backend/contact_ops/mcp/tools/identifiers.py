@@ -115,9 +115,11 @@ def _etag(row: Identifier) -> str:
     return row.updated_at.isoformat() if row.updated_at else str(row.id)
 
 
-async def _assert_subject(ctx: MCPContext, subject_kind: str, subject_id: uuid.UUID) -> None:
+async def _assert_subject(
+    ctx: MCPContext, subject_kind: str, subject_id: uuid.UUID, *, for_read: bool = False
+) -> None:
     if subject_kind == "person":
-        await load_person(ctx, subject_id)
+        await load_person(ctx, subject_id, for_read=for_read)
     else:
         await _load_org(ctx, subject_id)
 
@@ -226,7 +228,7 @@ async def remove_identifier(ctx: MCPContext, req: RemoveIdentifierInput) -> Remo
 async def list_identifiers(ctx: MCPContext, req: ListIdentifiersInput) -> ListIdentifiersOutput:
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ["identifier:read"])
-    await _assert_subject(ctx, req.subject_kind, req.subject_id)
+    await _assert_subject(ctx, req.subject_kind, req.subject_id, for_read=True)
     stmt = select(Identifier).where(
         Identifier.person_id == (req.subject_id if req.subject_kind == "person" else None),
         Identifier.organization_id == (req.subject_id if req.subject_kind == "org" else None),

@@ -18,7 +18,7 @@ from sqlalchemy.dialects import postgresql
 from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, ToolError
 from contact_ops.mcp.tools.people import IdentityLinkSearchInput, search_people_for_identity_link
 from contact_ops.models import Person
-from contact_ops.models.enums import ContactCategory, MergeStatus
+from contact_ops.models.enums import ContactCategory, MergeStatus, PersonKind
 from contact_ops.services.contact_category import READ_PERSONAL_SCOPE
 
 TENANT = uuid.UUID("00000000-0000-0000-0000-0000000000d1")
@@ -30,6 +30,7 @@ def make_person(name: str, category: ContactCategory) -> Person:
         id=uuid.uuid4(),
         display_name=name,
         category=category,
+        kind=PersonKind.individual,
         canonical_owner_tenant_id=TENANT,
         merge_status=MergeStatus.canonical,
         etag="e",
@@ -42,6 +43,9 @@ class _Rows:
 
     def all(self) -> list[Any]:
         return list(self._rows)
+
+    def __iter__(self) -> Any:
+        return iter(self._rows)
 
     def scalars(self) -> "_Rows":
         return self
@@ -131,3 +135,51 @@ async def test_identity_link_search_service_with_scope_sees_personal() -> None:
 async def test_identity_link_search_human_unchanged() -> None:
     names = await _link_search("human", "person:read")
     assert sorted(names) == ["Pat Personal", "Pat Prospect"]
+
+
+# CNT-MCP-PERSONAL-1b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["get_person", "list_person_names", "list_identifiers", "suggest_relationships"])
+async def test_person_readers_refuse_personal_for_service_without_scope(reader: str) -> None:
+    personal = make_person("Pat Personal", ContactCategory.PERSONAL)
+    db = FakeDB([personal])
+    ctx = make_ctx(db, "service", "person:read name:read identifier:read relationship:read proposal:read")
+    with pytest.raises(ToolError) as exc:
+        await _call_reader(reader, ctx, personal.id)
+    assert exc.value.code == INSUFFICIENT_SCOPE
+    assert db.statements == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["get_person", "list_person_names", "list_identifiers", "suggest_relationships"])
+async def test_person_readers_serve_prospect_to_service_without_scope(reader: str) -> None:
+    prospect = make_person("Pat Prospect", ContactCategory.PROSPECT)
+    ctx = make_ctx(FakeDB([prospect]), "service", "person:read name:read identifier:read relationship:read proposal:read")
+    await _call_reader(reader, ctx, prospect.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,scope", [("service", READ_PERSONAL_SCOPE), ("human", "")])
+@pytest.mark.parametrize("reader", ["get_person", "list_person_names", "list_identifiers", "suggest_relationships"])
+async def test_person_readers_serve_personal_with_scope_or_human(reader: str, kind: str, scope: str) -> None:
+    personal = make_person("Pat Personal", ContactCategory.PERSONAL)
+    scopes = f"person:read name:read identifier:read relationship:read proposal:read {scope}"
+    await _call_reader(reader, make_ctx(FakeDB([personal]), kind, scopes), personal.id)
+
+
+async def _call_reader(reader: str, ctx: Any, person_id: uuid.UUID) -> Any:
+    from contact_ops.mcp.tools import identifiers, people, person_names, relationships
+
+    if reader == "get_person":
+        return await people.get_person(ctx, people.GetPersonInput(person_id=person_id))
+    if reader == "list_person_names":
+        return await person_names.list_person_names(ctx, person_names.ListPersonNamesInput(person_id=person_id))
+    if reader == "list_identifiers":
+        return await identifiers.list_identifiers(
+            ctx, identifiers.ListIdentifiersInput(subject_kind="person", subject_id=person_id)
+        )
+    return await relationships.suggest_relationships(
+        ctx, relationships.SuggestRelationshipsInput(person_id=person_id)
+    )

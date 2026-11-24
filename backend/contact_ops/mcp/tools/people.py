@@ -1123,7 +1123,7 @@ async def get_person(ctx: MCPContext, args: BaseModel) -> GetPersonOutput:
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ("person:read",))
     data = GetPersonInput.model_validate(args)
-    person = await load_person(ctx, data.person_id)
+    person = await load_person(ctx, data.person_id, for_read=True)
     emails = None
     phones = None
     im_handles = None

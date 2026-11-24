@@ -51,7 +51,9 @@ def now_utc() -> datetime:
     return datetime.now(UTC)
 
 
-async def load_person(ctx: MCPContext, person_id: uuid.UUID) -> Person:
+async def load_person(
+    ctx: MCPContext, person_id: uuid.UUID, *, for_read: bool = False
+) -> Person:
     person = await ctx.db.get(Person, person_id)
     if person is None or person.canonical_owner_tenant_id != ctx.tenant_id:
         raise ToolError(PERSON_NOT_FOUND, "person not found", retryable=False)
@@ -62,6 +64,8 @@ async def load_person(ctx: MCPContext, person_id: uuid.UUID) -> Person:
             retryable=False,
             hint=str(person.merged_into_id) if person.merged_into_id else None,
         )
+    if for_read:
+        assert_person_readable(ctx, person)
     return person
 
 
