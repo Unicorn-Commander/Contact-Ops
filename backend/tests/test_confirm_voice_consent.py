@@ -35,6 +35,32 @@ PERSON_ID = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
 SAMPLE_ID = uuid.UUID("00000000-0000-0000-0000-0000000000a2")
 
 
+class _FakeSample:
+    def __init__(self, person_id: uuid.UUID | None) -> None:
+        self.id = SAMPLE_ID
+        self.asset_id = uuid.UUID("00000000-0000-0000-0000-0000000000b0")
+        self.person_id = person_id
+
+
+class _FakeAsset:
+    def __init__(self) -> None:
+        self.tenant_id = TENANT_ID
+
+
+class _FakeDB:
+    """Minimal async db stand-in for the two `get` lookups in the handler."""
+
+    def __init__(self, sample: _FakeSample) -> None:
+        self._sample = sample
+
+    async def get(self, model, pk):  # noqa: ANN001
+        if model.__name__ == "VoiceSample":
+            return self._sample
+        if model.__name__ == "MediaAsset":
+            return _FakeAsset()
+        return None
+
+
 def _ctx(scopes: str = "media:write voice:write consent:write") -> MCPContext:
     return MCPContext(
         tenant_id=TENANT_ID,
@@ -165,6 +191,32 @@ async def test_confirm_voice_upload_rejects_without_consent_scope() -> None:
         await confirm_voice_upload(_ctx("media:write voice:write"), req)
     assert exc.value.code == "INSUFFICIENT_SCOPE"
     assert "consent:write" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_confirm_voice_upload_rejects_personless_sample() -> None:
+    """CNT56-R3-1: a sample without a person is refused, fail-closed.
+
+    The consent token proves consent for a specific person; a personless
+    sample has no subject to verify against. The handler must raise
+    CONSENT_TOKEN_INVALID (not VOICE_SAMPLE_NOT_FOUND) before any consent
+    verification or Qdrant write.
+    """
+    req = ConfirmVoiceUploadInput(
+        voice_sample_id=SAMPLE_ID,
+        sha256_hex="a" * 64,
+        consent_token="dummy-token",
+    )
+    ctx = _ctx()
+    # Stub the DB lookups so the handler reaches the person_id check.
+    ctx.db = _FakeDB(sample=_FakeSample(person_id=None))
+    try:
+        with pytest.raises(ToolError) as exc:
+            await confirm_voice_upload(ctx, req)
+        assert exc.value.code == CONSENT_TOKEN_INVALID
+        assert "no person" in exc.value.message
+    finally:
+        ctx.db = cast(Any, None)
 
 
 @pytest.mark.asyncio

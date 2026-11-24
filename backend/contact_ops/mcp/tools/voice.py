@@ -19,7 +19,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from contact_ops.mcp.audit_helper import emit_action_event
 from contact_ops.mcp.errors import (
@@ -299,8 +299,6 @@ async def _verify_and_claim_consent(
     # Claim the jti. ON CONFLICT DO NOTHING makes this atomic: the first
     # confirm inserts the row, a replay finds it already present and gets no
     # row back, so it is refused before any Qdrant write.
-    from sqlalchemy import text
-
     claimed = await ctx.db.execute(
         text(
             "INSERT INTO voice_consent_jti_used (jti) VALUES (:jti) "
@@ -333,8 +331,17 @@ async def confirm_voice_upload(
     # CNT-SEC-4: verify consent token before writing to Qdrant.
     # Reuse the same flow as enroll_voice: verify token, check person_id
     # match, claim the jti (single-use).
-    if sample.person_id is not None:
-        await _verify_and_claim_consent(ctx, sample.person_id, req.consent_token)
+    #
+    # CNT56-R3-1: samples without a person are refused. The consent token
+    # proves consent for a specific person, and a personless sample has no
+    # subject to verify against; the only safe behaviour is fail-closed.
+    if sample.person_id is None:
+        raise ToolError(
+            CONSENT_TOKEN_INVALID,
+            "voice sample has no person; consent cannot be verified for a "
+            "personless sample",
+        )
+    await _verify_and_claim_consent(ctx, sample.person_id, req.consent_token)
 
     if not req.skip_storage_check:
         storage = get_storage_service()
@@ -390,6 +397,12 @@ async def confirm_voice_upload(
         },
         confidence=req.confidence,
     )
+    # CNT56-R3-6: the jti claim above is committed together with this
+    # transaction. If any later step (storage check, Qdrant upsert, event
+    # emission) raises, the MCP dispatch layer rolls the session back and the
+    # consent token can be used again. One consent token therefore serves
+    # exactly one confirm_voice_upload call (or one enroll_voice call): the
+    # two tools share the voice_consent_jti_used single-use table on purpose.
     return ConfirmVoiceUploadOutput(
         voice_sample_id=sample.id,
         asset_id=asset.id,
