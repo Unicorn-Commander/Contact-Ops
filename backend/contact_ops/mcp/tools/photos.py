@@ -35,7 +35,12 @@ from contact_ops.mcp.errors import (
 )
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
-from contact_ops.mcp.tools.common import ToolOutput, load_person, register
+from contact_ops.mcp.tools.common import (
+    ToolOutput,
+    assert_person_readable,
+    load_person,
+    register,
+)
 from contact_ops.models import MediaAsset, Person, Photo, Tenant
 from contact_ops.models.enums import RetentionClass
 from contact_ops.services.storage import StorageService, get_storage_service
@@ -388,6 +393,7 @@ async def list_photos(
     person = await ctx.db.get(Person, req.person_id)
     if person is None or person.canonical_owner_tenant_id != ctx.tenant_id:
         raise ToolError(PERSON_NOT_FOUND, "person not found in tenant")
+    assert_person_readable(ctx, person)
 
     stmt = (
         select(Photo, MediaAsset)

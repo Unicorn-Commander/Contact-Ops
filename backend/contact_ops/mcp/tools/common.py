@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -96,6 +98,38 @@ def assert_person_readable(ctx: MCPContext, person: Person) -> None:
             f"missing required scope(s): {exc.scope}",
             retryable=False,
         ) from exc
+
+
+async def personal_ids_among(ctx: MCPContext, ids: Iterable[uuid.UUID]) -> set[uuid.UUID]:
+    """Ids, out of ``ids``, that are PERSONAL people the caller may not read.
+
+    Empty for a human or a service holding ``contacts:read_personal`` (no query
+    runs). This is the one fence helper for readers that return person data
+    keyed by id (graph rows, proposals, notes, voice matches).
+    """
+    if read_category_filter(ctx) is None:
+        return set()
+    wanted = set(ids)
+    if not wanted:
+        return set()
+    rows = await ctx.db.execute(
+        select(Person.id).where(
+            Person.id.in_(wanted),
+            Person.canonical_owner_tenant_id == ctx.tenant_id,
+            Person.category == ContactCategory.PERSONAL,
+        )
+    )
+    return {row[0] for row in rows}
+
+
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def uuids_in(value: Any) -> set[uuid.UUID]:
+    """Every UUID appearing anywhere in a nested result, including inside strings."""
+    return {uuid.UUID(m) for m in _UUID_RE.findall(str(value))}
 
 
 def person_summary(
