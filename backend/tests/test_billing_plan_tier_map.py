@@ -690,6 +690,147 @@ async def test_webhook_missing_admin_dsn_refuses_503_and_keeps_no_claim(monkeypa
     assert touched == {"claim": 0, "session": 0}
 
 
+class _RecordingLogger:
+    """Stand-in for the module structlog logger: records (level, event, kw)."""
+
+    def __init__(self):
+        self.records: list[tuple[str, str, dict]] = []
+
+    def _rec(self, level):
+        def _log(event, **kw):
+            self.records.append((level, event, kw))
+
+        return _log
+
+    def __getattr__(self, level):
+        return self._rec(level)
+
+
+class _NullSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def commit(self):
+        return None
+
+    async def rollback(self):
+        return None
+
+
+_R5_3_BODY = {
+    "id": "evt_r5_3",
+    "webhook_type": "subscription.created",
+    "subscription": {
+        "external_customer_id": "11111111-1111-1111-1111-111111111111",
+        "plan_code": "professional",
+    },
+}
+
+
+def _wire_failure(monkeypatch, *, claim_exc=None, write_exc=None):
+    import contact_ops.api.webhooks as wh
+
+    rec = _RecordingLogger()
+
+    async def _claim(session, event_key):
+        if claim_exc is not None:
+            raise claim_exc
+        return True
+
+    async def _write(session, **kwargs):
+        if write_exc is not None:
+            raise write_exc
+        return True
+
+    monkeypatch.setattr(wh, "logger", rec)
+    monkeypatch.setattr(
+        wh,
+        "get_settings",
+        lambda: _fake_settings(static_secret=_TEST_WH_SECRET, admin_dsn=_TEST_ADMIN_DSN),
+    )
+    monkeypatch.setattr(wh, "_claim_lago_event", _claim)
+    monkeypatch.setattr(wh, "_write_plan_tier_in_session", _write)
+    monkeypatch.setattr(wh, "_admin_session", lambda settings: _NullSession())
+    return wh, rec
+
+
+def _assert_no_secret_logged(rec):
+    import json as _json
+
+    raw = _json.dumps(_R5_3_BODY)
+    for _level, _event, kw in rec.records:
+        blob = repr(kw)
+        assert _TEST_WH_SECRET not in blob
+        assert raw not in blob
+        assert "professional" not in blob
+
+
+@pytest.mark.asyncio
+async def test_webhook_db_connectivity_error_is_503_with_cause(monkeypatch):
+    """CNT57-R5-3: a connectivity failure is 503 (Lago retries), cause logged."""
+    from fastapi import HTTPException
+    from sqlalchemy.exc import OperationalError
+
+    from contact_ops.api.webhooks import _lago_event_key
+
+    exc = OperationalError("SELECT 1", {}, ConnectionResetError("fixture reset"))
+    wh, rec = _wire_failure(monkeypatch, claim_exc=exc)
+    with pytest.raises(HTTPException) as ei:
+        await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, _R5_3_BODY))
+    assert ei.value.status_code == 503
+    assert ei.value.__cause__ is exc
+    events = {e: kw for _lvl, e, kw in rec.records}
+    assert events["lago_webhook_db_unavailable"]["error_type"] == "OperationalError"
+    import json as _json
+
+    expected_key = _lago_event_key(_R5_3_BODY, _json.dumps(_R5_3_BODY).encode())
+    assert events["lago_webhook_db_unavailable"]["event_key"] == expected_key
+    _assert_no_secret_logged(rec)
+
+
+@pytest.mark.asyncio
+async def test_webhook_connection_refused_is_503(monkeypatch):
+    """CNT57-R5-3: asyncpg's bare OSError on connect is connectivity too."""
+    from fastapi import HTTPException
+
+    wh, _rec = _wire_failure(monkeypatch, claim_exc=ConnectionRefusedError("fixture"))
+    with pytest.raises(HTTPException) as ei:
+        await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, _R5_3_BODY))
+    assert ei.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_webhook_plan_tier_error_is_500_logged(monkeypatch):
+    """CNT57-R5-3: a PlanTierError (config) is a logged 500, not "dedupe unavailable"."""
+    from fastapi import HTTPException
+
+    from contact_ops.billing.plan_admin import PlanTierError
+
+    exc = PlanTierError("invalid tier 'platinum'")
+    wh, rec = _wire_failure(monkeypatch, write_exc=exc)
+    with pytest.raises(HTTPException) as ei:
+        await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, _R5_3_BODY))
+    assert ei.value.status_code == 500
+    assert ei.value.__cause__ is exc
+    levels = {e: lvl for lvl, e, _kw in rec.records}
+    assert levels["lago_webhook_plan_write_failed"] == "error"
+    _assert_no_secret_logged(rec)
+
+
+@pytest.mark.asyncio
+async def test_webhook_unexpected_error_is_not_masked_as_503(monkeypatch):
+    """CNT57-R5-3: a real bug propagates (500 upstream), it is not a 503 retry."""
+    wh, rec = _wire_failure(monkeypatch, write_exc=KeyError("fixture bug"))
+    with pytest.raises(KeyError):
+        await wh.lago_webhook(_FakeRequest({"X-Lago-Signature": _TEST_WH_SECRET}, _R5_3_BODY))
+    events = {e: kw for _lvl, e, kw in rec.records}
+    assert events["lago_webhook_unexpected_error"]["error_type"] == "KeyError"
+    _assert_no_secret_logged(rec)
+
+
 @pytest.mark.asyncio
 async def test_webhook_unknown_plan_code_makes_no_change(monkeypatch):
     import contact_ops.api.webhooks as wh

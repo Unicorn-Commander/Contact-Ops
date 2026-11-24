@@ -56,6 +56,13 @@ from fastapi import APIRouter, HTTPException, Request, status
 from jose import jwt as jose_jwt
 from jose.exceptions import JWTError
 from sqlalchemy import text
+from sqlalchemy.exc import (
+    DBAPIError,
+    DisconnectionError,
+    InterfaceError,
+    OperationalError,
+)
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -485,8 +492,27 @@ async def _write_plan_tier_in_session(
                 tenant_id=str(tenant_id),
             )
             return False
-        logger.error("lago_webhook_write_unavailable", error=msg)
         raise
+
+
+# Errors that mean "the database could not be reached or dropped us", where a
+# retry can succeed: these map to 503 so Lago redelivers (CNT57-R5-3). A
+# connection refused at connect time surfaces as a bare OSError from asyncpg.
+_DB_UNAVAILABLE_ERRORS: tuple[type[BaseException], ...] = (
+    OperationalError,
+    InterfaceError,
+    DisconnectionError,
+    PoolTimeoutError,
+    OSError,
+    TimeoutError,
+)
+
+
+def _db_unavailable(exc: BaseException) -> bool:
+    """True when ``exc`` is a transient DB connectivity failure (retryable)."""
+    if isinstance(exc, _DB_UNAVAILABLE_ERRORS):
+        return True
+    return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)
 
 
 def _resolve_tier(webhook_type: str, plan_code: str | None) -> str | None:
@@ -603,12 +629,51 @@ async def lago_webhook(request: Request) -> dict[str, Any]:
                     await session.rollback()
             else:
                 await session.rollback()
-    except Exception:
-        logger.warning("lago_webhook_dedupe_db_unavailable")
+    except _AdminDsnMissing as exc:
+        # Unreachable after the check above; kept so the guard cannot be lost.
+        logger.error("lago_webhook_admin_dsn_missing", event_key=event_key)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="lago webhook dedupe unavailable, please retry",
+            detail="lago webhook plan writes not configured",
+        ) from exc
+    except PlanTierError as exc:
+        # Config / caller error (for example a tier the DB does not accept):
+        # a retry will not fix it, so it is a loud 500. The transaction rolled
+        # back, so no claim is kept. Never log the body, the token, or the
+        # exception text (it can echo input); type + event key identify it.
+        logger.error(
+            "lago_webhook_plan_write_failed",
+            error_type=type(exc).__name__,
+            event_key=event_key,
+            webhook_type=webhook_type,
         )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="lago webhook plan write failed",
+        ) from exc
+    except Exception as exc:
+        if _db_unavailable(exc):
+            # Connectivity: 503 so Lago retries. The claim rolled back with
+            # the transaction (or was never written).
+            logger.warning(
+                "lago_webhook_db_unavailable",
+                error_type=type(exc).__name__,
+                event_key=event_key,
+                webhook_type=webhook_type,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="lago webhook database unavailable, please retry",
+            ) from exc
+        # A real bug (or a privilege/config error the DB raised): log the type
+        # and event key, then let it surface as a 500 with its traceback.
+        logger.error(
+            "lago_webhook_unexpected_error",
+            error_type=type(exc).__name__,
+            event_key=event_key,
+            webhook_type=webhook_type,
+        )
+        raise
 
     if not first_seen:
         logger.info("lago_webhook_duplicate", event_key=event_key)
