@@ -1,0 +1,133 @@
+"""PERSONAL fence on the MCP readers that skipped it (CNT-MCP-PERSONAL-1).
+
+The session has no database here: a small stand-in session returns seeded
+rows and applies the category predicate the way Postgres would when the
+compiled statement carries one. A reader that forgets the predicate therefore
+returns PERSONAL rows, which is what these tests catch.
+"""
+
+from __future__ import annotations
+
+import uuid
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from sqlalchemy.dialects import postgresql
+
+from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.tools.people import IdentityLinkSearchInput, search_people_for_identity_link
+from contact_ops.models import Person
+from contact_ops.models.enums import ContactCategory, MergeStatus
+from contact_ops.services.contact_category import READ_PERSONAL_SCOPE
+
+TENANT = uuid.UUID("00000000-0000-0000-0000-0000000000d1")
+HUMAN_ISS = "https://test-keycloak.invalid/realms/uchub"
+
+
+def make_person(name: str, category: ContactCategory) -> Person:
+    return Person(
+        id=uuid.uuid4(),
+        display_name=name,
+        category=category,
+        canonical_owner_tenant_id=TENANT,
+        merge_status=MergeStatus.canonical,
+        etag="e",
+    )
+
+
+class _Rows:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[Any]:
+        return list(self._rows)
+
+    def scalars(self) -> "_Rows":
+        return self
+
+    def scalar_one_or_none(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class FakeDB:
+    """execute() returns the queued rows, filtered by the statement's category bind."""
+
+    def __init__(self, people: list[Person], results: list[list[Any]] | None = None) -> None:
+        self.people = {p.id: p for p in people}
+        self.results = list(results or [])
+        self.statements: list[str] = []
+
+    async def get(self, model: Any, ident: Any) -> Any:
+        return self.people.get(ident) if model is Person else None
+
+    async def execute(self, stmt: Any) -> _Rows:
+        compiled = stmt.compile(dialect=postgresql.dialect())
+        sql = str(compiled)
+        self.statements.append(sql)
+        rows = self.results.pop(0) if self.results else []
+        wanted = [v for v in compiled.params.values() if isinstance(v, ContactCategory)]
+        if "persons.category" in sql and wanted:
+            rows = [r for r in rows if self._category_of(r) in wanted]
+        return _Rows(rows)
+
+    def _category_of(self, row: Any) -> ContactCategory:
+        if isinstance(row, Person):
+            return row.category
+        if isinstance(row, tuple) and isinstance(row[0], Person):
+            return row[0].category
+        return self.people[row.person_id].category
+
+
+def make_ctx(db: FakeDB, kind: str, scopes: str = "person:read") -> SimpleNamespace:
+    if kind == "human":
+        claims: dict[str, Any] = {"sub": "owner", "iss": HUMAN_ISS, "scope": scopes}
+        chain: dict[str, Any] = {"sub": "owner"}
+    else:
+        claims = {
+            "sub": "pat-user",
+            "pat_id": str(uuid.uuid4()),
+            "iss": "contact-ops:personal-access-token",
+            "scope": scopes,
+        }
+        chain = {"sub": "pat-user", "act": {"sub": "pat"}}
+    return SimpleNamespace(
+        tenant_id=TENANT,
+        user_id="u",
+        actor_chain=chain,
+        human_authority="owner",
+        db=db,
+        audit_db=db,
+        request_id="t",
+        claims={**claims, "realm_access": {"roles": ["STAFF"]}},
+    )
+
+
+# CNT-MCP-PERSONAL-1a
+
+
+async def _link_search(kind: str, scopes: str) -> list[str]:
+    personal = make_person("Pat Personal", ContactCategory.PERSONAL)
+    prospect = make_person("Pat Prospect", ContactCategory.PROSPECT)
+    db = FakeDB([personal, prospect], [[(personal, "REMOVED"), (prospect, "REMOVED")]])
+    out = await search_people_for_identity_link(
+        make_ctx(db, kind, scopes), IdentityLinkSearchInput(query="pat")
+    )
+    return [item.display_name for item in out.items]
+
+
+@pytest.mark.asyncio
+async def test_identity_link_search_service_without_scope_sees_prospect_only() -> None:
+    assert await _link_search("service", "person:read") == ["Pat Prospect"]
+
+
+@pytest.mark.asyncio
+async def test_identity_link_search_service_with_scope_sees_personal() -> None:
+    names = await _link_search("service", f"person:read {READ_PERSONAL_SCOPE}")
+    assert sorted(names) == ["Pat Personal", "Pat Prospect"]
+
+
+@pytest.mark.asyncio
+async def test_identity_link_search_human_unchanged() -> None:
+    names = await _link_search("human", "person:read")
+    assert sorted(names) == ["Pat Personal", "Pat Prospect"]

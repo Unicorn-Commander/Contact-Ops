@@ -12,11 +12,16 @@ from typing import Any, cast
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from contact_ops.mcp.errors import PERSON_MERGED, PERSON_NOT_FOUND, ToolError
+from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, PERSON_MERGED, PERSON_NOT_FOUND, ToolError
 from contact_ops.mcp.registry import MCPContext, ToolDef, register_tool
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.models import Person
-from contact_ops.models.enums import MergeStatus
+from contact_ops.models.enums import ContactCategory, MergeStatus
+from contact_ops.services.contact_category import (
+    CategoryScopeDenied,
+    assert_personal_subject_readable,
+    readable_category_filter,
+)
 
 
 class ToolOutput(BaseModel):
@@ -58,6 +63,35 @@ async def load_person(ctx: MCPContext, person_id: uuid.UUID) -> Person:
             hint=str(person.merged_into_id) if person.merged_into_id else None,
         )
     return person
+
+
+def read_category_filter(ctx: MCPContext) -> ContactCategory | None:
+    """PROSPECT for a service without contacts:read_personal, else no restriction.
+
+    Thin test contexts carry no claims; by the category rule that is a person.
+    """
+    return readable_category_filter(
+        getattr(ctx, "claims", None) or {},
+        getattr(ctx, "actor_chain", None),
+        getattr(ctx, "human_authority", None),
+    )
+
+
+def assert_person_readable(ctx: MCPContext, person: Person) -> None:
+    """Refuse a PERSONAL person to a service without contacts:read_personal."""
+    try:
+        assert_personal_subject_readable(
+            getattr(ctx, "claims", None) or {},
+            person.category,
+            getattr(ctx, "actor_chain", None),
+            getattr(ctx, "human_authority", None),
+        )
+    except CategoryScopeDenied as exc:
+        raise ToolError(
+            INSUFFICIENT_SCOPE,
+            f"missing required scope(s): {exc.scope}",
+            retryable=False,
+        ) from exc
 
 
 def person_summary(

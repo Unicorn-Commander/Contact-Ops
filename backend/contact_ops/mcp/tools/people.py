@@ -34,6 +34,7 @@ from contact_ops.mcp.tools.common import (
     now_utc,
     person_summary,
     primary_email_for,
+    read_category_filter,
     register,
     stable_hash,
 )
@@ -1766,6 +1767,7 @@ async def search_people_for_identity_link(
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ("person:read",))
     data = IdentityLinkSearchInput.model_validate(args)
+    category = read_category_filter(ctx)
     query = data.query.strip()
     normalized = query.casefold()
     escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -1794,6 +1796,7 @@ async def search_people_for_identity_link(
             .where(
                 Person.canonical_owner_tenant_id == ctx.tenant_id,
                 Person.merge_status == MergeStatus.canonical,
+                *([Person.category == category] if category is not None else []),
                 or_(
                     normalized_name.like(contains, escape="\\"),
                     normalized_email.like(contains, escape="\\"),
