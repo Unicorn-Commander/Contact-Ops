@@ -33,7 +33,7 @@ from contact_ops.importers.mcp_writer import MCPImporterWriter
 from contact_ops.importers.vcard import VCardImporter
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.errors import VALIDATION_FAILED, ToolError
-from contact_ops.mcp.rbac import require_role, require_scopes
+from contact_ops.mcp.rbac import require_role, require_scopes, require_tenant_access
 from contact_ops.mcp.tools.common import ToolOutput, register
 
 
@@ -79,6 +79,10 @@ class CancelImportJobOutput(ToolOutput):
 async def import_contacts(ctx: MCPContext, req: ImportContactsInput) -> ImportContactsOutput:
     require_role(ctx, "STAFF")
     require_scopes(ctx, ("person:write", "person:bulk"))
+    # CNT59-R2-5: a body tenant_id other than the caller's needs ADMIN (403
+    # TENANT_MISMATCH otherwise). Even an ADMIN imports only into the tenant
+    # its session is bound to, so the equality check below stays.
+    require_tenant_access(ctx, req.tenant_id)
     if req.tenant_id != ctx.tenant_id:
         raise ToolError(VALIDATION_FAILED, "tenant_id must match caller tenant")
     # The staged file is read and parsed exactly ONCE here; the job gets the

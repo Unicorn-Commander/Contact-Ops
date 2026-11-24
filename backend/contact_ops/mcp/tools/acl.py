@@ -22,7 +22,7 @@ from contact_ops.mcp.errors import (
     ORG_NOT_FOUND,
     ToolError,
 )
-from contact_ops.mcp.rbac import require_role, require_scopes
+from contact_ops.mcp.rbac import require_role, require_scopes, require_tenant_access
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, register
 from contact_ops.models import (
@@ -72,16 +72,8 @@ async def set_visibility(
 ) -> SetVisibilityOutput:
     require_role(ctx, "STAFF")
     require_scopes(ctx, ["membership:write"])
-    if req.tenant_id != ctx.tenant_id:
-        roles = {
-            str(r).upper()
-            for r in ctx.claims.get("realm_access", {}).get("roles", [])
-        }
-        if "ADMIN" not in roles:
-            raise ToolError(
-                MEMBERSHIP_NOT_FOUND,
-                "target tenant does not match caller's tenant",
-            )
+    # CNT59-R2-5: a body tenant_id other than the caller's needs ADMIN.
+    require_tenant_access(ctx, req.tenant_id)
 
     membership = await ctx.db.get(
         PersonTenantMembership, (req.person_id, req.tenant_id)
