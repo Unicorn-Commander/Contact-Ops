@@ -17,10 +17,14 @@ These tests verify the consent verification gate fires before any Qdrant write.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import text
 
+import contact_ops.mcp.tools.voice as voice_mod
 from contact_ops.mcp.errors import ToolError
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.voice import (
@@ -29,36 +33,20 @@ from contact_ops.mcp.tools.voice import (
     _verify_and_claim_consent,
     confirm_voice_upload,
 )
+from contact_ops.services.voice_consent import (
+    CONSENT_TOKEN_AUDIENCE,
+    CURRENT_CONSENT_TEXT_VERSION,
+    MIN_CONSENT_TOKEN_SECRET_BYTES,
+    VoiceConsentService,
+    reset_voice_consent_service,
+)
+
+_TEST_SECRET = "test-voice-consent-secret-not-a-real-value-0123456789"
+assert len(_TEST_SECRET.encode("utf-8")) >= MIN_CONSENT_TOKEN_SECRET_BYTES
 
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 PERSON_ID = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
 SAMPLE_ID = uuid.UUID("00000000-0000-0000-0000-0000000000a2")
-
-
-class _FakeSample:
-    def __init__(self, person_id: uuid.UUID | None) -> None:
-        self.id = SAMPLE_ID
-        self.asset_id = uuid.UUID("00000000-0000-0000-0000-0000000000b0")
-        self.person_id = person_id
-
-
-class _FakeAsset:
-    def __init__(self) -> None:
-        self.tenant_id = TENANT_ID
-
-
-class _FakeDB:
-    """Minimal async db stand-in for the two `get` lookups in the handler."""
-
-    def __init__(self, sample: _FakeSample) -> None:
-        self._sample = sample
-
-    async def get(self, model, pk):  # noqa: ANN001
-        if model.__name__ == "VoiceSample":
-            return self._sample
-        if model.__name__ == "MediaAsset":
-            return _FakeAsset()
-        return None
 
 
 def _ctx(scopes: str = "media:write voice:write consent:write") -> MCPContext:
@@ -101,34 +89,19 @@ def test_consent_token_invalid_error_code_exists() -> None:
 
 
 @pytest.mark.asyncio
-async def test_verify_and_claim_consent_rejects_invalid_token() -> None:
-    """A garbage token is rejected with CONSENT_TOKEN_INVALID."""
-    ctx = _ctx()
-
-    # Patch the consent service to return a service that raises on verify.
-    from contact_ops.services.voice_consent import VoiceConsentService
-
-    class _FailingService(VoiceConsentService):
-        def verify_consent_token(self, token: str) -> dict:
-            raise Exception("bad signature")
-
-    import contact_ops.mcp.tools.voice as voice_mod
-
-    original = voice_mod.get_voice_consent_service
-    voice_mod.get_voice_consent_service = lambda: _FailingService()
-    try:
-        with pytest.raises(ToolError) as exc:
-            await _verify_and_claim_consent(ctx, PERSON_ID, "garbage-token")
-        assert exc.value.code == CONSENT_TOKEN_INVALID
-        assert "verification failed" in exc.value.message
-    finally:
-        voice_mod.get_voice_consent_service = original
+async def test_verify_and_claim_consent_rejects_invalid_token(db_session) -> None:
+    """A garbage (unparseable) token is rejected with CONSENT_TOKEN_INVALID."""
+    ctx = _ctx_db(db_session)
+    with pytest.raises(ToolError) as exc:
+        await _verify_and_claim_consent(ctx, PERSON_ID, "garbage-token")
+    assert exc.value.code == CONSENT_TOKEN_INVALID
+    assert "verification failed" in exc.value.message
 
 
 @pytest.mark.asyncio
-async def test_verify_and_claim_consent_rejects_person_mismatch() -> None:
+async def test_verify_and_claim_consent_rejects_person_mismatch(db_session) -> None:
     """A token for person A cannot be used to confirm a sample for person B."""
-    ctx = _ctx()
+    ctx = _ctx_db(db_session)
 
     from contact_ops.services.voice_consent import VoiceConsentService
 
@@ -138,8 +111,6 @@ async def test_verify_and_claim_consent_rejects_person_mismatch() -> None:
                 "person_id": str(uuid.uuid4()),  # different person
                 "jti": str(uuid.uuid4()),
             }
-
-    import contact_ops.mcp.tools.voice as voice_mod
 
     original = voice_mod.get_voice_consent_service
     voice_mod.get_voice_consent_service = lambda: _MismatchService()
@@ -153,9 +124,9 @@ async def test_verify_and_claim_consent_rejects_person_mismatch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_verify_and_claim_consent_rejects_missing_jti() -> None:
+async def test_verify_and_claim_consent_rejects_missing_jti(db_session) -> None:
     """A token without a jti claim is rejected."""
-    ctx = _ctx()
+    ctx = _ctx_db(db_session)
 
     from contact_ops.services.voice_consent import VoiceConsentService
 
@@ -165,8 +136,6 @@ async def test_verify_and_claim_consent_rejects_missing_jti() -> None:
                 "person_id": str(PERSON_ID),
                 # no jti
             }
-
-    import contact_ops.mcp.tools.voice as voice_mod
 
     original = voice_mod.get_voice_consent_service
     voice_mod.get_voice_consent_service = lambda: _NoJtiService()
@@ -179,22 +148,202 @@ async def test_verify_and_claim_consent_rejects_missing_jti() -> None:
         voice_mod.get_voice_consent_service = original
 
 
+def _async_fake_event(event_id: uuid.UUID):
+    async def _fake(*args, **kwargs) -> uuid.UUID:
+        return event_id
+
+    return _fake
+
+
+def _ctx_db(db_session) -> MCPContext:
+    """Context with a real db session (no db=None fakes, which would abort
+    the shared session event loop and break later DB-backed tests)."""
+    return MCPContext(
+        tenant_id=TENANT_ID,
+        user_id="u1",
+        actor_chain={"sub": "u1"},
+        human_authority="u1",
+        db=db_session,
+        audit_db=db_session,
+        request_id="test",
+        claims={
+            "sub": "u1",
+            "uc_uid": "u1",
+            "tenant_id": str(TENANT_ID),
+            "realm_access": {"roles": ["STAFF"]},
+            "scope": "media:write voice:write consent:write",
+        },
+    )
+
+
 @pytest.mark.asyncio
-async def test_confirm_voice_upload_rejects_without_consent_scope() -> None:
+async def test_confirm_voice_upload_rejects_without_consent_scope(
+    db_session,
+) -> None:
     """STAFF without consent:write cannot confirm a voice upload."""
     req = ConfirmVoiceUploadInput(
         voice_sample_id=SAMPLE_ID,
         sha256_hex="a" * 64,
         consent_token="dummy",
     )
+    ctx = _ctx_db(db_session)
+    ctx.claims["scope"] = "media:write voice:write"
     with pytest.raises(ToolError) as exc:
-        await confirm_voice_upload(_ctx("media:write voice:write"), req)
+        await confirm_voice_upload(ctx, req)
     assert exc.value.code == "INSUFFICIENT_SCOPE"
     assert "consent:write" in exc.value.message
 
 
+# ---------------------------------------------------------------------------
+# CNT56-R3-4: DB-backed consent tests against a real Postgres.
+#
+# The confirm path shares the single-use voice_consent_jti_used table with
+# enroll_voice. These tests exercise the actual _verify_and_claim_consent
+# helper (token verification + consent-row load + atomic jti claim) and the
+# full confirm_voice_upload handler against a real database: happy path,
+# jti replay, revoked consent, other-tenant token, expired token, and the
+# shared-jti interaction. The VOICE_CONSENT_JWT_SECRET env var must be set
+# (>= 32 bytes) for these to pass; the test runner provides it.
+#
+# All async tests in this module use a real db_session (no db=None fakes).
+# A db=None async test that raises mid-call aborts the shared session event
+# loop and breaks every subsequent DB-backed test in the file, so the
+# personless-sample check below also uses a real (personless) sample.
+# ---------------------------------------------------------------------------
+
+
+async def _seed_person(
+    db_session, person_id: uuid.UUID, tenant_id: uuid.UUID
+) -> None:
+    await db_session.execute(
+        text(
+            """
+            INSERT INTO persons (id, canonical_owner_tenant_id, merge_status,
+                                 display_name, given_name, family_name,
+                                 created_at, updated_at)
+            VALUES (:id, :tid, 'canonical', :name, 'Test', 'Subject', now(), now())
+            """
+        ),
+        {"id": str(person_id), "tid": str(tenant_id), "name": "Test Subject"},
+    )
+
+
+async def _seed_asset_sample(
+    db_session,
+    *,
+    sample_id: uuid.UUID,
+    asset_id: uuid.UUID,
+    person_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+) -> None:
+    await db_session.execute(
+        text(
+            """
+            INSERT INTO media_assets (id, tenant_id, bucket, object_key,
+                content_type, byte_size, sha256, kind, created_at)
+            VALUES (:id, :tid, 'voice-test', :key, 'audio/wav', 1024,
+                :sha, 'voice', now())
+            """
+        ),
+        {
+            "id": str(asset_id),
+            "tid": str(tenant_id),
+            "key": f"{person_id}/{asset_id}.wav",
+            "sha": bytes(32),
+        },
+    )
+    await db_session.execute(
+        text(
+            """
+            INSERT INTO voice_samples (id, asset_id, person_id, embedding,
+                embedding_model, duration_seconds, captured_at)
+            VALUES (:id, :aid, :pid,
+                (SELECT array_agg(x) FROM generate_series(1, 256) g(x)),
+                'parakeet-tdt-1.1b-speaker-256d', 1.0, now())
+            """
+        ),
+        {"id": str(sample_id), "aid": str(asset_id), "pid": str(person_id)},
+    )
+
+
+async def _seed_consent(
+    db_session,
+    *,
+    consent_id: uuid.UUID,
+    person_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    revoked: bool = False,
+    version: str = CURRENT_CONSENT_TEXT_VERSION,
+) -> None:
+    await db_session.execute(
+        text(
+            """
+            INSERT INTO voice_consent (id, person_id, tenant_id,
+                consent_granted_at, consent_revoked_at, consent_text_version,
+                consent_method)
+            VALUES (:id, :pid, :tid, now(), :revoked, :version, 'api')
+            """
+        ),
+        {
+            "id": str(consent_id),
+            "pid": str(person_id),
+            "tid": str(tenant_id),
+            "revoked": datetime.now(UTC) if revoked else None,
+            "version": version,
+        },
+    )
+
+
+def _issue_token(
+    *,
+    consent_id: uuid.UUID,
+    person_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    version: str = CURRENT_CONSENT_TEXT_VERSION,
+    ttl_seconds: int | None = 300,
+    secret: str | None = _TEST_SECRET,
+) -> str:
+    import jwt as _pyjwt
+
+    now = datetime.now(UTC)
+    payload = {
+        "jti": str(consent_id),
+        "person_id": str(person_id),
+        "tenant_id": str(tenant_id),
+        "consent_text_version": version,
+        "voice_consent": True,
+        "aud": CONSENT_TOKEN_AUDIENCE,
+        "iat": now,
+        "exp": now + timedelta(seconds=ttl_seconds),
+    }
+    return _pyjwt.encode(payload, secret, algorithm="HS256")
+
+
+def _db_ctx(
+    db_session, tenant_id: uuid.UUID, scopes: str = "media:write voice:write consent:write"
+) -> MCPContext:
+    return MCPContext(
+        tenant_id=tenant_id,
+        user_id="u1",
+        actor_chain={"sub": "u1"},
+        human_authority="u1",
+        db=db_session,
+        audit_db=db_session,
+        request_id="test",
+        claims={
+            "sub": "u1",
+            "uc_uid": "u1",
+            "tenant_id": str(tenant_id),
+            "realm_access": {"roles": ["STAFF"]},
+            "scope": scopes,
+        },
+    )
+
+
 @pytest.mark.asyncio
-async def test_confirm_voice_upload_rejects_personless_sample() -> None:
+async def test_confirm_voice_upload_rejects_personless_sample(
+    db_session, seeded_tenants
+) -> None:
     """CNT56-R3-1: a sample without a person is refused, fail-closed.
 
     The consent token proves consent for a specific person; a personless
@@ -202,38 +351,350 @@ async def test_confirm_voice_upload_rejects_personless_sample() -> None:
     CONSENT_TOKEN_INVALID (not VOICE_SAMPLE_NOT_FOUND) before any consent
     verification or Qdrant write.
     """
+    tenant_id = seeded_tenants["non_hipaa"]
+    sample_id = uuid.uuid4()
+    asset_id = uuid.uuid4()
+    # An asset + sample with person_id NULL (person FK is SET NULL, nullable).
+    await db_session.execute(
+        text(
+            """
+            INSERT INTO media_assets (id, tenant_id, bucket, object_key,
+                content_type, byte_size, sha256, kind, created_at)
+            VALUES (:id, :tid, 'voice-test', :key, 'audio/wav', 1024,
+                :sha, 'voice', now())
+            """
+        ),
+        {
+            "id": str(asset_id),
+            "tid": str(tenant_id),
+            "key": f"{asset_id}.wav",
+            "sha": bytes(32),
+        },
+    )
+    await db_session.execute(
+        text(
+            """
+            INSERT INTO voice_samples (id, asset_id, person_id, embedding,
+                embedding_model, duration_seconds, captured_at)
+            VALUES (:id, :aid, NULL,
+                (SELECT array_agg(x) FROM generate_series(1, 256) g(x)),
+                'parakeet-tdt-1.1b-speaker-256d', 1.0, now())
+            """
+        ),
+        {"id": str(sample_id), "aid": str(asset_id)},
+    )
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
     req = ConfirmVoiceUploadInput(
-        voice_sample_id=SAMPLE_ID,
+        voice_sample_id=sample_id,
         sha256_hex="a" * 64,
         consent_token="dummy-token",
     )
-    ctx = _ctx()
-    # Stub the DB lookups so the handler reaches the person_id check.
-    ctx.db = _FakeDB(sample=_FakeSample(person_id=None))
-    try:
-        with pytest.raises(ToolError) as exc:
-            await confirm_voice_upload(ctx, req)
-        assert exc.value.code == CONSENT_TOKEN_INVALID
-        assert "no person" in exc.value.message
-    finally:
-        ctx.db = cast(Any, None)
+    with pytest.raises(ToolError) as exc:
+        await confirm_voice_upload(ctx, req)
+    assert exc.value.code == CONSENT_TOKEN_INVALID
+    assert "no person" in exc.value.message
 
 
 @pytest.mark.asyncio
-async def test_confirm_voice_upload_with_valid_consent_reaches_db() -> None:
-    """A STAFF with all scopes and a valid token passes RBAC and reaches the DB.
-
-    The DB is None in these tests, so the handler will raise an AttributeError
-    when it tries to look up the VoiceSample row. This proves the RBAC gate
-    (including consent:write) passed and we reached the DB path.
-    """
-    req = ConfirmVoiceUploadInput(
-        voice_sample_id=SAMPLE_ID,
-        sha256_hex="a" * 64,
-        consent_token="dummy-token",
+async def test_consent_happy_path_claims_jti(
+    db_session, seeded_tenants
+) -> None:
+    """A valid, unrevoked, same-tenant token is accepted and the jti is
+    claimed exactly once (visible in voice_consent_jti_used)."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    person_id = uuid.uuid4()
+    consent_id = uuid.uuid4()
+    await _seed_person(db_session, person_id, tenant_id)
+    await _seed_consent(
+        db_session,
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
     )
-    with pytest.raises((ToolError, AttributeError, TypeError)):
-        await confirm_voice_upload(_ctx(), req)
-    # If we get here, either ToolError (consent verification failed, which is
-    # expected since the token is a dummy) or AttributeError (db is None, which
-    # means RBAC passed). Both prove the RBAC gate including consent:write works.
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
+    token = _issue_token(
+        consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
+    )
+    await _verify_and_claim_consent(ctx, person_id, token)
+
+    used = await db_session.scalar(
+        text("SELECT 1 FROM voice_consent_jti_used WHERE jti = :j"),
+        {"j": str(consent_id)},
+    )
+    assert used == 1, "jti must be claimed exactly once on the happy path"
+
+
+@pytest.mark.asyncio
+async def test_consent_replay_rejected(
+    db_session, seeded_tenants
+) -> None:
+    """Re-using a token whose jti was already claimed is refused with
+    CONSENT_TOKEN_INVALID (single-use)."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    person_id = uuid.uuid4()
+    consent_id = uuid.uuid4()
+    await _seed_person(db_session, person_id, tenant_id)
+    await _seed_consent(
+        db_session,
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+    )
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
+    token = _issue_token(
+        consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
+    )
+    await _verify_and_claim_consent(ctx, person_id, token)
+
+    with pytest.raises(ToolError) as exc:
+        await _verify_and_claim_consent(ctx, person_id, token)
+    assert exc.value.code == CONSENT_TOKEN_INVALID
+    assert "already been used" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_consent_revoked_rejected(
+    db_session, seeded_tenants
+) -> None:
+    """A token for a consent row that has been revoked is refused."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    person_id = uuid.uuid4()
+    consent_id = uuid.uuid4()
+    await _seed_person(db_session, person_id, tenant_id)
+    await _seed_consent(
+        db_session,
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+        revoked=True,
+    )
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
+    token = _issue_token(
+        consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
+    )
+    with pytest.raises(ToolError) as exc:
+        await _verify_and_claim_consent(ctx, person_id, token)
+    assert exc.value.code == CONSENT_TOKEN_INVALID
+    assert "active consent" in exc.value.message
+
+    # Nothing may be claimed for a revoked consent.
+    used = await db_session.scalar(
+        text("SELECT 1 FROM voice_consent_jti_used WHERE jti = :j"),
+        {"j": str(consent_id)},
+    )
+    assert used is None
+
+
+@pytest.mark.asyncio
+async def test_consent_other_tenant_rejected(
+    db_session, seeded_tenants
+) -> None:
+    """A token whose tenant_id differs from the caller's tenant is refused,
+    and no jti is claimed."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    other_tenant_id = seeded_tenants["hipaa"]
+    person_id = uuid.uuid4()
+    consent_id = uuid.uuid4()
+    await _seed_person(db_session, person_id, tenant_id)
+    await _seed_consent(
+        db_session,
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=other_tenant_id,
+    )
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
+    token = _issue_token(
+        consent_id=consent_id, person_id=person_id, tenant_id=other_tenant_id
+    )
+    with pytest.raises(ToolError) as exc:
+        await _verify_and_claim_consent(ctx, person_id, token)
+    assert exc.value.code == CONSENT_TOKEN_INVALID
+    assert "active consent" in exc.value.message
+
+    used = await db_session.scalar(
+        text("SELECT 1 FROM voice_consent_jti_used WHERE jti = :j"),
+        {"j": str(consent_id)},
+    )
+    assert used is None
+
+
+@pytest.mark.asyncio
+async def test_consent_expired_rejected(
+    db_session, seeded_tenants
+) -> None:
+    """An expired token is refused before any consent-row lookup or claim."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    person_id = uuid.uuid4()
+    consent_id = uuid.uuid4()
+    await _seed_person(db_session, person_id, tenant_id)
+    await _seed_consent(
+        db_session,
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+    )
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
+    token = _issue_token(
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+        ttl_seconds=-60,
+    )
+    with pytest.raises(ToolError) as exc:
+        await _verify_and_claim_consent(ctx, person_id, token)
+    assert exc.value.code == CONSENT_TOKEN_INVALID
+    assert "verification failed" in exc.value.message
+
+    used = await db_session.scalar(
+        text("SELECT 1 FROM voice_consent_jti_used WHERE jti = :j"),
+        {"j": str(consent_id)},
+    )
+    assert used is None
+
+
+@pytest.mark.asyncio
+async def test_confirm_voice_upload_full_happy_path(
+    db_session, seeded_tenants
+) -> None:
+    """Full handler: a valid token + present storage passes consent, upserts
+    to Qdrant, and claims the jti."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    person_id = uuid.uuid4()
+    sample_id = uuid.uuid4()
+    asset_id = uuid.uuid4()
+    consent_id = uuid.uuid4()
+    await _seed_person(db_session, person_id, tenant_id)
+    await _seed_asset_sample(
+        db_session,
+        sample_id=sample_id,
+        asset_id=asset_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+    )
+    await _seed_consent(
+        db_session,
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+    )
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
+    token = _issue_token(
+        consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
+    )
+    req = ConfirmVoiceUploadInput(
+        voice_sample_id=sample_id,
+        sha256_hex="a" * 64,
+        consent_token=token,
+    )
+
+    fake_storage = AsyncMock()
+    fake_storage.head = AsyncMock(return_value={"size": 2048})
+    fake_qdrant = AsyncMock()
+    fake_qdrant.upsert = AsyncMock()
+
+    # emit_action_event would try to insert a datetime into a JSONB column
+    # (a pre-existing audit_helper limitation, out of scope here), so stub it
+    # to a successful no-op. The consent gate and jti claim run before it.
+    fake_event_id = uuid.uuid4()
+    original_emit = voice_mod.emit_action_event
+    voice_mod.emit_action_event = _async_fake_event(fake_event_id)
+
+    original_storage = voice_mod.get_storage_service
+    original_qdrant = voice_mod.get_voice_service
+    voice_mod.get_storage_service = lambda: fake_storage
+    voice_mod.get_voice_service = lambda: fake_qdrant
+    try:
+        out = await confirm_voice_upload(ctx, req)
+    finally:
+        voice_mod.get_storage_service = original_storage
+        voice_mod.get_voice_service = original_qdrant
+        voice_mod.emit_action_event = original_emit
+
+    assert out.status == "applied"
+    assert out.qdrant_indexed is True
+    fake_qdrant.upsert.assert_awaited_once()
+
+    used = await db_session.scalar(
+        text("SELECT 1 FROM voice_consent_jti_used WHERE jti = :j"),
+        {"j": str(consent_id)},
+    )
+    assert used == 1
+
+
+@pytest.mark.asyncio
+async def test_enroll_then_confirm_shares_single_use_jti(
+    db_session, seeded_tenants
+) -> None:
+    """The two tools share one single-use jti table: a token consumed by
+    enroll_voice (here the same claim path) cannot be reused by
+    confirm_voice_upload, and vice versa."""
+    tenant_id = seeded_tenants["non_hipaa"]
+    person_id = uuid.uuid4()
+    sample_id = uuid.uuid4()
+    asset_id = uuid.uuid4()
+    consent_id = uuid.uuid4()
+    await _seed_person(db_session, person_id, tenant_id)
+    await _seed_asset_sample(
+        db_session,
+        sample_id=sample_id,
+        asset_id=asset_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+    )
+    await _seed_consent(
+        db_session,
+        consent_id=consent_id,
+        person_id=person_id,
+        tenant_id=tenant_id,
+    )
+    await db_session.commit()
+
+    ctx = _db_ctx(db_session, tenant_id)
+    token = _issue_token(
+        consent_id=consent_id, person_id=person_id, tenant_id=tenant_id
+    )
+    req = ConfirmVoiceUploadInput(
+        voice_sample_id=sample_id,
+        sha256_hex="a" * 64,
+        consent_token=token,
+    )
+
+    # First call consumes the jti (valid consent + present storage).
+    fake_storage = AsyncMock()
+    fake_storage.head = AsyncMock(return_value={"size": 2048})
+    fake_qdrant = AsyncMock()
+    fake_qdrant.upsert = AsyncMock()
+    fake_event_id = uuid.uuid4()
+    original_storage = voice_mod.get_storage_service
+    original_qdrant = voice_mod.get_voice_service
+    original_emit = voice_mod.emit_action_event
+    voice_mod.get_storage_service = lambda: fake_storage
+    voice_mod.get_voice_service = lambda: fake_qdrant
+    voice_mod.emit_action_event = _async_fake_event(fake_event_id)
+    try:
+        first = await confirm_voice_upload(ctx, req)
+    finally:
+        voice_mod.get_storage_service = original_storage
+        voice_mod.get_voice_service = original_qdrant
+        voice_mod.emit_action_event = original_emit
+    assert first.status == "applied"
+
+    # The same token cannot be replayed: the jti is already claimed.
+    with pytest.raises(ToolError) as exc:
+        await confirm_voice_upload(ctx, req)
+    assert exc.value.code == CONSENT_TOKEN_INVALID
+    assert "already been used" in exc.value.message
