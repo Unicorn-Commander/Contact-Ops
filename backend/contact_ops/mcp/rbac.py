@@ -6,6 +6,8 @@ import uuid
 from collections.abc import Iterable
 from typing import Any
 
+import structlog
+
 from contact_ops.mcp.errors import (
     INSUFFICIENT_ROLE,
     INSUFFICIENT_SCOPE,
@@ -16,6 +18,13 @@ from contact_ops.mcp.registry import MCPContext
 
 ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 KNOWN_SCOPES = frozenset({"admin:debug"})
+
+logger = structlog.get_logger(__name__)
+
+# CNT59-R2-2: PAT ids already warned about, so the WARN fires once per PAT
+# per process. Bounded so a flood of distinct PATs cannot grow it forever.
+_EMPTY_SCOPE_PAT_WARNED: set[str] = set()
+_EMPTY_SCOPE_PAT_WARNED_MAX = 10_000
 
 
 def get_role(claims: dict[str, Any]) -> str:
@@ -51,11 +60,36 @@ def require_scopes(ctx: MCPContext, scopes: Iterable[str]) -> None:
     granted = get_scopes(ctx.claims)
     missing = sorted(required - granted)
     if missing:
+        _warn_empty_scope_pat_write(ctx.claims, missing)
         raise ToolError(
             INSUFFICIENT_SCOPE,
             f"missing required scope(s): {', '.join(missing)}",
             retryable=False,
         )
+
+
+def _warn_empty_scope_pat_write(claims: dict[str, Any], missing: list[str]) -> None:
+    """WARN once when an empty-scope PAT is refused a write (CNT59-R2-2).
+
+    Empty-scope PATs became read-only in CNT-SEC-3. Their owners get one log
+    line (PAT id prefix and owner id, never the token) so an operator can
+    tell them to re-mint the PAT with an explicit scopes list.
+    """
+    if not claims.get("pat_empty_scope"):
+        return
+    if all(scope.endswith(":read") for scope in missing):
+        return
+    pat_id = str(claims.get("pat_id") or "")
+    if not pat_id or pat_id in _EMPTY_SCOPE_PAT_WARNED:
+        return
+    if len(_EMPTY_SCOPE_PAT_WARNED) >= _EMPTY_SCOPE_PAT_WARNED_MAX:
+        _EMPTY_SCOPE_PAT_WARNED.clear()
+    _EMPTY_SCOPE_PAT_WARNED.add(pat_id)
+    logger.warning(
+        "empty_scope_pat_write_refused",
+        pat_id_prefix=pat_id[:8],
+        owner=str(claims.get("uc_uid") or claims.get("sub") or ""),
+    )
 
 
 def require_import_role_and_scopes(ctx: MCPContext, auto_approve: bool) -> None:

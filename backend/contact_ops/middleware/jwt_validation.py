@@ -1216,6 +1216,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             )
             return None, "personal access token owner role unknown", None
         stored_scopes = list(data["scopes"] or [])
+        empty_scope = not stored_scopes
         requested = stored_scopes or self._pat_inherited_scope().split()
         scopes = _pat_owner_scope_ceiling(requested, owner_role)
         claims: dict[str, Any] = {
@@ -1231,6 +1232,10 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             "pat_id": str(data["id"]),
             "pat_display_name": str(data["display_name"]),
         }
+        if empty_scope:
+            # CNT59-R2-2: this PAT is read-only only because it was minted
+            # without explicit scopes; a refused write logs one WARN for it.
+            claims["pat_empty_scope"] = True
         return claims, None, str(data["id"])
 
     async def _mark_pat_used(self, pat_id: str) -> None:

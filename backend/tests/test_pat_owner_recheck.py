@@ -193,3 +193,13 @@ def test_pat_effective_role(membership_role: str | None, expected: str | None) -
 
 def test_scope_ceiling_unknown_role_grants_nothing() -> None:
     assert _pat_owner_scope_ceiling(["person:read"], "nobody") == []
+
+
+async def test_empty_scope_pat_is_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CNT59-R2-2: an empty-scope PAT carries pat_empty_scope; explicit ones do not."""
+    _install(monkeypatch, [], "member")
+    claims, _err, _ = await _middleware()._validate_pat("co_pat_fixture")
+    assert claims is not None and claims.get("pat_empty_scope") is True
+    _install(monkeypatch, ["person:read"], "member")
+    claims, _err, _ = await _middleware()._validate_pat("co_pat_fixture")
+    assert claims is not None and "pat_empty_scope" not in claims
