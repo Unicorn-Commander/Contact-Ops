@@ -894,6 +894,35 @@ async def test_webhook_unexpected_error_is_not_masked_as_503(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_write_helper_returns_none_only_for_tenant_not_found(monkeypatch):
+    """CNT57-R5-6: None (no claim kept) is real and typed, not a message match."""
+    import contact_ops.api.webhooks as wh
+    from contact_ops.billing.plan_admin import PlanTierError, TenantNotFoundError
+
+    async def _missing(**kwargs):
+        raise TenantNotFoundError("tenant 1 not found")
+
+    async def _other(**kwargs):
+        # A non-tenant error whose text happens to say "not found" must NOT be
+        # swallowed as an unknown tenant (the old string match did that).
+        raise PlanTierError("admin DSN not found in settings")
+
+    kwargs = dict(
+        tenant_id=uuid.UUID("11111111-1111-1111-1111-111111111111"),
+        new_tier="pro",
+        settings=_fake_settings(),
+        webhook_type="subscription.created",
+        plan_code="professional",
+    )
+    monkeypatch.setattr(wh, "set_tenant_plan_tier", _missing)
+    assert await wh._write_plan_tier_in_session(object(), **kwargs) is None
+
+    monkeypatch.setattr(wh, "set_tenant_plan_tier", _other)
+    with pytest.raises(PlanTierError, match="admin DSN"):
+        await wh._write_plan_tier_in_session(object(), **kwargs)
+
+
+@pytest.mark.asyncio
 async def test_webhook_unknown_plan_code_makes_no_change(monkeypatch):
     import contact_ops.api.webhooks as wh
 

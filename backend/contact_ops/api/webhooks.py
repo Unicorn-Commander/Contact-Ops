@@ -70,6 +70,7 @@ from contact_ops.billing.catalog import DEFAULT_TIER, tier_for_lago_plan_code
 from contact_ops.billing.plan_admin import (
     PlanTierChange,
     PlanTierError,
+    TenantNotFoundError,
     _admin_async_url,
     set_tenant_plan_tier,
 )
@@ -486,13 +487,14 @@ async def _write_plan_tier_in_session(
     """Write the plan tier change inside the caller's open admin session.
 
     CNT57-R2-1: this runs in the SAME transaction as the dedupe claim so the
-    claim and the entitlement change commit atomically. If the tier write fails
-    the transaction rolls back, including the claim, so the event is not marked
-    as seen and the next delivery is not lost.
+    claim and the entitlement change commit atomically.
 
-    Returns the :class:`PlanTierChange` (a real change or an idempotent no-op;
-    the caller commits the claim with it), or None for an unknown tenant (the
-    caller rolls back, so no claim is kept).
+    Returns the :class:`PlanTierChange` (a real change or an idempotent no-op),
+    which the caller commits together with the claim; or None when the tenant
+    does not exist, which the caller rolls back so NO claim is kept
+    (CNT57-R5-6: that branch is real, matched on :class:`TenantNotFoundError`,
+    not on message text). Any other :class:`PlanTierError` propagates and the
+    whole transaction, claim included, rolls back.
     """
     try:
         return await set_tenant_plan_tier(
@@ -504,16 +506,13 @@ async def _write_plan_tier_in_session(
             source="lago_webhook",
             session=session,
         )
-    except PlanTierError as exc:
-        msg = str(exc)
-        if "not found" in msg:
-            logger.warning(
-                "lago_webhook_unknown_tenant",
-                webhook_type=webhook_type,
-                tenant_id=str(tenant_id),
-            )
-            return None
-        raise
+    except TenantNotFoundError:
+        logger.warning(
+            "lago_webhook_unknown_tenant",
+            webhook_type=webhook_type,
+            tenant_id=str(tenant_id),
+        )
+        return None
 
 
 # Errors that mean "the database could not be reached or dropped us", where a

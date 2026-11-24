@@ -62,6 +62,15 @@ class PlanTierError(ValueError):
     """Raised for a caller error (unknown tenant, invalid tier, no admin DSN)."""
 
 
+class TenantNotFoundError(PlanTierError):
+    """The tenant row does not exist (or is invisible to the session's role).
+
+    A subclass so callers that treat an unknown tenant as a benign no-op (the
+    Lago webhook) can match on the type instead of the message text; existing
+    ``except PlanTierError`` callers are unaffected.
+    """
+
+
 @dataclass(frozen=True)
 class PlanTierChange:
     """Result of a :func:`set_tenant_plan_tier` call.
@@ -122,7 +131,7 @@ async def _write_change(
     )
     before = current.scalar()
     if before is None:
-        raise PlanTierError(f"tenant {tenant_id} not found")
+        raise TenantNotFoundError(f"tenant {tenant_id} not found")
     before = str(before)
 
     if before == new_tier:
