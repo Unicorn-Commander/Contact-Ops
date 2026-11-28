@@ -692,7 +692,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     text(
                         """
                         SELECT user_uc_uid, tenant_id::text AS tenant_id,
-                               status, is_default, last_switched_at
+                               status, is_default, added_at
                         FROM user_tenant_membership
                         WHERE user_uc_uid = :u
                         """
