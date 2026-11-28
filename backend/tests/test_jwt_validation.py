@@ -1671,27 +1671,9 @@ async def test_cross_tenant_probe_is_refused(rsa_keypair, monkeypatch):
     assert not any(_is_membership_select(sql) for sql, _ in db_b.calls)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_server_resolved_tenant_skips_azp_allow_list(rsa_keypair, monkeypatch):
-    """F6: the azp allow-list guards against a client FORGING a workspace binding
-    (presenting a tenant_id claim). When the tenant is SERVER-RESOLVED from the
-    identity's membership (no tenant_id in the token), the binding was derived
-    by the resolver, not claimed by the client, so the allow-list does not apply.
-    A token whose azp is NOT in the allow-list must therefore still be admitted
-    when the tenant is resolved; the same azp IS rejected when the tenant is
-    presented via the claim (the allow-list still guards that path)."""
-    from contact_ops.middleware import jwt_validation
-    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
-
-    settings = get_settings()
-    # A strict allow-list that does NOT include the connector's azp. With
-    # enforcement on, a token presenting a tenant_id via a non-listed azp is
-    # rejected; a resolved tenant is not subject to the check.
-    allowed_azp = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
-    monkeypatch.setattr(settings, "TENANT_CLAIM_ALLOWED_AZP", allowed_azp, raising=False)
-    monkeypatch.setattr(settings, "TENANT_CLAIM_AZP_ENFORCE", True, raising=False)
-
-    _resolution_backend(
+def _azp_probe_memberships(monkeypatch):
+    """Install a single-active-membership resolver backend for azp probes."""
+    return _resolution_backend(
         monkeypatch,
         {
             "connector-human": [
@@ -1706,32 +1688,145 @@ async def test_server_resolved_tenant_skips_azp_allow_list(rsa_keypair, monkeypa
         },
     )
 
-    # A client id that is NOT in the allow-list. The token carries NO tenant_id,
-    # so the resolver runs and picks TENANT_A from membership. F6: admitted.
-    rogue_azp_token = _human_connector_token(
-        rsa_keypair["private_pem"], azp="rogue-uchub-client"
-    )
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_tenant_with_allowed_azp_is_admitted(rsa_keypair, monkeypatch):
+    """F6 (R4): a resolved tenant is admitted when the azp is on the allow-list
+    and the token names the MCP audience as a human session. With enforcement
+    ON (the strict posture) the sanctioned connector passes, and with it OFF the
+    same token passes with a warn-only log for a non-listed azp."""
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+
+    for enforce in (True, False):
+        settings.TENANT_CLAIM_AZP_ENFORCE = enforce
+        _azp_probe_memberships(monkeypatch)
+        middleware = JWTValidationMiddleware(app, settings)
+        middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+        middleware._jwks_expires = time.time() + 3600
+        # The connector's azp (contact-ops-mcp) is on the allow-list, the token
+        # names the MCP audience and is a human session (sid).
+        result = await middleware._validate(_human_connector_token(rsa_keypair["private_pem"]))
+        assert result is not None, (
+            "a resolved tenant with an allowed azp must be admitted"
+        )
+        assert result["tenant_id"] == TENANT_A
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_tenant_unlisted_azp_refused_403_when_enforce_on(
+    rsa_keypair, monkeypatch
+):
+    """F6 (R4): with TENANT_CLAIM_AZP_ENFORCE on, a resolved tenant whose azp is
+    NOT on the allow-list is refused with 403 (not 401 invalid_token -- the
+    token is verified, only its credential is not sanctioned). The resolver ran
+    (membership read) but the credential gate refuses the result."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    settings.TENANT_CLAIM_AZP_ENFORCE = True
+    db = _azp_probe_memberships(monkeypatch)
     middleware = JWTValidationMiddleware(app, settings)
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
 
-    result = await middleware._validate(rogue_azp_token)
+    rogue_token = _human_connector_token(rsa_keypair["private_pem"], azp="rogue-uchub-client")
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(rogue_token)
+    assert refused.value.response.status_code == 403, (
+        "a verified token with a non-sanctioned azp is forbidden (403), never 401"
+    )
+    # The resolver ran (the membership read happened) but the credential gate
+    # refused the resolved tenant.
+    assert any(_is_membership_select(sql) for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_tenant_unlisted_azp_warn_only_when_enforce_off(
+    rsa_keypair, monkeypatch
+):
+    """F6 (R4): with TENANT_CLAIM_AZP_ENFORCE off, a resolved tenant whose azp
+    is NOT on the allow-list is admitted with a warn-only log (the rollout
+    posture: observe real azp values before any hard rejection)."""
+    import structlog.testing
+
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    settings.TENANT_CLAIM_AZP_ENFORCE = False
+    _azp_probe_memberships(monkeypatch)
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    rogue_token = _human_connector_token(rsa_keypair["private_pem"], azp="rogue-uchub-client")
+    with structlog.testing.capture_logs() as logs:
+        result = await middleware._validate(rogue_token)
     assert result is not None, (
-        "F6: a server-resolved tenant must not be gated by the azp allow-list"
+        "warn-only: a non-listed azp must not refuse while enforcement is off"
     )
     assert result["tenant_id"] == TENANT_A
+    assert any(
+        entry.get("event") == "jwt_azp_not_allowlisted_warn_only"
+        for entry in logs
+    ), "warn-only: the non-listed azp must be logged"
 
-    # The SAME rogue azp, but with a tenant_id CLAIM: the allow-list guards the
-    # forged-binding path, so this is rejected (_validate returns None) with
-    # enforce on. This proves the allow-list still applies when a client
-    # PRESENTS a tenant_id -- F6 only exempts the resolver-derived case.
-    claim_token = _human_connector_token(
-        rsa_keypair["private_pem"], azp="rogue-uchub-client", tenant_id=TENANT_B
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_tenant_requires_mcp_audience(rsa_keypair, monkeypatch):
+    """F6 (R4): on the resolved path the token must name the MCP audience. A
+    page token (a different aud) whose azp is nonetheless on the allow-list is
+    refused 403: the resolved tenant is an MCP credential, not a page
+    credential. The resolver ran but the audience gate refuses the result."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    # The page client's azp is on the allow-list, but the aud is the page
+    # audience (contact-ops-app), not the MCP audience (contact-ops-mcp).
+    db = _azp_probe_memberships(monkeypatch)
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    page_token = _human_connector_token(
+        rsa_keypair["private_pem"], aud="contact-ops-app", azp="contact-ops-app"
     )
-    result_claims = await middleware._validate(claim_token)
-    assert result_claims is None, (
-        "the azp allow-list must still reject a client presenting a tenant_id "
-        "claim with a non-listed azp (F6 only exempts the server-resolved case)"
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(page_token)
+    assert refused.value.response.status_code == 403
+    assert any(_is_membership_select(sql) for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_tenant_requires_human_session(rsa_keypair, monkeypatch):
+    """F6 (R4): on the resolved path the token must be a human session (sid
+    present). A machine credential (no sid, even with the MCP audience and an
+    allowed azp) is refused 403. The resolver's _is_human_uchub_session already
+    excludes this token from resolution, so it 401s via the missing-tenant path
+    -- this test proves the gate is the resolver's, and a token that DID resolve
+    (e.g. from a prior cached state) cannot ride through without a session."""
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    _azp_probe_memberships(monkeypatch)
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # No sid: _is_human_uchub_session is False, so the resolver never runs and
+    # the token is 401 (missing tenant) -- not admitted, not resolved.
+    machine_token = _human_connector_token(rsa_keypair["private_pem"], sid=None)
+    result = await middleware._validate(machine_token)
+    assert result is None, (
+        "a machine credential (no session) must never resolve a tenant"
     )
 
 

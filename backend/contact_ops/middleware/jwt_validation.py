@@ -542,26 +542,70 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # Warn-only until TENANT_CLAIM_AZP_ENFORCE is set, so real azp values can
         # be observed in logs before any hard rejection.
         #
-        # F6: when the tenant was SERVER-RESOLVED from the identity's membership
-        # (no tenant_id in the token), the binding was derived by the resolver,
-        # not forged by the client, so the azp allow-list does not apply. The
-        # allow-list guards against a client CLAIMING a workspace; a resolved
-        # tenant is not a client claim. The membership read (RLS-scoped to the
-        # identity) and the membership gate are the real security boundary here.
+        # F6 (R4): the allow-list applies to EVERY tenant claim, INCLUDING the
+        # server-resolved case. The resolved tenant is derived from the
+        # identity's membership (never a client forgery), but the CREDENTIAL
+        # that reached the resolver is still gated: the azp allow-list is the
+        # only per-client control the resolver path has, and skipping it (the
+        # Round-3 fix) let any sanctioned uchub client drive a membership read
+        # for a human session that did not name the MCP audience. So on the
+        # resolved path the token must additionally (a) name the MCP audience
+        # (the resolved tenant is an MCP credential, not a page credential) and
+        # (b) be a human session (sid present, no act chain, no
+        # client-credentials marker) -- both already required for the resolver
+        # to run, asserted here so the gate and the resolver cannot drift. A
+        # non-listed azp with TENANT_CLAIM_AZP_ENFORCE on is a 403 (the token
+        # is verified, only its credential is not sanctioned), not a 401; while
+        # enforcement is off the unlisted azp warns (jwt_azp_not_allowlisted_
+        # warn_only) and passes, as on every other path.
         allowed_azp = self.settings.TENANT_CLAIM_ALLOWED_AZP
-        if allowed_azp and not tenant_was_resolved:
+        if allowed_azp:
             azp = claims.get("azp") or claims.get("client_id")
             if azp not in allowed_azp:
                 if self.settings.TENANT_CLAIM_AZP_ENFORCE:
                     logger.warning(
-                        "jwt_azp_rejected", azp=azp, tenant_id=claims.get("tenant_id")
+                        "jwt_azp_rejected",
+                        azp=azp,
+                        tenant_id=claims.get("tenant_id"),
+                        resolved=tenant_was_resolved,
                     )
+                    if tenant_was_resolved:
+                        # A verified token with a non-sanctioned credential:
+                        # forbidden, not invalid_token (never 401 for a
+                        # verified human).
+                        raise _RequestRefusedError(_forbidden("azp_not_allowlisted"))
                     return None
                 logger.warning(
                     "jwt_azp_not_allowlisted_warn_only",
                     azp=azp,
                     tenant_id=claims.get("tenant_id"),
+                    resolved=tenant_was_resolved,
                 )
+            elif tenant_was_resolved:
+                # The azp is sanctioned; prove the credential is an MCP human
+                # session (the resolved tenant is an MCP credential). A page
+                # token (a different aud) or a machine credential (no session)
+                # must not ride the resolver path.
+                if self.settings.KEYCLOAK_AUDIENCE not in _audiences(claims):
+                    logger.warning(
+                        "jwt_resolved_tenant_not_mcp_aud",
+                        azp=azp,
+                        aud=_audiences(claims),
+                    )
+                    raise _RequestRefusedError(_forbidden("not_a_mcp_credential"))
+                if not (
+                    (claims.get("sid") or claims.get("session_state"))
+                    and not claims.get("act")
+                    and "client_id" not in claims
+                    and "clientId" not in claims
+                ):
+                    logger.warning(
+                        "jwt_resolved_tenant_not_human_session",
+                        azp=azp,
+                        has_sid=bool(claims.get("sid") or claims.get("session_state")),
+                        has_act=bool(claims.get("act")),
+                    )
+                    raise _RequestRefusedError(_forbidden("not_a_human_session"))
 
         # 5. Resolve the actor identity. Contact-Ops keys identity on the
         # Keycloak subject (the keycloakId) for KC-issued tokens. This is the
