@@ -191,13 +191,6 @@ class Settings(BaseSettings):
     UC_UID_GUC_NAME: str = "app.uc_uid"
 
     # --- Phase 4.3 workspace-access controls ---
-    # F7: TTL (seconds) for the per-sub tenant-resolution cache in the JWT
-    # middleware. A resolved (sub -> tenant) mapping is stable until membership
-    # changes; a short TTL amortizes the two indexed membership reads + role
-    # read that the resolver runs per request, without caching a stale tenant
-    # across a membership change. Only successful resolutions are cached.
-    # Set to 0 to disable the cache.
-    RESOLUTION_CACHE_TTL_SECONDS: float = 30.0
     # azp/client_id allow-list (design §5): only these Keycloak clients may
     # present a tenant_id claim, so a rogue uchub client cannot forge a
     # workspace binding. Warn-only until TENANT_CLAIM_AZP_ENFORCE is flipped on

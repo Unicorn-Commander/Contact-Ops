@@ -233,17 +233,6 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         self._jwks: dict[str, Any] | None = None
         self._jwks_expires: float = 0.0
         self._jwks_lock = asyncio.Lock()
-        # F7: short-TTL cache of a verified human's tenant resolution, keyed by
-        # sub. A resolved tenant is a stable fact until it changes, and every
-        # request in a session re-derives it; caching keeps the resolver off
-        # the hot path (two indexed membership reads + a role read per request).
-        # Only SUCCESSFUL resolutions are cached -- refusals (no_account, 503,
-        # ambiguous) are transient and must never be memoized, so they are
-        # raised before the cache write.
-        self._resolution_cache: dict[str, tuple[float, str, str, str]] = {}
-        self._resolution_cache_ttl: float = float(
-            getattr(settings, "RESOLUTION_CACHE_TTL_SECONDS", 30.0)
-        )
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
@@ -518,50 +507,15 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         claims.pop("_resolved_by_email", None)
         tenant_was_resolved = False
         if not claims.get("tenant_id") and not allow_missing_tenant:
-            # R5-3: consult the short-TTL resolution cache BEFORE the
-            # human-session check. A token that carries no session (no sid /
-            # session_state) would otherwise 401 here and never reach the
-            # step-4b gate; a cached tenant is not a reason to admit a
-            # non-human credential, so it must still run the MCP-aud +
-            # human-session assertions and be refused there. A cache hit stamps
-            # the tenant and is treated as resolved; a miss falls through to a
-            # fresh human-session resolution (or 401 for a machine credential).
-            cached = self._resolution_cache_hit(str(claims.get("sub") or ""))
-            # R6-1: a cache HIT may only be used for a genuine human session.
-            # The step-4b gate re-checks the human session for every resolved
-            # token, but requiring it HERE too means the gate and the resolver
-            # cannot drift: a token that is not a human uchub session never
-            # takes the cached tenant, so it gets the same refusal cold and warm.
-            #
-            # R7-1: a cache hit is re-proved against the live DB BEFORE it
-            # stamps the tenant: one indexed read confirms the subject still
-            # holds an ACTIVE membership in that exact tenant and the tenant is
-            # still active (the cold path's own predicate). A removed, revoked
-            # or suspended member, or a deactivated tenant, drops the entry and
-            # falls through to the cold path, which answers membership_inactive
-            # (or the right other tenant) exactly as a cold request would --
-            # a warm cache never widens access. A read failure is the same 503
-            # the cold path gives.
-            if cached is not None and self._is_human_uchub_session(claims):
-                # R7-1: a human credential with a warm cache must still re-prove
-                # the cached tenant against the live DB before it is stamped
-                # (removed / suspended / revoked members and deactivated tenants
-                # drop the entry and fall through to the cold path below).
-                re_proof = await self._cached_tenant_still_active(
-                    cached[0], cached[1]
-                )
-                if re_proof:
-                    cached_identity, cached_tenant, _resolution = cached
-                    claims["uc_uid"] = cached_identity
-                    claims["tenant_id"] = cached_tenant
-                    resolved_identity = cached_identity
-                    tenant_was_resolved = True
-                # re-proof failed (or was refused): the entry is stale; the
-                # cold path below re-resolves and answers the same way a cold
-                # request would. The cache entry itself is dropped there too
-                # (a successful re-resolution overwrites it; a refusal leaves
-                # it stale but harmless, since every hit re-proves first).
-            elif self._is_human_uchub_session(claims):
+            # CNT-R8-1: there is no resolution cache. Every request without a
+            # tenant_id runs the one cold path, which re-reads the live
+            # membership rows, so a removed / suspended member (or a suspended
+            # tenant) is refused on the NEXT request exactly as on this one --
+            # the answer never depends on any earlier request. A token that is
+            # not a genuine human uchub session is refused here (401 missing
+            # tenant); the step-4b gate re-checks the human session for every
+            # resolved token so the gate and the resolver cannot drift.
+            if self._is_human_uchub_session(claims):
                 resolved_identity = await self._resolve_human_tenant(claims, token)
                 tenant_was_resolved = True
             else:
@@ -597,7 +551,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # is off the unlisted azp warns (jwt_azp_not_allowlisted_warn_only) and
         # passes, as on every other path.
         #
-        # R5-3: the MCP-aud + human-session assertions run for EVERY
+        # The MCP-aud + human-session assertions run for EVERY
         # tenant_was_resolved token, OUTSIDE the azp-listed branch. A resolved
         # tenant is an MCP credential, so the token must name the MCP audience
         # and be a human session regardless of whether its azp is on the
@@ -606,14 +560,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # token (a different aud) or a machine credential (no session) must not
         # ride the resolver path on any branch.
         #
-        # R6-1: the human-session assertion is the SAME
-        # ``_is_human_uchub_session`` predicate the resolver uses to decide
-        # whether to resolve at all -- not a partial copy. A partial copy that
-        # omitted ``typ == "Bearer"`` let a token with no ``typ`` ride a WARM
-        # cache hit (the cache branch does not re-check typ) while the same
-        # token was refused cold: the answer then depended on cache warmth.
-        # Calling the one predicate here means the gate and the resolver cannot
-        # drift, and a non-Bearer token is refused the same way warm and cold.
+        # The human-session assertion is the SAME ``_is_human_uchub_session``
+        # predicate the resolver uses to decide whether to resolve at all --
+        # not a partial copy. A partial copy that omitted ``typ == "Bearer"``
+        # refused a non-Bearer token only on some paths: calling the one
+        # predicate here means the gate and the resolver cannot drift, and a
+        # non-Bearer token is refused the same way on every path.
         if tenant_was_resolved:
             if self.settings.KEYCLOAK_AUDIENCE not in _audiences(claims):
                 logger.warning(
@@ -784,28 +736,6 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return False
         return True
 
-    def _resolution_cache_hit(self, subject: str) -> tuple[str, str, str] | None:
-        """Return (identity, tenant_id, resolution) from the short-TTL cache.
-
-        F7: a verified human's tenant resolution is memoized by sub. A hit
-        re-stamps the same identity / tenant the resolver would have derived and
-        skips the two membership reads. R5-3: the lookup is consulted at step 4
-        (BEFORE the human-session check) so a token that carries no session but
-        has a cached resolution still reaches the step-4b MCP-aud +
-        human-session gate and is refused there -- a cached tenant is never
-        admitted for a non-human credential. The cache stores the (possibly
-        email) identity, reused as the membership key and returned to step 5.
-        """
-        if self._resolution_cache_ttl <= 0 or not subject:
-            return None
-        cached = self._resolution_cache.get(subject)
-        if cached is None:
-            return None
-        expires_at, cached_identity, cached_tenant, cached_resolution = cached
-        if time.monotonic() >= expires_at:
-            return None
-        return (cached_identity, cached_tenant, cached_resolution)
-
     async def _resolve_human_tenant(
         self, claims: dict[str, Any], token: str
     ) -> str:
@@ -817,20 +747,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         Both reads are self-scoped by ``app.uc_uid`` before the membership query
         runs.
 
+        CNT-R8-1: this is the ONLY resolution path -- there is no cache. Every
+        request without a tenant_id re-runs these live reads, so the answer is
+        always derived from the current membership rows (a removed or suspended
+        member is refused on the very next request, exactly like the first).
+
         Returns the identity the tenant was resolved from (the subject, or the
         verified email on the fallback path). Step 5 (the uc_uid=sub pin) reads
         that return value -- the resolver's result is kept OUT of the token
         claims namespace (R4-F1), so no token claim can steer the pin.
         """
         subject = str(claims.get("sub") or "")
-        # R6-2: the short-TTL cache is consulted ONCE, at step 4 (before the
-        # human-session check), so there is a single cache path and a single
-        # place that stamps the claims. This method runs only on a cache miss
-        # (a fresh human-session resolution), so its own cache read would never
-        # hit: it is removed. A hit re-stamps the cached tenant and skips this
-        # method entirely, and the step-4b gate then re-checks the human
-        # session (R6-1) so a cached tenant is never admitted for a non-human
-        # credential.
         has_row = await self._load_has_membership_row(subject)
         rows = await self._load_local_memberships(subject)
         identity = subject
@@ -885,28 +812,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         claims["uc_uid"] = identity
         claims["tenant_id"] = tenant_id
         resolution = "subject" if identity == subject else "verified_email"
-        # F7: log the resolution (a non-sensitive fact) -- NOT the raw email.
-        # The email is personal data (and, under the verified-email fallback,
-        # the identity is the email); logging it verbatim leaks it into every
-        # log sink. The membership key it was derived from is already bound to
-        # the RLS session for downstream reads, and `resolution` tells the
-        # operator which path ran without exposing the value.
+        # Log the resolution (a non-sensitive fact) -- NOT the raw email. The
+        # email is personal data (and, under the verified-email fallback, the
+        # identity is the email); logging it verbatim leaks it into every log
+        # sink. The membership key it was derived from is already bound to the
+        # RLS session for downstream reads, and `resolution` tells the operator
+        # which path ran without exposing the value.
         logger.info(
             "jwt_tenant_resolved_without_claim",
             tenant_id=tenant_id,
             resolution=resolution,
         )
-        # F7: memoize the successful resolution for its short TTL. Refusals
-        # (no_account / 503 / ambiguous) are raised before this point and are
-        # never cached, so a transient membership outage or an onboarding
-        # boundary is never frozen in.
-        if self._resolution_cache_ttl > 0:
-            self._resolution_cache[subject] = (
-                time.monotonic() + self._resolution_cache_ttl,
-                identity,
-                tenant_id,
-                resolution,
-            )
         return identity
 
     # The resolver's membership read (F4/F5): kept as a module constant so the
@@ -938,56 +854,6 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             WHERE user_uc_uid = :u
         ) AS has_row
     """
-
-    # R7-1: the warm-cache re-proof. A cached resolution is a fact that can go
-    # stale mid-TTL (a removal, a suspend, a revoke, a tenant deactivation), so
-    # BEFORE a cache hit stamps the tenant it must prove, with ONE indexed read,
-    # that the subject still has an ACTIVE membership in that exact tenant and
-    # the tenant itself is active. The predicate is the same as the cold path's
-    # resolver read (the status filter plus the tenants JOIN, not a second copy
-    # of the SQL) with the tenant added to the WHERE clause; the row is still
-    # bound by app.uc_uid. A failed read raises the same 503 the cold path
-    # gives (the session-maker context manager propagates it), never an
-    # admission.
-    _CACHED_TENANT_STILL_ACTIVE_SQL = """
-        SELECT 1
-        FROM user_tenant_membership m
-        JOIN tenants t ON t.id = m.tenant_id
-        WHERE m.user_uc_uid = :u
-          AND m.tenant_id = CAST(:t AS uuid)
-          AND m.status = 'active'
-          AND coalesce(t.provisioning_state, 'active') = 'active'
-        LIMIT 1
-    """
-
-    async def _cached_tenant_still_active(
-        self, identity: str, tenant_id: str
-    ) -> bool:
-        """True while the identity still holds an ACTIVE membership in the tenant.
-
-        R7-1: re-proves a warm cache hit against the live DB before the cached
-        tenant is stamped. Reuses the cold path's resolver predicate (active
-        status, active tenant) plus the cached tenant id. A read failure raises
-        the cold path's 503 refusal, so a removed member never rides a warm
-        cache into an admission.
-        """
-        try:
-            async with async_session_maker() as db:
-                await bind_session_context(db, tenant_id, identity, self.settings)
-                result = await db.execute(
-                    text(self._CACHED_TENANT_STILL_ACTIVE_SQL),
-                    {"u": identity, "t": tenant_id},
-                )
-                return result.first() is not None
-        except _RequestRefusedError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "human_tenant_lookup_failed",
-                identity_kind="cached_re_proof",
-                error_type=type(exc).__name__,
-            )
-            raise _RequestRefusedError(_membership_unavailable()) from exc
 
     async def _load_local_memberships(self, identity: str) -> list[dict[str, Any]]:
         """Read one local identity's active membership rows under its own RLS scope.
