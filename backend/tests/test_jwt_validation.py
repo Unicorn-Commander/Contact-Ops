@@ -1494,6 +1494,109 @@ async def test_removed_subject_row_gets_membership_inactive_not_onboarding(
 
 
 @pytest.mark.asyncio(loop_scope="function")
+async def test_email_identity_only_removed_rows_refuse_membership_inactive(
+    rsa_keypair, monkeypatch
+):
+    """R5-2: a NEW subject (no row at all) whose verified email is a legacy
+    account holding ONLY a removed row is NOT a new user and NOT a new email
+    account: the email's any-row check fires, so the resolver refuses 403
+    membership_inactive -- never no_account (which would send the removed email
+    account to onboarding, where POST /api/auth/onboard provisions a second
+    workspace for it)."""
+    import respx
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "REMOVED": [
+                {
+                    "user_uc_uid": "REMOVED",
+                    "tenant_id": TENANT_A,
+                    "status": "removed",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        },
+    )
+    settings = get_settings()
+    monkeypatch.setattr(
+        settings, "CONTACT_OPS_ONBOARDING_URL", "https://contacts.example.com/onboard"
+    )
+    token = _human_connector_token(
+        rsa_keypair["private_pem"],
+        email="REMOVED",
+        email_verified=True,
+    )
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email_verified": True}
+        )
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "membership_inactive", body
+    assert "onboarding_url" not in body
+
+
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.parametrize(
+    "tenant_state", ["suspended", "archived"], ids=["suspended", "archived"]
+)
+async def test_active_membership_in_suspended_or_archived_tenant_refuses(
+    rsa_keypair, monkeypatch, tenant_state
+):
+    """R5-2 (F5): an ACTIVE membership in a SUSPENDED or ARCHIVED tenant must
+    refuse 403 membership_inactive -- the resolver's tenants JOIN filters the
+    row out of the active set (so there is no active row) while the any-row
+    check sees it (a row exists). It must NOT answer no_account (onboarding
+    would provision a second workspace for a member Ops-Center suspended)."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "tenant_state": tenant_state,
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        },
+    )
+    settings = get_settings()
+    monkeypatch.setattr(
+        settings, "CONTACT_OPS_ONBOARDING_URL", "https://contacts.example.com/onboard"
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "membership_inactive", body
+    assert "onboarding_url" not in body
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_missing_email_uses_matching_oidc_userinfo_subject(
     rsa_keypair, monkeypatch
 ):
