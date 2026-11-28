@@ -527,7 +527,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             # the tenant and is treated as resolved; a miss falls through to a
             # fresh human-session resolution (or 401 for a machine credential).
             cached = self._resolution_cache_hit(str(claims.get("sub") or ""))
-            if cached is not None:
+            # R6-1: a cache HIT may only be used for a genuine human session.
+            # The step-4b gate re-checks the human session for every resolved
+            # token, but requiring it HERE too means the gate and the resolver
+            # cannot drift: a token that is not a human uchub session never
+            # takes the cached tenant, so it gets the same refusal cold and warm.
+            if cached is not None and self._is_human_uchub_session(claims):
                 cached_identity, cached_tenant, _resolution = cached
                 claims["uc_uid"] = cached_identity
                 claims["tenant_id"] = cached_tenant
@@ -577,6 +582,15 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # TENANT_CLAIM_ALLOWED_AZP must get the same gate, not skip it. A page
         # token (a different aud) or a machine credential (no session) must not
         # ride the resolver path on any branch.
+        #
+        # R6-1: the human-session assertion is the SAME
+        # ``_is_human_uchub_session`` predicate the resolver uses to decide
+        # whether to resolve at all -- not a partial copy. A partial copy that
+        # omitted ``typ == "Bearer"`` let a token with no ``typ`` ride a WARM
+        # cache hit (the cache branch does not re-check typ) while the same
+        # token was refused cold: the answer then depended on cache warmth.
+        # Calling the one predicate here means the gate and the resolver cannot
+        # drift, and a non-Bearer token is refused the same way warm and cold.
         if tenant_was_resolved:
             if self.settings.KEYCLOAK_AUDIENCE not in _audiences(claims):
                 logger.warning(
@@ -585,12 +599,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     aud=_audiences(claims),
                 )
                 raise _RequestRefusedError(_forbidden("not_a_mcp_credential"))
-            if not (
-                (claims.get("sid") or claims.get("session_state"))
-                and not claims.get("act")
-                and "client_id" not in claims
-                and "clientId" not in claims
-            ):
+            if not self._is_human_uchub_session(claims):
                 logger.warning(
                     "jwt_resolved_tenant_not_human_session",
                     azp=claims.get("azp") or claims.get("client_id"),
@@ -783,21 +792,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         claims namespace (R4-F1), so no token claim can steer the pin.
         """
         subject = str(claims.get("sub") or "")
-        # F7: serve a recent resolution from the short-TTL cache (R5-3: the
-        # lookup is also consulted at step 4, before the human-session check, so
-        # a non-session token with a cached tenant still reaches the step-4b
-        # gate and is refused there).
-        hit = self._resolution_cache_hit(subject)
-        if hit is not None:
-            cached_identity, cached_tenant, cached_resolution = hit
-            claims["uc_uid"] = cached_identity
-            claims["tenant_id"] = cached_tenant
-            logger.debug(
-                "jwt_tenant_resolution_cache_hit",
-                resolution=cached_resolution,
-                tenant_id=cached_tenant,
-            )
-            return cached_identity
+        # R6-2: the short-TTL cache is consulted ONCE, at step 4 (before the
+        # human-session check), so there is a single cache path and a single
+        # place that stamps the claims. This method runs only on a cache miss
+        # (a fresh human-session resolution), so its own cache read would never
+        # hit: it is removed. A hit re-stamps the cached tenant and skips this
+        # method entirely, and the step-4b gate then re-checks the human
+        # session (R6-1) so a cached tenant is never admitted for a non-human
+        # credential.
         has_row = await self._load_has_membership_row(subject)
         rows = await self._load_local_memberships(subject)
         identity = subject

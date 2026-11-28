@@ -1958,21 +1958,62 @@ async def test_resolved_tenant_requires_human_session(rsa_keypair, monkeypatch):
 async def test_resolved_token_without_sid_refused_not_a_human_session(
     rsa_keypair, monkeypatch
 ):
-    """R5-3: the MCP-aud + human-session assertions run for EVERY resolved
-    token, OUTSIDE the azp-listed branch. With TENANT_CLAIM_AZP_ENFORCE off and
-    a non-listed azp (which only warns on the azp gate), a token that carries a
-    resolved tenant but NO session (sid) must still be refused 403
-    not_a_human_session -- a cached tenant is never a reason to admit a
-    non-human credential.
+    """R5-3: a machine credential (no session) must never resolve a tenant.
 
-    A fresh sid-less token 401s before the gate (the resolver requires a
-    session). To reach the gate, seed the middleware's resolution cache with a
-    successful resolution (as a prior human-session request would): step 4
-    consults the cache BEFORE the human-session check, takes the cached tenant
-    (resolved), and step 4b's human-session assertion -- outside the azp branch
-    -- refuses 403. The human-session assertion fires first (the MCP aud is
-    named), so the azp list is never consulted; the test is independent of the
-    azp gate and the empty-allowlist case is equally covered."""
+    With TENANT_CLAIM_AZP_ENFORCE off and a non-listed azp (which only warns on
+    the azp gate), a sid-less token is refused. R6-1: the human-session check
+    now gates the cache hit too, so a sid-less token never even TAKES the cached
+    tenant -- it 401s (missing tenant) before the step-4b gate, the same
+    refusal as a cold token. A cached tenant is never a reason to admit a
+    non-human credential. This test seeds the cache as a prior human-session
+    request would (same sub) to prove the sid-less token is refused with the
+    token-bearing-tenant path AND the cache warm: the warm answer matches the
+    cold one (both refuse, never admitted)."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    settings.TENANT_CLAIM_AZP_ENFORCE = False
+    db = _azp_probe_memberships(monkeypatch)
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # Seed the cache as a prior human-session request would (same sub), so the
+    # token-bearing-tenant path sees a WARM cache. The sid-less token below has
+    # no session, so step 4 refuses the cache hit (R6-1) and the token 401s
+    # before the gate -- identical to a cold (empty-cache) refusal.
+    middleware._resolution_cache["connector-human"] = (
+        time.monotonic() + 30,
+        "connector-human",
+        TENANT_A,
+        "subject",
+    )
+    sid_less_token = _human_connector_token(
+        rsa_keypair["private_pem"], azp="rogue-uchub-client", sid=None
+    )
+    result = await middleware._validate(sid_less_token)
+    assert result is None, (
+        "a machine credential (no session) must never resolve a tenant"
+    )
+    # The resolver never ran for the sid-less token: no membership read.
+    assert not any(_is_membership_select(sql) for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_token_no_typ_warm_refused_same_as_cold(
+    rsa_keypair, monkeypatch
+):
+    """R6-1: a token with NO typ for a WARM sub must be refused the same way
+    as cold. R5-3 moved the cache lookup ahead of _is_human_uchub_session, so a
+    cache HIT sets tenant_was_resolved=True; the step-4b gate re-checks the
+    human session but its partial copy omitted typ == "Bearer". The reviewer's
+    probe showed a no-typ token for a WARM sub was ADMITTED with tenant A while
+    cold it was refused -- the answer depended on cache warmth. R6-1 makes the
+    gate call _is_human_uchub_session (which requires typ == "Bearer") and
+    require it before using a cache hit, so the no-typ token is refused the same
+    way warm and cold (a 401 missing-tenant, never admitted)."""
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
@@ -1984,23 +2025,84 @@ async def test_resolved_token_without_sid_refused_not_a_human_session(
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
 
-    # Seed the cache as a prior human-session request would (same sub). The
-    # sid-less token below has no session, so step 4 takes the cached tenant
-    # (resolved) and step 4b's human-session gate refuses it.
+    # A human token with the typ claim REMOVED (the probe). Cold: _is_human_
+    # uchub_session is False (typ != Bearer), so it 401s before the gate.
+    now = int(time.time())
+    no_typ_claims = {
+        "sub": "connector-human",
+        "iss": VALID_ISSUER,
+        "aud": VALID_AUD,
+        "azp": "contact-ops-mcp",
+        "sid": "fictional-session",
+        "email_verified": True,
+        "iat": now - 60,
+        "exp": now + 300,
+        "nbf": now - 60,
+    }
+    no_typ_token = _make_token(no_typ_claims, rsa_keypair["private_pem"])
+
+    # Cold: refused (typ is not Bearer).
+    cold = await middleware._validate(no_typ_token)
+    assert cold is None, "a no-typ token must be refused cold"
+
+    # Warm: seed the cache as a prior human-session request would (same sub).
+    # R6-1: the cache hit requires _is_human_uchub_session, which fails for a
+    # no-typ token, so it is NOT taken -- the answer matches cold (refused).
     middleware._resolution_cache["connector-human"] = (
         time.monotonic() + 30,
         "connector-human",
         TENANT_A,
         "subject",
     )
-    sid_less_token = _human_connector_token(
-        rsa_keypair["private_pem"], azp="rogue-uchub-client", sid=None
+    warm = await middleware._validate(no_typ_token)
+    assert warm is None, (
+        "a no-typ token must be refused warm, the same as cold"
     )
-    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
-        await middleware._validate(sid_less_token)
-    assert refused.value.response.status_code == 403
-    body = _json.loads(refused.value.response.body)
-    assert body["detail"] == "not_a_human_session", body
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_token_act_warm_and_cold_same_status(rsa_keypair, monkeypatch):
+    """R6-1: an act (token-exchange) token for a WARM sub and a COLD sub must get
+    the SAME status code both times. R5-3 moved the cache lookup ahead of
+    _is_human_uchub_session, so a cache HIT set tenant_was_resolved=True without
+    that check; the step-4b gate re-checks act (among other things). The probe
+    showed an act token for a WARM sub was ADMITTED while cold it was refused --
+    again, the answer depended on cache warmth. R6-1 makes the gate call
+    _is_human_uchub_session (which excludes act tokens) and require it before
+    using a cache hit, so the act token is refused the same way warm and cold
+    (a 401 missing-tenant, never admitted)."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    settings.TENANT_CLAIM_AZP_ENFORCE = False
+    _azp_probe_memberships(monkeypatch)
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # A token-exchange (act) credential: a human session carrying an act chain.
+    act_token = _human_connector_token(rsa_keypair["private_pem"], act={"sub": "agent-1"})
+
+    # Cold: _is_human_uchub_session is False (act present), so it 401s before
+    # the gate.
+    cold = await middleware._validate(act_token)
+    assert cold is None, "an act token must be refused cold"
+
+    # Warm: seed the cache as a prior human-session request would (same sub).
+    # R6-1: the cache hit requires _is_human_uchub_session, which fails for an
+    # act token, so it is NOT taken -- the answer matches cold (refused).
+    middleware._resolution_cache["connector-human"] = (
+        time.monotonic() + 30,
+        "connector-human",
+        TENANT_A,
+        "subject",
+    )
+    warm = await middleware._validate(act_token)
+    assert warm is None, (
+        "an act token must be refused warm, the same as cold"
+    )
 
 
 @pytest.mark.asyncio(loop_scope="function")
