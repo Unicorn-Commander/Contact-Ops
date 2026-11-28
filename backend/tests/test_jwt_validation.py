@@ -643,10 +643,16 @@ class _MappingRows:
         return self._rows
 
     def scalar_one_or_none(self):
-        return "member"
+        # The any-row existence check (R4-A) reads the first row's value.
+        # Return it faithfully (True/False) instead of a hardcoded truthy.
+        if self._rows:
+            return next(iter(self._rows[0].values()))
+        return None
 
     def scalar(self):
-        return True
+        if self._rows:
+            return next(iter(self._rows[0].values()))
+        return None
 
 
 class _ConnectionLostError(Exception):
@@ -674,7 +680,50 @@ def _is_membership_select(sql: str) -> bool:
     return re.search(r"user_uc_uid\s*=\s*:u", sql) is not None
 
 
+def _is_resolver_read(sql: str) -> bool:
+    """True when ``sql`` is the resolver's ACTIVE membership read.
+
+    Distinct from :func:`_is_membership_select` in that it also requires the
+    in-SQL ``status = 'active'`` filter (F4) that the any-row existence check
+    (R4-A) deliberately lacks.
+    """
+    return (
+        _is_membership_select(sql)
+        and re.search(r"status\s*=\s*'active'", sql) is not None
+    )
+
+
+def _is_any_row_check(sql: str) -> bool:
+    """True when ``sql`` is the resolver's any-row existence check (R4-A).
+
+    The EXISTS over user_tenant_membership keyed on ``:u`` with NO status
+    filter and NO tenants JOIN: it separates "no row at all" (new user) from
+    "a row exists but none is active" (removed / suspended / revoked).
+    """
+    return (
+        "EXISTS" in sql
+        and "user_tenant_membership" in sql
+        and "user_uc_uid" in sql
+        and re.search(r"user_uc_uid\s*=\s*:u", sql) is not None
+        and "JOIN tenants" not in sql
+        and re.search(r"\bstatus\s*=", sql) is None
+    )
+
+
 class _TenantResolutionDb:
+    """Mock DB that HONORS the resolver's in-SQL filters (F4/F5/R4-A).
+
+    ``rows_by_identity`` maps an identity to ALL of its membership rows (every
+    status, plus a ``tenant_state`` per row: "active" (default), "suspended" or
+    "archived"). The resolver's ACTIVE read (the one carrying the in-SQL
+    ``status = 'active'`` filter and the tenants JOIN) is answered with only
+    the rows the real SQL would return: status active AND tenant state active.
+    The any-row existence check (R4-A, no status filter) is answered with ALL
+    rows for the identity. This is what separates "no row at all" (new user:
+    email fallback / no_account) from "a row exists but none is active"
+    (removed / suspended / revoked: 403 membership_inactive, never onboarding).
+    """
+
     def __init__(self, rows_by_identity):
         self.rows_by_identity = rows_by_identity
         self.calls = []
@@ -682,12 +731,25 @@ class _TenantResolutionDb:
     async def execute(self, statement, params=None):
         sql = str(statement)
         self.calls.append((sql, params))
-        # The resolver's membership read (SELECT user_uc_uid / SELECT m.user_uc_uid)
-        # returns the identity's rows. A role lookup ("SELECT role") returns
-        # admin (so dispatch-level assertions are satisfied). A membership gate
-        # ("user_is_active_member") returns a single active row.
+        if not params:
+            raise AssertionError(
+                f"mock DB got a membership-shape query without params: {sql[:80]}"
+            )
+        identity = params["u"]
+        rows = self.rows_by_identity.get(identity, [])
+        if _is_resolver_read(sql):
+            return _MappingRows(
+                [
+                    row
+                    for row in rows
+                    if row.get("status") == "active"
+                    and row.get("tenant_state", "active") == "active"
+                ]
+            )
+        if _is_any_row_check(sql):
+            return _MappingRows([{"has_row": bool(rows)}])
         if _is_membership_select(sql):
-            return _MappingRows(self.rows_by_identity.get(params["u"], []))
+            return _MappingRows(rows)
         if "user_is_active_member" in sql:
             return _MappingRows([{"user_uc_uid": params["u"], "is_active": True}])
         if "SELECT role" in sql:
@@ -882,6 +944,7 @@ def _human_connector_token(private_pem, *, sub="connector-human", **extra):
         "typ": "Bearer",
         "azp": "contact-ops-mcp",
         "sid": "fictional-session",
+        "email_verified": True,
         "iat": now - 60,
         "exp": now + 300,
         "nbf": now - 60,
@@ -1084,7 +1147,7 @@ async def test_verified_human_with_no_account_gets_onboarding_url(
     monkeypatch.setattr(
         settings, "CONTACT_OPS_ONBOARDING_URL", "https://contacts.example.com/onboard"
     )
-    token = _human_connector_token(rsa_keypair["private_pem"])
+    token = _human_connector_token(rsa_keypair["private_pem"], email_verified=None)
     middleware = JWTValidationMiddleware(app, settings)
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
@@ -1121,7 +1184,7 @@ async def test_verified_human_with_no_account_defaults_to_frontend_url(
     settings = get_settings()
     monkeypatch.setattr(settings, "CONTACT_OPS_ONBOARDING_URL", "", raising=False)
     monkeypatch.setattr(settings, "FRONTEND_URL", "https://app.example.com", raising=False)
-    token = _human_connector_token(rsa_keypair["private_pem"])
+    token = _human_connector_token(rsa_keypair["private_pem"], email_verified=None)
     middleware = JWTValidationMiddleware(app, settings)
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
@@ -1144,7 +1207,12 @@ async def test_verified_human_with_no_account_defaults_to_frontend_url(
 @pytest.mark.asyncio(loop_scope="function")
 async def test_verified_human_only_active_memberships_count(rsa_keypair, monkeypatch):
     """Non-active rows (suspended/revoked) never select a tenant; a single
-    active row still resolves, and nothing active refuses with no_account."""
+    active row still resolves.
+
+    R4-A note: the subject here has an active row (TENANT_B), so the "row
+    exists but none active" refusal does not apply; the revoked row simply does
+    not select a tenant. The all-non-active subject is covered by
+    ``test_only_non_active_rows_refuse_with_membership_inactive``."""
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
@@ -1181,17 +1249,32 @@ async def test_membership_lookup_failure_refuses_with_503(
     rsa_keypair, monkeypatch
 ):
     """A failed membership read must refuse retryable (503), never 401: the
-    token is verified; only the lookup broke."""
+    token is verified; only the lookup broke.
+
+    R4-A: the failure must surface on the ANY-ROW existence check (the
+    resolver's first read, no status filter) -- that read decides whether the
+    identity is a new user or a removed one, so its failure cannot fall through
+    to the email fallback or to no_account."""
+    import respx
+
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
     lost = _ConnectionLostError()
+    seen_sqls: list[str] = []
 
     def _failing_db():
         db = _TenantResolutionDb({})
 
         async def _execute(statement, params=None):
-            raise lost
+            sql = str(statement)
+            # The resolver's reads (the any-row check AND the active read) both
+            # fail: the failure must surface as 503 on whichever read runs
+            # first. Other queries (role lookup, gate) answer empty.
+            if _is_membership_select(sql) or _is_any_row_check(sql):
+                seen_sqls.append(sql)
+                raise lost
+            return _MappingRows([])
 
         db.execute = _execute
         return db
@@ -1212,16 +1295,32 @@ async def test_membership_lookup_failure_refuses_with_503(
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
 
-    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
-        await middleware._validate(token)
+    # No email in the token: a broken any-row read must refuse 503 BEFORE the
+    # email fallback is ever attempted.
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email": "REMOVED",
+                  "email_verified": True}
+        )
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
 
     assert refused.value.response.status_code == 503
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "unavailable"
+    # The failure surfaced on one of the resolver's own reads (any-row check or
+    # active read), not on the role lookup or the gate.
+    assert any(_is_membership_select(sql) or _is_any_row_check(sql) for sql in seen_sqls)
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_only_non_active_rows_refuse_with_no_account(
+async def test_only_non_active_rows_refuse_with_membership_inactive(
     rsa_keypair, monkeypatch
 ):
+    """R4-A: a subject whose ONLY rows are non-active (here: revoked) is NOT a
+    new user. The resolver must refuse 403 membership_inactive -- never
+    no_account (which would route the removed account to onboarding, where
+    POST /api/auth/onboard provisions a fresh personal workspace)."""
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
@@ -1232,7 +1331,7 @@ async def test_only_non_active_rows_refuse_with_no_account(
                 {
                     "user_uc_uid": "connector-human",
                     "tenant_id": TENANT_A,
-                    "status": "suspended",
+                    "status": "revoked",
                     "is_default": True,
                     "added_at": "2026-01-01T00:00:00+00:00",
                 }
@@ -1252,7 +1351,124 @@ async def test_only_non_active_rows_refuse_with_no_account(
         await middleware._validate(token)
 
     assert refused.value.response.status_code == 403
-    assert _json.loads(refused.value.response.body)["error"] == "no_account"
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "membership_inactive"
+    assert "onboarding_url" not in body
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_removed_subject_row_falls_through_to_email_identity(
+    rsa_keypair, monkeypatch
+):
+    """R4-A (reviewer probe): a subject with a REMOVED row and a verified email
+    whose legacy account holds an active membership must NOT be routed to that
+    email identity's tenant. The subject row exists, so the resolver refuses
+    membership_inactive without ever consulting the email."""
+    import respx
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "removed",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+            "REMOVED": [
+                {
+                    "user_uc_uid": "REMOVED",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-02-01T00:00:00+00:00",
+                }
+            ],
+        },
+    )
+    token = _human_connector_token(
+        rsa_keypair["private_pem"],
+        email="REMOVED",
+        email_verified=True,
+    )
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # Userinfo must never even be consulted: the subject row decides.
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email": "REMOVED",
+                  "email_verified": True}
+        )
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "membership_inactive", (
+        "a removed subject row must refuse membership_inactive, not resolve "
+        f"the email identity's tenant; got {body}"
+    )
+    assert "onboarding_url" not in body
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_removed_subject_row_gets_membership_inactive_not_onboarding(
+    rsa_keypair, monkeypatch
+):
+    """R4-A (reviewer probe): a subject with a REMOVED row and no other
+    membership must get 403 membership_inactive, not no_account with an
+    onboarding_url. Onboarding would provision a second workspace for the
+    removed account."""
+    import respx
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "removed",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        },
+    )
+    settings = get_settings()
+    monkeypatch.setattr(
+        settings, "CONTACT_OPS_ONBOARDING_URL", "https://contacts.example.com/onboard"
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # No email in the token: WITHOUT the fix the resolver would have consulted
+    # userinfo and answered no_account; WITH the fix the subject row decides
+    # first and the refusal carries no onboarding_url.
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email_verified": False}
+        )
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "membership_inactive", body
+    assert "onboarding_url" not in body
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -1277,7 +1493,7 @@ async def test_missing_email_uses_matching_oidc_userinfo_subject(
             ]
         },
     )
-    token = _human_connector_token(rsa_keypair["private_pem"], email=None)
+    token = _human_connector_token(rsa_keypair["private_pem"], email=None, email_verified=None)
     with respx.mock(assert_all_called=True) as mock:
         mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
             json={"sub": "connector-human", "email": "REMOVED", "email_verified": True}
@@ -1302,7 +1518,7 @@ async def test_userinfo_subject_mismatch_is_refused(rsa_keypair, monkeypatch):
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
     _resolution_backend(monkeypatch, {"connector-human": []})
-    token = _human_connector_token(rsa_keypair["private_pem"], email=None)
+    token = _human_connector_token(rsa_keypair["private_pem"], email=None, email_verified=None)
     with respx.mock(assert_all_called=True) as mock:
         mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
             json={"sub": "different-human", "email": "REMOVED", "email_verified": True}
@@ -1337,7 +1553,7 @@ async def test_userinfo_outage_refuses_with_503_not_no_account(
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
     _resolution_backend(monkeypatch, {"connector-human": []})
-    token = _human_connector_token(rsa_keypair["private_pem"], email=None)
+    token = _human_connector_token(rsa_keypair["private_pem"], email=None, email_verified=None)
     userinfo_url = f"{VALID_ISSUER}/protocol/openid-connect/userinfo"
     with respx.mock(assert_all_called=True) as mock:
         route = mock.get(userinfo_url)
@@ -1687,7 +1903,9 @@ async def test_resolved_human_tenant_passes_dispatch_end_to_end(rsa_keypair, mon
     middleware2 = JWTValidationMiddleware(app, settings)
     middleware2._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware2._jwks_expires = time.time() + 3600
-    request2 = _build("/mcp", _human_connector_token(rsa_keypair["private_pem"]))
+    request2 = _build(
+        "/mcp", _human_connector_token(rsa_keypair["private_pem"], email_verified=None)
+    )
     # F2: the email fallback consults userinfo; a SUCCESSFUL read with no
     # email (not an outage) is the only path to no_account.
     import respx
@@ -1778,7 +1996,16 @@ async def test_resolved_email_identity_kept_through_dispatch(
     # membership key), not sub.
     settings.MEMBERSHIP_GATE_ENFORCED = True
 
-    # No row under the sub; one active row under the verified email.
+    # The sub has a legacy membership row stored under its VERIFIED EMAIL (the
+    # Keycloak sub has no row of its own). The token carries the email claim
+    # (email_verified=True), so the resolver's email fallback reads it directly
+    # from the token -- no userinfo round-trip needed. This is the F1
+    # email-fallback path: the membership key is the email, not sub.
+    #
+    # Under the sub there is NO membership row at all (a fresh subject whose
+    # only legacy account is keyed by email). The any-row check for the sub
+    # returns False, so the resolver proceeds to the email fallback instead of
+    # refusing membership_inactive.
     db = _install(
         {
             "connector-human": [],
@@ -1794,8 +2021,6 @@ async def test_resolved_email_identity_kept_through_dispatch(
         },
         member_identities={email_identity},
     )
-    # sub has no uc_uid claim; the resolver must fall back to the verified
-    # email and resolve the tenant from it.
     token = _human_connector_token(
         rsa_keypair["private_pem"], email=email_identity, email_verified=True
     )
@@ -1874,19 +2099,20 @@ async def test_forged_uc_uid_claim_alone_does_not_rekey(rsa_keypair, monkeypatch
     resolution, no memberships) must be refused, and a forged
     ``_resolved_by_email`` must not turn the refusal into an admission under
     the forged identity."""
+    import respx
+
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
     # No rows anywhere: the resolver refuses no_account (userinfo returns no
     # email). The forged claims must not change the refusal or the identity.
-    import respx
-
     _resolution_backend(monkeypatch, {})
     settings = get_settings()
     settings.MEMBERSHIP_GATE_ENFORCED = True
     token = _human_connector_token(
         rsa_keypair["private_pem"],
         uc_uid="victim-sub",
+        email_verified=None,
         **{"_resolved_by_email": True},
     )
     middleware = JWTValidationMiddleware(app, settings)

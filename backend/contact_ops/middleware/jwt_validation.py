@@ -720,10 +720,11 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                         tenant_id=cached_tenant,
                     )
                     return cached_identity
+        has_row = await self._load_has_membership_row(subject)
         rows = await self._load_local_memberships(subject)
         identity = subject
         active_rows = _active_membership_rows(rows)
-        if not active_rows and rows:
+        if not active_rows and has_row:
             # R4-A: a row exists under the subject but none is active: the
             # membership is gone (removed, revoked, suspended, or ended_claim)
             # or the only rows sit in a suspended / archived workspace. This
@@ -748,10 +749,11 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             except _UserinfoUnavailableError as exc:
                 raise _RequestRefusedError(_membership_unavailable()) from exc
             if email:
+                email_has_row = await self._load_has_membership_row(email)
                 rows = await self._load_local_memberships(email)
                 identity = email
                 active_rows = _active_membership_rows(rows)
-                if not active_rows and rows:
+                if not active_rows and email_has_row:
                     # R4-A: a row exists under the verified email but none is
                     # active: that legacy account is gone too. Same refusal as
                     # the subject case -- never no_account (onboarding would
@@ -811,6 +813,21 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
           AND coalesce(t.provisioning_state, 'active') = 'active'
         """
 
+    # R4-A: the any-row existence check. The active read above returns nothing
+    # for BOTH "no row at all" (new user: email fallback / no_account) and "a
+    # row exists but none is active" (removed / suspended / revoked, or active
+    # only in a suspended / archived workspace). This second read, with NO
+    # status filter and NO tenants JOIN, separates the two: a single
+    # EXISTS over the identity's rows, keyed on the identity alone (no tenant
+    # parameter, so no cross-tenant probe) and bound by app.uc_uid like the
+    # active read.
+    _HAS_MEMBERSHIP_ROW_SQL = """
+        SELECT EXISTS (
+            SELECT 1 FROM user_tenant_membership
+            WHERE user_uc_uid = :u
+        ) AS has_row
+    """
+
     async def _load_local_memberships(self, identity: str) -> list[dict[str, Any]]:
         """Read one local identity's active membership rows under its own RLS scope.
 
@@ -835,6 +852,35 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning(
                 "human_tenant_lookup_failed",
                 identity_kind="subject_or_email",
+                error_type=type(exc).__name__,
+            )
+            raise _RequestRefusedError(_membership_unavailable()) from exc
+
+    async def _load_has_membership_row(self, identity: str) -> bool:
+        """True when ANY membership row exists for the identity (R4-A).
+
+        No status filter, no tenants JOIN: it answers "has this identity ever
+        had a membership here", which separates "no row at all" (a new user:
+        the verified-email fallback and, failing that, no_account are allowed)
+        from "a row exists but none is active" (removed / suspended / revoked,
+        or active only in a suspended / archived workspace: 403
+        membership_inactive, never the email fallback, never onboarding). A
+        read failure is the same 503 as the active read: a failed lookup must
+        not be answered as "no account".
+        """
+        if not identity:
+            return False
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, "", identity, self.settings)
+                result = await db.execute(
+                    text(self._HAS_MEMBERSHIP_ROW_SQL), {"u": identity}
+                )
+                return bool(result.scalar_one_or_none())
+        except Exception as exc:
+            logger.warning(
+                "human_tenant_lookup_failed",
+                identity_kind="any_row",
                 error_type=type(exc).__name__,
             )
             raise _RequestRefusedError(_membership_unavailable()) from exc
