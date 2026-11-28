@@ -47,6 +47,7 @@ jobs:
       DATABASE_URL: postgresql+asyncpg://postgres:test@postgres:5432/contact_ops_test
       ENV: test
       STANDALONE_MODE: 'false'
+      CONTACT_OPS_ONBOARDING_URL: ''
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

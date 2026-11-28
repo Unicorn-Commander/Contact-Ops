@@ -611,20 +611,24 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
     def _is_human_uchub_session(self, claims: dict[str, Any]) -> bool:
         """Return true only for a signed-in Keycloak person session.
 
-        Connector access tokens have a session marker. Client-credentials,
-        token-exchange (``act``), and other machine credentials do not enter the
-        local-user tenant resolver; their missing-tenant behavior stays the
-        existing 401 path.
+        A verified human access token carries a session marker (``sid`` or
+        ``session_state``), a subject, and the Keycloak issuer. Service
+        accounts and client-credentials tokens are excluded by token facts
+        (:func:`_is_service_account_token`); token-exchange (``act``) and
+        other machine credentials stay on the existing 401 path and never
+        enter the local-user tenant resolver.
         """
-        return bool(
-            claims.get("iss") == self.settings.KEYCLOAK_ISSUER
-            and claims.get("typ") == BEARER_TYP
-            and claims.get("sub")
-            and (claims.get("sid") or claims.get("session_state"))
-            and not claims.get("act")
-            and not claims.get("client_id")
-            and not claims.get("clientId")
-        )
+        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
+            return False
+        if claims.get("typ") != BEARER_TYP or not claims.get("sub"):
+            return False
+        if not (claims.get("sid") or claims.get("session_state")):
+            return False
+        if claims.get("act"):
+            return False
+        if _is_service_account_token(claims, self.settings.OPS_CENTER_SERVICE_CLIENT_IDS):
+            return False
+        return True
 
     async def _resolve_human_tenant(
         self, claims: dict[str, Any], token: str
@@ -639,20 +643,26 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         subject = str(claims.get("sub") or "")
         rows = await self._load_local_memberships(subject)
         identity = subject
-        if not rows:
+        active_rows = _active_membership_rows(rows)
+        if not active_rows and rows:
+            # A row exists under the subject but none is active: the account
+            # is gone (revoked, ended, suspended). It must not fall through
+            # to the legacy email identity -- that is a different account --
+            # and must not be sent to onboarding to mint a second one.
+            raise _RequestRefusedError(_no_account(self._onboarding_url()))
+        if not active_rows:
+            # No row at all under the subject. A legacy account may still
+            # carry memberships stored under its verified email; look there
+            # before refusing, so an existing account is never sent to
+            # onboarding.
             email = await self._verified_email(claims, token)
             if email:
                 rows = await self._load_local_memberships(email)
                 identity = email
+                active_rows = _active_membership_rows(rows)
 
-        active_rows = [row for row in rows if str(row.get("status") or "") == "active"]
         if not active_rows:
-            raise _RequestRefusedError(
-                _no_account(
-                    self.settings.CONTACT_OPS_ONBOARDING_URL
-                    or self.settings.FRONTEND_URL
-                )
-            )
+            raise _RequestRefusedError(_no_account(self._onboarding_url()))
 
         tenant_id = _select_human_tenant(active_rows)
         if tenant_id is None:
@@ -737,6 +747,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return None
         email = str(userinfo.get("email") or "").strip().lower()
         return email or None
+
+    def _onboarding_url(self) -> str:
+        return (
+            self.settings.CONTACT_OPS_ONBOARDING_URL
+            or self.settings.FRONTEND_URL
+        )
 
     def _org_claim_token_kind(self, claims: dict[str, Any]) -> str:
         """Classify an accepted Keycloak token for the org-claim check (R2-3).
@@ -1778,26 +1794,29 @@ def _role_from_scopes(scopes: list[Any]) -> str:
     return "CLIENT"
 
 
-def _select_human_tenant(rows: list[dict[str, Any]]) -> str | None:
-    """Choose one active tenant, honoring default then last-switched state."""
-    tenant_ids = [str(row["tenant_id"]) for row in rows if row.get("tenant_id")]
-    if len(set(tenant_ids)) == 1:
-        return tenant_ids[0]
+def _active_membership_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in rows if str(row.get("status") or "") == "active"]
 
+
+def _select_human_tenant(rows: list[dict[str, Any]]) -> str | None:
+    """Pick the tenant for a verified human whose connector token has no tenant_id.
+
+    Exactly one active membership wins on its own. Otherwise the single
+    ``is_default`` membership is the user's home workspace (the onboarding
+    path stamps its tenant as the default). With no default -- or more than
+    one, which the DB does not maintain -- the earliest ``added_at`` active
+    membership wins so a later-joined org never outranks the user's original
+    workspace.
+    """
+    if not rows:
+        return None
+    tenant_ids = {str(row["tenant_id"]) for row in rows if row.get("tenant_id")}
+    if len(tenant_ids) == 1:
+        return tenant_ids.pop()
     defaults = [row for row in rows if bool(row.get("is_default"))]
     if len(defaults) == 1:
         return str(defaults[0]["tenant_id"])
-    if len(defaults) > 1:
-        return None
-
-    switched = [row for row in rows if row.get("last_switched_at") is not None]
-    if not switched:
-        return None
-    latest = max(row["last_switched_at"] for row in switched)
-    latest_rows = [row for row in switched if row["last_switched_at"] == latest]
-    if len(latest_rows) != 1:
-        return None
-    return str(latest_rows[0]["tenant_id"])
+    return str(min(rows, key=lambda row: row.get("added_at") or "")["tenant_id"])
 
 
 def _forbidden(reason: str) -> Response:

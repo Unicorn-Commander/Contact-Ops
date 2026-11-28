@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from starlette.responses import Response
 from starlette.testclient import TestClient
 
 from contact_ops.core.config import Settings, get_settings
@@ -625,6 +626,10 @@ async def test_human_owner_effective_role_passes_create_person_role_gate(
     assert result.display_name == "Workspace owner"
 
 
+TENANT_A = "00000000-0000-0000-0000-000000000001"
+TENANT_B = "00000000-0000-0000-0000-000000000002"
+
+
 class _MappingRows:
     def __init__(self, rows):
         self._rows = rows
@@ -640,6 +645,13 @@ class _MappingRows:
 
     def scalar(self):
         return True
+
+
+class _ConnectionLostError(Exception):
+    """Stand-in for a driver error whose message names a lost connection."""
+
+    def __init__(self) -> None:
+        super().__init__("connection to server lost")
 
 
 class _TenantResolutionDb:
@@ -705,10 +717,10 @@ async def test_verified_human_without_tenant_resolves_one_membership(
             "connector-human": [
                 {
                     "user_uc_uid": "connector-human",
-                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "tenant_id": TENANT_A,
                     "status": "active",
                     "is_default": False,
-                    "last_switched_at": None,
+                    "added_at": "2026-01-01T00:00:00+00:00",
                 }
             ]
         },
@@ -721,54 +733,77 @@ async def test_verified_human_without_tenant_resolves_one_membership(
     result = await middleware._validate(token)
 
     assert result is not None
-    assert result["tenant_id"] == "00000000-0000-0000-0000-000000000001"
+    assert result["tenant_id"] == TENANT_A
+    assert result["uc_uid"] == "connector-human"
 
 
 @pytest.mark.asyncio(loop_scope="function")
 @pytest.mark.parametrize(
     ("rows", "expected"),
     [
+        # default wins over an earlier-joined tenant (provision stamps it)
         (
             [
                 {
                     "user_uc_uid": "connector-human",
-                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": False,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_B,
                     "status": "active",
                     "is_default": True,
-                    "last_switched_at": None,
-                },
-                {
-                    "user_uc_uid": "connector-human",
-                    "tenant_id": "00000000-0000-0000-0000-000000000002",
-                    "status": "active",
-                    "is_default": False,
-                    "last_switched_at": None,
+                    "added_at": "2026-02-01T00:00:00+00:00",
                 },
             ],
-            "00000000-0000-0000-0000-000000000001",
+            TENANT_B,
         ),
+        # no default -> earliest active membership (onboarding replay rule)
         (
             [
                 {
                     "user_uc_uid": "connector-human",
-                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "tenant_id": TENANT_A,
                     "status": "active",
                     "is_default": False,
-                    "last_switched_at": "2026-11-27T20:00:00+00:00",
+                    "added_at": "2026-01-01T00:00:00+00:00",
                 },
                 {
                     "user_uc_uid": "connector-human",
-                    "tenant_id": "00000000-0000-0000-0000-000000000002",
+                    "tenant_id": TENANT_B,
                     "status": "active",
                     "is_default": False,
-                    "last_switched_at": "2026-11-27T21:00:00+00:00",
+                    "added_at": "2026-02-01T00:00:00+00:00",
                 },
             ],
-            "00000000-0000-0000-0000-000000000002",
+            TENANT_A,
+        ),
+        # a later-joined tenant that is the default wins
+        (
+            [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_B,
+                    "status": "active",
+                    "is_default": False,
+                    "added_at": "2026-02-01T00:00:00+00:00",
+                },
+            ],
+            TENANT_A,
         ),
     ],
 )
-async def test_verified_human_uses_default_or_last_tenant(
+async def test_verified_human_uses_default_or_earliest_tenant(
     rsa_keypair, monkeypatch, rows, expected
 ):
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
@@ -786,43 +821,24 @@ async def test_verified_human_uses_default_or_last_tenant(
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_verified_human_with_ambiguous_memberships_is_refused(
-    rsa_keypair, monkeypatch
-):
+async def test_verified_human_token_with_tenant_claim_is_unchanged(rsa_keypair, monkeypatch):
+    """A token that DOES carry tenant_id skips the resolver entirely: same
+    claims out, no membership read, nothing added to the token."""
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
-    _resolution_backend(
-        monkeypatch,
-        {
-            "connector-human": [
-                {
-                    "user_uc_uid": "connector-human",
-                    "tenant_id": "00000000-0000-0000-0000-000000000001",
-                    "status": "active",
-                    "is_default": False,
-                    "last_switched_at": None,
-                },
-                {
-                    "user_uc_uid": "connector-human",
-                    "tenant_id": "00000000-0000-0000-0000-000000000002",
-                    "status": "active",
-                    "is_default": False,
-                    "last_switched_at": None,
-                },
-            ]
-        },
-    )
-    token = _human_connector_token(rsa_keypair["private_pem"])
+    db =     _resolution_backend(monkeypatch, {})
+    token = _human_connector_token(rsa_keypair["private_pem"], tenant_id=TENANT_A)
     middleware = JWTValidationMiddleware(app, get_settings())
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
 
-    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
-        await middleware._validate(token)
+    result = await middleware._validate(token)
 
-    assert refused.value.response.status_code == 403
-    assert _json.loads(refused.value.response.body) == {"error": "tenant_ambiguous"}
+    assert result is not None
+    assert result["tenant_id"] == TENANT_A
+    assert result["uc_uid"] == "connector-human"
+    assert not any("SELECT user_uc_uid" in sql for sql, _ in db.calls)
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -834,7 +850,9 @@ async def test_verified_human_with_no_account_gets_onboarding_url(
 
     _resolution_backend(monkeypatch, {"connector-human": []})
     settings = get_settings()
-    settings.CONTACT_OPS_ONBOARDING_URL = "https://contacts.example.com/onboard"
+    monkeypatch.setattr(
+        settings, "CONTACT_OPS_ONBOARDING_URL", "https://contacts.example.com/onboard"
+    )
     token = _human_connector_token(rsa_keypair["private_pem"])
     middleware = JWTValidationMiddleware(app, settings)
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
@@ -851,6 +869,148 @@ async def test_verified_human_with_no_account_gets_onboarding_url(
 
 
 @pytest.mark.asyncio(loop_scope="function")
+async def test_verified_human_with_no_account_defaults_to_frontend_url(
+    rsa_keypair, monkeypatch
+):
+    """With CONTACT_OPS_ONBOARDING_URL unset, the onboarding_url is the public
+    app URL (FRONTEND_URL), so the refusal is actionable by default."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(monkeypatch, {"connector-human": []})
+    settings = get_settings()
+    monkeypatch.setattr(settings, "CONTACT_OPS_ONBOARDING_URL", "", raising=False)
+    monkeypatch.setattr(settings, "FRONTEND_URL", "https://app.example.com", raising=False)
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    assert _json.loads(refused.value.response.body) == {
+        "error": "no_account",
+        "onboarding_url": "https://app.example.com",
+    }
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_verified_human_only_active_memberships_count(rsa_keypair, monkeypatch):
+    """Non-active rows (suspended/revoked) never select a tenant; a single
+    active row still resolves, and nothing active refuses with no_account."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    rows = [
+        {
+            "user_uc_uid": "connector-human",
+            "tenant_id": TENANT_A,
+            "status": "revoked",
+            "is_default": True,
+            "added_at": "2026-01-01T00:00:00+00:00",
+        },
+        {
+            "user_uc_uid": "connector-human",
+            "tenant_id": TENANT_B,
+            "status": "active",
+            "is_default": False,
+            "added_at": "2026-02-01T00:00:00+00:00",
+        },
+    ]
+    _resolution_backend(monkeypatch, {"connector-human": rows})
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    result = await middleware._validate(token)
+
+    assert result is not None
+    assert result["tenant_id"] == TENANT_B
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_membership_lookup_failure_refuses_with_503(
+    rsa_keypair, monkeypatch
+):
+    """A failed membership read must refuse retryable (503), never 401: the
+    token is verified; only the lookup broke."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    lost = _ConnectionLostError()
+
+    def _failing_db():
+        db = _TenantResolutionDb({})
+
+        async def _execute(statement, params=None):
+            raise lost
+
+        db.execute = _execute
+        return db
+
+    @asynccontextmanager
+    async def _session_maker():
+        yield _failing_db()
+
+    monkeypatch.setattr(jwt_validation, "async_session_maker", _session_maker)
+
+    async def _noop_bind(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(jwt_validation, "bind_session_context", _noop_bind)
+
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+
+    assert refused.value.response.status_code == 503
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_only_non_active_rows_refuse_with_no_account(
+    rsa_keypair, monkeypatch
+):
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "suspended",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        },
+    )
+    settings = get_settings()
+    monkeypatch.setattr(
+        settings, "CONTACT_OPS_ONBOARDING_URL", "https://contacts.example.com/onboard"
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    assert _json.loads(refused.value.response.body)["error"] == "no_account"
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_missing_email_uses_matching_oidc_userinfo_subject(
     rsa_keypair, monkeypatch
 ):
@@ -864,10 +1024,10 @@ async def test_missing_email_uses_matching_oidc_userinfo_subject(
             "REMOVED": [
                 {
                     "user_uc_uid": "REMOVED",
-                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "tenant_id": TENANT_A,
                     "status": "active",
                     "is_default": False,
-                    "last_switched_at": None,
+                    "added_at": "2026-01-01T00:00:00+00:00",
                 }
             ]
         },
@@ -883,8 +1043,10 @@ async def test_missing_email_uses_matching_oidc_userinfo_subject(
         result = await middleware._validate(token)
 
     assert result is not None
-    assert result["tenant_id"] == "00000000-0000-0000-0000-000000000001"
-    assert result["uc_uid"] == "REMOVED"
+    assert result["tenant_id"] == TENANT_A
+    # sub stays the verified subject; the email identity is the membership key
+    # the resolver used, recorded in the resolution log, not a rekey of sub.
+    assert result["sub"] == "connector-human"
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -910,17 +1072,20 @@ async def test_userinfo_subject_mismatch_is_refused(rsa_keypair, monkeypatch):
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_machine_token_without_tenant_keeps_invalid_token_path(
+async def test_service_account_token_without_tenant_keeps_invalid_path(
     rsa_keypair, monkeypatch
 ):
+    """A Keycloak service-account (client-credentials) token has no session and
+    no human user behind it: it stays on the 401 path, resolver never runs."""
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
     db = _resolution_backend(monkeypatch, {})
     token = _human_connector_token(
         rsa_keypair["private_pem"],
         sid=None,
-        client_id="contact-ops-machine",
-        azp="contact-ops-machine",
+        client_id="contact-ops-service",
+        azp="contact-ops-service",
+        preferred_username="service-account-contact-ops-service",
     )
     middleware = JWTValidationMiddleware(app, get_settings())
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
@@ -928,3 +1093,161 @@ async def test_machine_token_without_tenant_keeps_invalid_token_path(
 
     assert await middleware._validate(token) is None
     assert not any("SELECT user_uc_uid" in sql for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_act_token_without_tenant_keeps_invalid_path(
+    rsa_keypair, monkeypatch
+):
+    """An RFC 8693 token-exchange (act) credential is a machine path: the
+    resolver must not pick a tenant for it from the local user table."""
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    db = _resolution_backend(monkeypatch, {})
+    token = _human_connector_token(
+        rsa_keypair["private_pem"],
+        act={"sub": "agent-1"},
+    )
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    assert await middleware._validate(token) is None
+    assert not any("SELECT user_uc_uid" in sql for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_cross_tenant_probe_is_refused(rsa_keypair, monkeypatch):
+    """A user of TENANT_A cannot read TENANT_B by passing B's id anywhere in
+    the request: tenant context comes only from the token claim or the
+    resolver's own membership read, and neither names B here."""
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    db = _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        },
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # 1. The resolver picks A from the user's own memberships, never a
+    #    tenant id passed anywhere in the request. The membership read is
+    #    keyed on the identity alone (no tenant parameter), and the claims
+    #    the rest of the stack reads name A.
+    result = await middleware._validate(token)
+    assert result is not None
+    assert result["tenant_id"] == TENANT_A
+    membership_lookups = [
+        params for sql, params in db.calls if "SELECT user_uc_uid" in sql
+    ]
+    assert membership_lookups
+    assert all(params == {"u": "connector-human"} for params in membership_lookups)
+
+    # 2. A token that DOES stamp TENANT_B is unchanged by this feature: the
+    #    claim picks the context, the resolver never runs for it, and nothing
+    #    here re-points it at A (the tenant the user owns) or anywhere else.
+    db_b = _resolution_backend(monkeypatch, {})
+    probe_token = _human_connector_token(rsa_keypair["private_pem"], tenant_id=TENANT_B)
+    result_b = await middleware._validate(probe_token)
+    assert result_b is not None
+    assert result_b["tenant_id"] == TENANT_B
+    assert not any("SELECT user_uc_uid" in sql for sql, _ in db_b.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_human_tenant_passes_dispatch_end_to_end(rsa_keypair, monkeypatch):
+    """Full dispatch() on /mcp with a verified tenant-less connector token and
+    a single active membership: the request is admitted with tenant A, while a
+    user with no memberships is refused 403 (never 401 invalid_token)."""
+    from starlette.requests import Request
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    def _build(scope_url_path: str, token: str) -> Request:
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"authorization", f"Bearer {token}".encode()),
+        ]
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": scope_url_path,
+            "raw_path": scope_url_path.encode(),
+            "query_string": b"",
+            "headers": headers,
+        }
+        return Request(scope)
+
+    async def _noop_bind(*_args, **_kwargs):
+        return None
+
+    def _install(rows_by_identity):
+        db = _TenantResolutionDb(rows_by_identity)
+
+        @asynccontextmanager
+        async def _maker():
+            yield db
+
+        monkeypatch.setattr(jwt_validation, "async_session_maker", _maker)
+        monkeypatch.setattr(jwt_validation, "bind_session_context", _noop_bind)
+        return db
+
+    settings = get_settings()
+    settings.PROVISIONING_ENABLED = False
+    settings.MEMBERSHIP_GATE_ENFORCED = False
+
+    # admitted: one active membership
+    _install({"connector-human": [
+        {
+            "user_uc_uid": "connector-human",
+            "tenant_id": TENANT_A,
+            "status": "active",
+            "is_default": True,
+            "added_at": "2026-01-01T00:00:00+00:00",
+        }
+    ]})
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+    request = _build("/mcp", _human_connector_token(rsa_keypair["private_pem"]))
+
+    seen: dict = {}
+
+    async def _call_next(req):
+        seen["claims"] = req.state.jwt_claims
+        return Response(content=b"ok", status_code=200)
+
+    resp = await middleware.dispatch(request, _call_next)
+
+    assert resp.status_code == 200
+    assert seen["claims"]["tenant_id"] == TENANT_A
+    assert seen["claims"]["uc_uid"] == "connector-human"
+
+    # refused: no memberships -> 403 no_account (a VERIFIED token, never 401)
+    _install({"connector-human": []})
+    middleware2 = JWTValidationMiddleware(app, settings)
+    middleware2._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware2._jwks_expires = time.time() + 3600
+    request2 = _build("/mcp", _human_connector_token(rsa_keypair["private_pem"]))
+    resp2 = await middleware2.dispatch(request2, _call_next)
+
+    assert resp2.status_code == 403
+    body2 = _json.loads(resp2.body)
+    assert body2["error"] == "no_account"
+    assert body2["onboarding_url"] in {
+        settings.CONTACT_OPS_ONBOARDING_URL,
+        settings.FRONTEND_URL,
+    }
