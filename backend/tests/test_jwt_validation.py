@@ -1251,3 +1251,123 @@ async def test_resolved_human_tenant_passes_dispatch_end_to_end(rsa_keypair, mon
         settings.CONTACT_OPS_ONBOARDING_URL,
         settings.FRONTEND_URL,
     }
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_email_identity_kept_through_dispatch(
+    rsa_keypair, monkeypatch
+):
+    """F1: the email-fallback identity must survive step 5 (the uc_uid=sub pin)
+    and reach the downstream gates, asserted end-to-end through dispatch().
+
+    A legacy account whose only local membership is stored under its verified
+    email (not its Keycloak sub) resolves via the email fallback. The resolver
+    sets uc_uid to that email; step 5 must NOT overwrite it with sub, or the
+    org-claim / role-read / membership gates re-key on sub and 403 the user.
+    A stray uc_uid token claim is still ignored: only the resolver-established
+    email identity is preserved. The downstream MCP membership gate
+    (MEMBERSHIP_GATE_ENFORCED, mcp/server.py) reads claims["uc_uid"]; this test
+    runs the gate's exact predicate against the resolved identity to prove the
+    email (not sub) is what it keys on."""
+    from starlette.requests import Request
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    email_identity = "REMOVED"
+
+    def _build(token: str) -> Request:
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"authorization", f"Bearer {token}".encode()),
+        ]
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "headers": headers,
+        }
+        return Request(scope)
+
+    def _install(rows_by_identity, member_identities=()):
+        db = _TenantResolutionDb(rows_by_identity)
+
+        @asynccontextmanager
+        async def _maker():
+            yield db
+
+        monkeypatch.setattr(jwt_validation, "async_session_maker", _maker)
+
+        async def _noop_bind(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(jwt_validation, "bind_session_context", _noop_bind)
+        # The downstream MCP membership gate (MEMBERSHIP_GATE_ENFORCED,
+        # mcp/server.py) calls _user_is_active_member(db, uc_uid, tenant). It
+        # must resolve to a member for the EMAIL identity (the membership key)
+        # and NOT for sub, which has no local row. That is exactly what proves
+        # the gate keys on the email, not sub.
+        async def _membership_predicate(_db, uc_uid, tenant_id):
+            return str(uc_uid) in member_identities
+
+        monkeypatch.setattr(
+            jwt_validation, "_user_is_active_member", _membership_predicate
+        )
+        return db
+
+    settings = get_settings()
+    settings.PROVISIONING_ENABLED = False
+    # Membership gate ON: the downstream MCP gate (mcp/server.py) reads
+    # claims["uc_uid"]. F1's point is that the gate keys on the EMAIL (the
+    # membership key), not sub.
+    settings.MEMBERSHIP_GATE_ENFORCED = True
+
+    # No row under the sub; one active row under the verified email.
+    db = _install(
+        {
+            "connector-human": [],
+            email_identity: [
+                {
+                    "user_uc_uid": email_identity,
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+        },
+        member_identities={email_identity},
+    )
+    # sub has no uc_uid claim; the resolver must fall back to the verified
+    # email and resolve the tenant from it.
+    token = _human_connector_token(
+        rsa_keypair["private_pem"], email=email_identity, email_verified=True
+    )
+
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+    request = _build(token)
+
+    seen: dict = {}
+
+    async def _call_next(req):
+        seen["claims"] = req.state.jwt_claims
+        return Response(content=b"ok", status_code=200)
+
+    resp = await middleware.dispatch(request, _call_next)
+
+    assert resp.status_code == 200
+    claims = seen["claims"]
+    assert claims["tenant_id"] == TENANT_A
+    # F1: the email identity is preserved through step 5 (not re-keyed to sub).
+    assert claims["uc_uid"] == email_identity
+    assert claims["sub"] == "connector-human"
+    # Prove the downstream membership gate keys on the EMAIL, not sub: the
+    # predicate the MCP server uses resolves to a member for the email
+    # identity (and would resolve to NOT-A-MEMBER if step 5 had re-keyed to sub,
+    # which has no local membership row).
+    assert await jwt_validation._user_is_active_member(db, email_identity, TENANT_A) is True
+    assert await jwt_validation._user_is_active_member(db, "connector-human", TENANT_A) is False

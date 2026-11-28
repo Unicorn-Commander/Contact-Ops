@@ -533,8 +533,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # change is made deliberately (with memberships re-keyed in lockstep),
         # never silently. Fail-closed if `sub` is absent (same pattern as
         # tenant_id) so downstream can always rely on claims["uc_uid"].
+        #
+        # One exception: when the resolver fell back to the verified-email
+        # identity (F1), the membership key is that email, not sub. The pin to
+        # sub must NOT overwrite it, or every downstream gate (org claim, role
+        # read, membership gate, RLS) re-keys on sub and 403s the user. A stray
+        # uc_uid token claim is still ignored: only a resolver-established email
+        # identity (claims["_resolved_by_email"], set solely by
+        # _resolve_human_tenant) is preserved.
         sub = claims.get("sub")
-        claimed_uc_uid = claims.get("uc_uid")
+        resolved_identity = claims.get("_resolved_by_email") and claims.get("uc_uid")
+        claimed_uc_uid = claims.get("uc_uid") if not resolved_identity else None
         if claimed_uc_uid and claimed_uc_uid != sub:
             logger.error(
                 "jwt_uc_uid_diverges_from_sub",
@@ -549,7 +558,10 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 sub=sub,
                 tenant_id=claims.get("tenant_id"),
             )
-        claims["uc_uid"] = sub
+        if resolved_identity:
+            claims["uc_uid"] = resolved_identity
+        else:
+            claims["uc_uid"] = sub
         if not claims["uc_uid"]:
             logger.warning(
                 "jwt_missing_uc_uid", tenant_id=claims.get("tenant_id"), iss=claims.get("iss")
@@ -639,6 +651,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         subject is tried first; the normalized verified email is the legacy
         identity fallback when a subject has no local membership. Both reads
         are self-scoped by ``app.uc_uid`` before the membership query runs.
+
+        When the email fallback resolves the tenant, ``claims["uc_uid"]`` is set
+        to that verified email -- the membership key -- and ``claims["_resolved_by_email"]``
+        is stamped so step 5 (the uc_uid=sub pin) does NOT overwrite it. A stray
+        ``uc_uid`` token claim is still ignored (see step 5); only a resolver-
+        established email identity is preserved.
         """
         subject = str(claims.get("sub") or "")
         rows = await self._load_local_memberships(subject)
@@ -674,11 +692,19 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # email identity.
         claims["uc_uid"] = identity
         claims["tenant_id"] = tenant_id
+        resolution = "subject" if identity == subject else "verified_email"
+        if resolution == "verified_email":
+            # Tell step 5 (the uc_uid=sub pin) NOT to overwrite the email
+            # identity: it is the membership key every downstream gate (org
+            # claim, role read, membership gate, RLS) must key on. A stray
+            # uc_uid token claim is still ignored -- this flag is only set here,
+            # by the resolver, after the verified-email membership read.
+            claims["_resolved_by_email"] = True
         logger.info(
             "jwt_tenant_resolved_without_claim",
             uc_uid=identity,
             tenant_id=tenant_id,
-            resolution="subject" if identity == subject else "verified_email",
+            resolution=resolution,
         )
 
     async def _load_local_memberships(self, identity: str) -> list[dict[str, Any]]:
