@@ -2155,6 +2155,8 @@ def _select_human_tenant(rows: list[dict[str, Any]]) -> str | None:
     tenant_ids = {str(row["tenant_id"]) for row in rows if row.get("tenant_id")}
     if len(tenant_ids) == 1:
         return tenant_ids.pop()
+    # Rule (R7-2): several active memberships -> the single is_default one;
+    # zero or several defaults -> 403 tenant_ambiguous. Never pick the earliest.
     defaults = [row for row in rows if bool(row.get("is_default"))]
     if len(defaults) == 1:
         return str(defaults[0]["tenant_id"])
