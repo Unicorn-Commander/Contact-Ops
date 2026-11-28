@@ -1856,12 +1856,17 @@ def _active_membership_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _select_human_tenant(rows: list[dict[str, Any]]) -> str | None:
     """Pick the tenant for a verified human whose connector token has no tenant_id.
 
-    Exactly one active membership wins on its own. Otherwise the single
-    ``is_default`` membership is the user's home workspace (the onboarding
-    path stamps its tenant as the default). With no default -- or more than
-    one, which the DB does not maintain -- the earliest ``added_at`` active
-    membership wins so a later-joined org never outranks the user's original
-    workspace.
+    Returns the one active tenant, or None when the choice is ambiguous and the
+    caller must refuse with ``tenant_ambiguous``.
+
+    A single active membership resolves on its own. With several, the user's
+    home workspace is the one membership stamped ``is_default`` (the onboarding
+    path stamps exactly one). With NO default -- or MORE than one, which the DB
+    does not maintain -- there is no safe deterministic pick: choosing by
+    ``added_at`` (earliest) would silently route the user to a tenant they may
+    not intend, and a later-joined org would outrank their original workspace.
+    The resolver refuses with ``tenant_ambiguous`` (F3); the user picks
+    explicitly via switch-workspace. Never fall back to earliest.
     """
     if not rows:
         return None
@@ -1871,7 +1876,7 @@ def _select_human_tenant(rows: list[dict[str, Any]]) -> str | None:
     defaults = [row for row in rows if bool(row.get("is_default"))]
     if len(defaults) == 1:
         return str(defaults[0]["tenant_id"])
-    return str(min(rows, key=lambda row: row.get("added_at") or "")["tenant_id"])
+    return None
 
 
 def _forbidden(reason: str) -> Response:

@@ -762,7 +762,7 @@ async def test_verified_human_without_tenant_resolves_one_membership(
             ],
             TENANT_B,
         ),
-        # no default -> earliest active membership (onboarding replay rule)
+        # F3: no default among several -> ambiguous (NEVER earliest added_at).
         (
             [
                 {
@@ -780,7 +780,7 @@ async def test_verified_human_without_tenant_resolves_one_membership(
                     "added_at": "2026-02-01T00:00:00+00:00",
                 },
             ],
-            TENANT_A,
+            "ambiguous",
         ),
         # a later-joined tenant that is the default wins
         (
@@ -802,11 +802,32 @@ async def test_verified_human_without_tenant_resolves_one_membership(
             ],
             TENANT_A,
         ),
+        # F3: MORE than one default (the DB does not maintain this) -> ambiguous.
+        (
+            [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_B,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-02-01T00:00:00+00:00",
+                },
+            ],
+            "ambiguous",
+        ),
     ],
 )
-async def test_verified_human_uses_default_or_earliest_tenant(
+async def test_verified_human_uses_default_or_refuses_ambiguous(
     rsa_keypair, monkeypatch, rows, expected
 ):
+    from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
     _resolution_backend(monkeypatch, {"connector-human": rows})
@@ -815,8 +836,14 @@ async def test_verified_human_uses_default_or_earliest_tenant(
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
 
-    result = await middleware._validate(token)
+    if expected == "ambiguous":
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
+        assert refused.value.response.status_code == 403
+        assert _json.loads(refused.value.response.body) == {"error": "tenant_ambiguous"}
+        return
 
+    result = await middleware._validate(token)
     assert result is not None
     assert result["tenant_id"] == expected
 
