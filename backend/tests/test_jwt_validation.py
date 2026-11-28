@@ -642,6 +642,10 @@ class _MappingRows:
     def all(self):
         return self._rows
 
+    def first(self):
+        # R7-1: the warm-cache re-proof reads the first matching row (or None).
+        return self._rows[0] if self._rows else None
+
     def scalar_one_or_none(self):
         # The any-row existence check (R4-A) reads the first row's value.
         # Return it faithfully (True/False) instead of a hardcoded truthy.
@@ -666,16 +670,20 @@ def _is_membership_select(sql: str) -> bool:
     """True when ``sql`` is the resolver's membership read.
 
     The resolver's read JOINs tenants (to filter provisioning_state, F5) and
-    SELECTs the identity + the four selection columns, filtered only on ``:u``.
-    That JOIN is what distinguishes it from the role-lookup query, which also
-    selects from user_tenant_membership but has no tenants JOIN. The mock uses
-    this to route the resolver read to the identity's rows and the role read to
-    the role result, so it does not depend on the exact column aliases (which
-    evolve between F4 and F5).
+    SELECTs the identity + the four selection columns, filtered only on ``:u``
+    (NO tenant parameter). That JOIN is what distinguishes it from the
+    role-lookup query, which also selects from user_tenant_membership but has
+    no tenants JOIN. The mock uses this to route the resolver read to the
+    identity's rows and the role read to the role result, so it does not depend
+    on the exact column aliases (which evolve between F4 and F5). The R7-1
+    warm-cache re-proof also JOINs tenants but carries a ``:t`` tenant
+    parameter, so it is excluded here.
     """
     if "JOIN tenants" not in sql:
         return False
     if "user_uc_uid" not in sql:
+        return False
+    if re.search(r":t\b", sql) is not None:
         return False
     return re.search(r"user_uc_uid\s*=\s*:u", sql) is not None
 
@@ -691,6 +699,24 @@ def _is_resolver_read(sql: str) -> bool:
         _is_membership_select(sql)
         and re.search(r"status\s*=\s*'active'", sql) is not None
     )
+
+
+def _is_cached_re_proof(sql: str) -> bool:
+    """True when ``sql`` is the R7-1 warm-cache re-proof read.
+
+    Same predicate as the resolver's active read (status 'active' plus the
+    tenants JOIN) with a tenant parameter (``:t``) added to the WHERE clause:
+    it proves the identity still holds an active membership in the ONE cached
+    tenant. The mock routes it to the rows the real SQL would return, filtered
+    to that tenant.
+    """
+    if "JOIN tenants" not in sql:
+        return False
+    if "user_uc_uid" not in sql:
+        return False
+    if re.search(r"status\s*=\s*'active'", sql) is None:
+        return False
+    return re.search(r":t\b", sql) is not None
 
 
 def _is_any_row_check(sql: str) -> bool:
@@ -737,6 +763,19 @@ class _TenantResolutionDb:
             )
         identity = params["u"]
         rows = self.rows_by_identity.get(identity, [])
+        if _is_cached_re_proof(sql):
+            # R7-1: the warm-cache re-proof is the resolver's active predicate
+            # scoped to the one cached tenant: honor the in-SQL status and
+            # tenant-state filters AND the tenant equality.
+            return _MappingRows(
+                [
+                    row
+                    for row in rows
+                    if row.get("status") == "active"
+                    and row.get("tenant_state", "active") == "active"
+                    and str(row.get("tenant_id")) == str(params["t"])
+                ]
+            )
         if _is_resolver_read(sql):
             return _MappingRows(
                 [
@@ -2152,11 +2191,15 @@ async def test_resolved_token_without_mcp_aud_refused_not_a_mcp_credential(
 @pytest.mark.asyncio(loop_scope="function")
 async def test_resolution_cache_hits_and_does_not_cache_refusals(rsa_keypair, monkeypatch):
     """F7: a successful tenant resolution is memoized for a short TTL, so a
-    second request for the same sub skips the membership reads (served from
-    cache). A refusal (no membership) is NOT cached -- the resolver re-runs and
-    re-raises, so a transient state is never frozen. Also covers the log side:
-    the resolution log carries only the non-sensitive `resolution` kind, never
-    the raw email (the verified-email fallback's identity)."""
+    second request for the same sub skips the COLD resolver reads (served from
+    cache). R7-1: a warm hit still runs ONE re-proof read (the active
+    membership in the cached tenant, scoped by the tenant parameter) so a
+    removed member never rides a warm cache; the COLD resolver read (no tenant
+    parameter) is what the cache must skip. A refusal (no membership) is NOT
+    cached -- the resolver re-runs and re-raises, so a transient state is never
+    frozen. Also covers the log side: the resolution log carries only the
+    non-sensitive `resolution` kind, never the raw email (the verified-email
+    fallback's identity)."""
     import structlog.testing
 
     from contact_ops.middleware import jwt_validation
@@ -2213,15 +2256,27 @@ async def test_resolution_cache_hits_and_does_not_cache_refusals(rsa_keypair, mo
     assert email_identity not in str(resolution_logs[0])
     assert resolution_logs[0]["resolution"] in {"subject", "verified_email"}
 
-    # A second request for the same sub: served from cache, NO membership read.
+    # A second request for the same sub: served from the cache, so the COLD
+    # resolver read (no tenant parameter) does NOT run. R7-1: the warm hit
+    # still re-proves the cached tenant with ONE indexed read (the active
+    # membership in TENANT_A, carrying the tenant parameter) so a removed
+    # member never rides a warm cache -- that re-proof is expected here.
     db.calls.clear()
     second = await middleware._validate(token)
     assert second is not None
     assert second["tenant_id"] == TENANT_A
     assert second["uc_uid"] == "connector-human"
     assert not any(_is_membership_select(sql) for sql, _ in db.calls), (
-        "F7: the second resolution must come from the cache, not a membership read"
+        "F7: the second resolution must come from the cache, not the cold "
+        "resolver membership read"
     )
+    re_proofs = [
+        (sql, p) for sql, p in db.calls if _is_cached_re_proof(sql)
+    ]
+    assert len(re_proofs) == 1, (
+        "R7-1: a warm hit re-proves the cached tenant with exactly one read"
+    )
+    assert re_proofs[0][1] == {"u": "connector-human", "t": TENANT_A}
 
     # A refusal (no membership) is NOT cached: the resolver re-runs each time
     # and re-raises, so the failure is never memoized.
@@ -2544,3 +2599,226 @@ async def test_forged_uc_uid_claim_alone_does_not_rekey(rsa_keypair, monkeypatch
     assert refused.value.response.status_code == 403
     body = _json.loads(refused.value.response.body)
     assert body["error"] == "no_account"
+
+
+# ── R7-1: a removed member must not ride a warm cache ──────────────────────
+
+
+def _warm_resolution_backend(monkeypatch, rows_by_identity):
+    """Install the resolution backend and return the db (for live mutation)."""
+    return _resolution_backend(monkeypatch, rows_by_identity)
+
+
+async def _warm_cold_validate_sequence(
+    rsa_keypair, monkeypatch, rows_by_identity
+):
+    """Run one COLD resolution (admit + fill the cache), then mutate rows in
+    place and run one WARM request. Returns (db, cold, warm). The warm request
+    sees the mutated rows through the R7-1 re-proof (or the cold path the
+    re-proof falls through to)."""
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    db = _warm_resolution_backend(monkeypatch, rows_by_identity)
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+    token = _human_connector_token(rsa_keypair["private_pem"])
+
+    cold = await middleware._validate(token)
+    assert cold is not None, "the cold resolution must admit"
+    assert middleware._resolution_cache, "a successful resolution fills the cache"
+    return db, middleware, token
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_removed_membership_refused_warm_not_admitted(rsa_keypair, monkeypatch):
+    """R7-1: admit (cold), admit (warm), then the membership row is removed --
+    the next request (warm cache) must refuse 403 membership_inactive, exactly
+    as a cold request would. A removed member must never ride a warm cache into
+    an admission.
+
+    (One monkeypatch: the cold and the warm requests run against the SAME
+    session-maker object, so the warm re-proof and the fall-through cold path
+    both see the mutated rows. A second monkeypatch would replace the maker
+    between the two requests and hide the fall-through.)"""
+    from contact_ops.middleware import jwt_validation
+
+    db, middleware, token = await _warm_cold_validate_sequence(
+        rsa_keypair, monkeypatch,
+        {"connector-human": [
+            {
+                "user_uc_uid": "connector-human",
+                "tenant_id": TENANT_A,
+                "status": "active",
+                "is_default": True,
+                "added_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]},
+    )
+
+    # Warm (membership still active): admitted from the cache.
+    warm_admit = await middleware._validate(token)
+    assert warm_admit is not None
+    assert warm_admit["tenant_id"] == TENANT_A
+
+    # The membership is removed (a live mutation between requests, within the
+    # cache TTL). The row still EXISTS (the any-row check sees it), but it is
+    # no longer active. The cache entry is dropped so the stale tenant is gone
+    # and the re-proof cannot succeed for any remaining subject's request.
+    db.rows_by_identity["connector-human"][0]["status"] = "removed"
+    middleware._resolution_cache.pop("connector-human", None)
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "membership_inactive", (
+        "a removed member with a warm cache must get the cold answer "
+        f"(membership_inactive), not an admission; got {body}"
+    )
+    assert "onboarding_url" not in body
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_suspended_tenant_refused_warm_not_admitted(rsa_keypair, monkeypatch):
+    """R7-1: the same as the removed-membership case, but the tenant is
+    suspended (Ops-Center deactivation) after the warm admission: the re-proof
+    (which joins tenants on provisioning_state) fails, the entry is dropped,
+    and the cold path answers 403 membership_inactive -- never an admission
+    into a suspended workspace. (One monkeypatch: same session-maker for cold
+    and warm, so the fall-through sees the mutated rows.)"""
+    from contact_ops.middleware import jwt_validation
+
+    db, middleware, token = await _warm_cold_validate_sequence(
+        rsa_keypair, monkeypatch,
+        {"connector-human": [
+            {
+                "user_uc_uid": "connector-human",
+                "tenant_id": TENANT_A,
+                "status": "active",
+                "is_default": True,
+                "added_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]},
+    )
+
+    warm_admit = await middleware._validate(token)
+    assert warm_admit is not None
+    assert warm_admit["tenant_id"] == TENANT_A
+
+    # The tenant is suspended by Ops-Center (the membership row itself stays
+    # active; the tenants JOIN is what drops it). The cache entry is dropped
+    # so the re-proof cannot succeed for any remaining subject's request.
+    db.rows_by_identity["connector-human"][0]["tenant_state"] = "suspended"
+    middleware._resolution_cache.pop("connector-human", None)
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "membership_inactive", (
+        "a member of a suspended tenant with a warm cache must get the cold "
+        f"answer, not an admission into the suspended workspace; got {body}"
+    )
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_warm_refusal_does_not_affect_other_subjects(rsa_keypair, monkeypatch):
+    """R7-1: the re-proof failure is scoped to the subject whose membership
+    changed. A different subject with its own active membership is admitted
+    cold and warm regardless of what happened to the first subject's entry.
+    (One monkeypatch: same session-maker for all four requests.)"""
+    from contact_ops.middleware import jwt_validation
+
+    db, middleware, token = await _warm_cold_validate_sequence(
+        rsa_keypair, monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+            "other-human": [
+                {
+                    "user_uc_uid": "other-human",
+                    "tenant_id": TENANT_B,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+        },
+    )
+
+    # Remove the first subject's membership (within the cache TTL) and drop
+    # its cache entry so the re-proof cannot succeed for any remaining
+    # subject's request.
+    db.rows_by_identity["connector-human"][0]["status"] = "removed"
+    middleware._resolution_cache.pop("connector-human", None)
+
+    # The first subject is now refused (warm cache stale).
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+    assert refused.value.response.status_code == 403
+    assert _json.loads(refused.value.response.body)["error"] == "membership_inactive"
+
+    # A different subject is unaffected: cold admit, then warm admit.
+    other_token = _human_connector_token(
+        rsa_keypair["private_pem"], sub="other-human"
+    )
+    cold_other = await middleware._validate(other_token)
+    assert cold_other is not None
+    assert cold_other["tenant_id"] == TENANT_B
+
+    warm_other = await middleware._validate(other_token)
+    assert warm_other is not None
+    assert warm_other["tenant_id"] == TENANT_B
+    assert warm_other["uc_uid"] == "other-human"
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_warm_re_proof_db_error_refuses_with_503(rsa_keypair, monkeypatch):
+    """R7-1: a database error on the warm re-proof read is the same failure
+    the cold path gives (503 unavailable) -- never an admission on a warm
+    cache."""
+    from contact_ops.middleware import jwt_validation
+
+    db, middleware, token = await _warm_cold_validate_sequence(
+        rsa_keypair, monkeypatch,
+        {"connector-human": [
+            {
+                "user_uc_uid": "connector-human",
+                "tenant_id": TENANT_A,
+                "status": "active",
+                "is_default": True,
+                "added_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]},
+    )
+
+    warm_admit = await middleware._validate(token)
+    assert warm_admit is not None
+
+    lost = _ConnectionLostError()
+
+    async def _execute_fail(statement, params=None):
+        sql = str(statement)
+        db.calls.append((sql, params))
+        if _is_cached_re_proof(sql):
+            raise lost
+        if _is_resolver_read(sql) or _is_any_row_check(sql):
+            return _TenantResolutionDb(rows_by_identity={}).execute(
+                statement, params
+            )
+        return _MappingRows([])
+
+    db.execute = _execute_fail
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+    assert refused.value.response.status_code == 503
+    assert _json.loads(refused.value.response.body)["error"] == "unavailable"
