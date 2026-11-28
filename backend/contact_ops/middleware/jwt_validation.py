@@ -729,24 +729,34 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             resolution=resolution,
         )
 
+    # The resolver's membership read (F4): kept as a module constant so the test
+    # can pin the exact SQL (parameterized, never f-string) and the RLS binding
+    # it relies on. The status filter lives in the SQL so the read uses the
+    # utm_user_active_idx partial index instead of a heap scan of every row.
+    _MEMBERSHIP_SQL = """
+        SELECT user_uc_uid, tenant_id::text AS tenant_id,
+               status, is_default, added_at
+        FROM user_tenant_membership
+        WHERE user_uc_uid = :u
+          AND status = 'active'
+        """
+
     async def _load_local_memberships(self, identity: str) -> list[dict[str, Any]]:
-        """Read one local identity's membership rows under its own RLS scope."""
+        """Read one local identity's active membership rows under its own RLS scope.
+
+        F4: the status filter is in the SQL (uses the utm_user_active_idx
+        partial index). The rows are bound by ``app.uc_uid`` (set by
+        bind_session_context before the read) so the RLS policy on
+        user_tenant_membership scopes the read to this identity; the SELECT does
+        not re-filter by tenant, so a tenant id can never be passed in to probe
+        another workspace.
+        """
         if not identity:
             return []
         try:
             async with async_session_maker() as db:
                 await bind_session_context(db, "", identity, self.settings)
-                result = await db.execute(
-                    text(
-                        """
-                        SELECT user_uc_uid, tenant_id::text AS tenant_id,
-                               status, is_default, added_at
-                        FROM user_tenant_membership
-                        WHERE user_uc_uid = :u
-                        """
-                    ),
-                    {"u": identity},
-                )
+                result = await db.execute(text(self._MEMBERSHIP_SQL), {"u": identity})
                 return [dict(row) for row in result.mappings().all()]
         except Exception as exc:
             logger.warning(

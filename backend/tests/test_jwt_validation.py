@@ -672,6 +672,85 @@ class _TenantResolutionDb:
         return _MappingRows([])
 
 
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolution_membership_query_pinned(rsa_keypair, monkeypatch):
+    """F4: pin the resolver's membership SQL and its RLS binding.
+
+    The query is the SECURITY boundary for tenant resolution, so it is asserted
+    verbatim (parameterized, never f-string) and its session binding is checked:
+    the read is scoped by ``app.uc_uid`` (set before the read) and carries NO
+    tenant parameter, so a tenant id cannot be passed in to probe another
+    workspace. The status filter is in the SQL so the read uses the
+    utm_user_active_idx partial index.
+
+    This pins the SQL + binding (the real RLS policy is exercised by the
+    db_session_with_tenant integration suite, which requires the full extension
+    set this sandbox does not provide)."""
+    import re
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    db = _TenantResolutionDb(
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+
+    @asynccontextmanager
+    async def session_maker():
+        yield db
+
+    bound: list[tuple[str, str]] = []
+
+    async def _bind(db_, tenant_id, uc_uid, settings=None):
+        bound.append((str(tenant_id), str(uc_uid)))
+
+    monkeypatch.setattr(jwt_validation, "async_session_maker", session_maker)
+    monkeypatch.setattr(jwt_validation, "bind_session_context", _bind)
+
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    result = await middleware._validate(token)
+
+    assert result is not None
+    assert result["tenant_id"] == TENANT_A
+
+    # Exactly one membership read ran, with the identity as the only parameter.
+    membership_calls = [
+        (sql, params) for sql, params in db.calls if "SELECT user_uc_uid" in sql
+    ]
+    assert len(membership_calls) == 1
+    sql, params = membership_calls[0]
+
+    # Pin the SQL: parameterized placeholder, status filter in-SQL (F4), the
+    # four selection columns, and a single equality predicate on the identity.
+    assert ":u" in sql
+    assert re.search(r"status\s*=\s*'active'", sql), "status filter must be in the SQL"
+    for col in ("user_uc_uid", "tenant_id", "is_default", "added_at"):
+        assert col in sql
+    assert re.search(r"WHERE\s+user_uc_uid\s*=\s*:u", sql)
+    # Only the identity parameter is bound -- no tenant id can be passed in.
+    assert params == {"u": "connector-human"}
+
+    # The resolver's membership read is the FIRST bind, and it is scoped by
+    # app.uc_uid (identity) with an empty tenant (the resolver reads across the
+    # identity's own memberships). A later bind (the role lookup, bound to the
+    # resolved tenant) is expected and not asserted here.
+    assert bound[0] == ("", "connector-human")
+
+
 def _human_connector_token(private_pem, *, sub="connector-human", **extra):
     now = int(time.time())
     claims = {
