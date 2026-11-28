@@ -233,6 +233,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         self._jwks: dict[str, Any] | None = None
         self._jwks_expires: float = 0.0
         self._jwks_lock = asyncio.Lock()
+        # F7: short-TTL cache of a verified human's tenant resolution, keyed by
+        # sub. A resolved tenant is a stable fact until it changes, and every
+        # request in a session re-derives it; caching keeps the resolver off
+        # the hot path (two indexed membership reads + a role read per request).
+        # Only SUCCESSFUL resolutions are cached -- refusals (no_account, 503,
+        # ambiguous) are transient and must never be memoized, so they are
+        # raised before the cache write.
+        self._resolution_cache: dict[str, tuple[float, str, str, str]] = {}
+        self._resolution_cache_ttl: float = float(
+            getattr(settings, "RESOLUTION_CACHE_TTL_SECONDS", 30.0)
+        )
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
@@ -681,6 +692,29 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         established email identity is preserved.
         """
         subject = str(claims.get("sub") or "")
+        # F7: serve a recent resolution from the short-TTL cache. The cache key
+        # is the verified sub (the resolver's stable input); a hit re-stamps the
+        # same identity / tenant / resolution the resolver would have derived,
+        # and skips the two membership reads. The cache stores the (possibly
+        # email) identity, NOT the raw email: it is reused as the membership key
+        # and, for the verified-email fallback, step 5 restores it via
+        # _resolved_by_email.
+        now = time.monotonic()
+        if self._resolution_cache_ttl > 0:
+            cached = self._resolution_cache.get(subject)
+            if cached is not None:
+                expires_at, cached_identity, cached_tenant, cached_resolution = cached
+                if now < expires_at:
+                    claims["uc_uid"] = cached_identity
+                    claims["tenant_id"] = cached_tenant
+                    if cached_resolution == "verified_email":
+                        claims["_resolved_by_email"] = True
+                    logger.debug(
+                        "jwt_tenant_resolution_cache_hit",
+                        resolution=cached_resolution,
+                        tenant_id=cached_tenant,
+                    )
+                    return
         rows = await self._load_local_memberships(subject)
         identity = subject
         active_rows = _active_membership_rows(rows)
@@ -731,12 +765,28 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             # uc_uid token claim is still ignored -- this flag is only set here,
             # by the resolver, after the verified-email membership read.
             claims["_resolved_by_email"] = True
+        # F7: log the resolution (a non-sensitive fact) -- NOT the raw email.
+        # The email is personal data (and, under the verified-email fallback,
+        # the identity is the email); logging it verbatim leaks it into every
+        # log sink. The membership key it was derived from is already bound to
+        # the RLS session for downstream reads, and `resolution` tells the
+        # operator which path ran without exposing the value.
         logger.info(
             "jwt_tenant_resolved_without_claim",
-            uc_uid=identity,
             tenant_id=tenant_id,
             resolution=resolution,
         )
+        # F7: memoize the successful resolution for its short TTL. Refusals
+        # (no_account / 503 / ambiguous) are raised before this point and are
+        # never cached, so a transient membership outage or an onboarding
+        # boundary is never frozen in.
+        if self._resolution_cache_ttl > 0:
+            self._resolution_cache[subject] = (
+                now + self._resolution_cache_ttl,
+                identity,
+                tenant_id,
+                resolution,
+            )
 
     # The resolver's membership read (F4/F5): kept as a module constant so the
     # test can pin the exact SQL (parameterized, never f-string) and the RLS

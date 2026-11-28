@@ -1519,6 +1519,100 @@ async def test_server_resolved_tenant_skips_azp_allow_list(rsa_keypair, monkeypa
 
 
 @pytest.mark.asyncio(loop_scope="function")
+async def test_resolution_cache_hits_and_does_not_cache_refusals(rsa_keypair, monkeypatch):
+    """F7: a successful tenant resolution is memoized for a short TTL, so a
+    second request for the same sub skips the membership reads (served from
+    cache). A refusal (no membership) is NOT cached -- the resolver re-runs and
+    re-raises, so a transient state is never frozen. Also covers the log side:
+    the resolution log carries only the non-sensitive `resolution` kind, never
+    the raw email (the verified-email fallback's identity)."""
+    import structlog.testing
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    # A generous TTL so the second call is still inside the window.
+    monkeypatch.setattr(settings, "RESOLUTION_CACHE_TTL_SECONDS", 30.0, raising=False)
+
+    email_identity = "REMOVED"
+    db = _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+            email_identity: [
+                {
+                    "user_uc_uid": email_identity,
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+        },
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with structlog.testing.capture_logs() as logs:
+        first = await middleware._validate(token)
+    assert first is not None
+    assert first["tenant_id"] == TENANT_A
+    assert first["uc_uid"] == "connector-human"
+    membership_reads_first = [
+        (sql, p) for sql, p in db.calls if _is_membership_select(sql)
+    ]
+    assert len(membership_reads_first) == 1, "the resolver read membership once"
+    resolution_logs = [
+        entry for entry in logs if entry.get("event") == "jwt_tenant_resolved_without_claim"
+    ]
+    assert len(resolution_logs) == 1
+    # F7: the resolution log must NOT carry the raw email as the identity.
+    assert resolution_logs[0].get("uc_uid") is None
+    assert email_identity not in str(resolution_logs[0])
+    assert resolution_logs[0]["resolution"] in {"subject", "verified_email"}
+
+    # A second request for the same sub: served from cache, NO membership read.
+    db.calls.clear()
+    second = await middleware._validate(token)
+    assert second is not None
+    assert second["tenant_id"] == TENANT_A
+    assert second["uc_uid"] == "connector-human"
+    assert not any(_is_membership_select(sql) for sql, _ in db.calls), (
+        "F7: the second resolution must come from the cache, not a membership read"
+    )
+
+    # A refusal (no membership) is NOT cached: the resolver re-runs each time
+    # and re-raises, so the failure is never memoized.
+    db2 = _resolution_backend(monkeypatch, {"connector-human": []})
+    middleware2 = JWTValidationMiddleware(app, settings)
+    middleware2._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware2._jwks_expires = time.time() + 3600
+    import respx
+
+    for _attempt in (1, 2):
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+                json={"sub": "connector-human", "email_verified": False}
+            )
+            with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+                await middleware2._validate(token)
+        assert refused.value.response.status_code == 403
+    # Both refusals re-ran the resolver (two membership reads), proving no cache.
+    assert len([sql for sql, _ in db2.calls if _is_membership_select(sql)]) == 2
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_resolved_human_tenant_passes_dispatch_end_to_end(rsa_keypair, monkeypatch):
     """Full dispatch() on /mcp with a verified tenant-less connector token and
     a single active membership: the request is admitted with tenant A, while a
