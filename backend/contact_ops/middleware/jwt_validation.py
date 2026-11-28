@@ -763,6 +763,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         (:func:`_is_service_account_token`); token-exchange (``act``) and
         other machine credentials stay on the existing 401 path and never
         enter the local-user tenant resolver.
+
+        The gate is sid + MCP audience + the subject's own ACTIVE membership
+        (Kit's ruling, R7-3): a human token that ALSO carries a ``client_id``
+        claim (a Keycloak client id, not the client-credentials marker) is
+        still a human session and stays admitted; ``client_id`` is not a
+        machine-credential fact here. The service-account exclusion is the
+        only client-derived refusal, and it keys on the service-account
+        ``preferred_username`` shape, never on ``client_id`` alone.
         """
         if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
             return False

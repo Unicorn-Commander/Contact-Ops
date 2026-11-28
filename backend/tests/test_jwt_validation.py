@@ -1994,10 +1994,16 @@ async def test_resolved_tenant_requires_human_session(rsa_keypair, monkeypatch):
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_resolved_token_without_sid_refused_not_a_human_session(
+async def test_machine_token_sid_less_warm_cache_refused_401(
     rsa_keypair, monkeypatch
 ):
-    """R5-3: a machine credential (no session) must never resolve a tenant.
+    """R7-3 (renamed from test_resolved_token_without_sid_refused_not_a_human_
+    session): what this test checks now. A machine credential (no sid) is
+    refused with a 401 missing-tenant whether the resolution cache is COLD or
+    WARM -- the warm answer matches the cold one (both refuse, never admitted).
+    R6-1 gates the cache hit on the human session, so a sid-less token never
+    even TAKES the cached tenant: it 401s (missing tenant) before the step-4b
+    gate. R5-3: a machine credential (no session) must never resolve a tenant.
 
     With TENANT_CLAIM_AZP_ENFORCE off and a non-listed azp (which only warns on
     the azp gate), a sid-less token is refused. R6-1: the human-session check
