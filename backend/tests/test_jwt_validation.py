@@ -19,6 +19,7 @@ All tests hit /mcp (NOT /health or / which are in SKIP_PATHS).
 import base64
 import json as _json
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -655,6 +656,24 @@ class _ConnectionLostError(Exception):
         super().__init__("connection to server lost")
 
 
+def _is_membership_select(sql: str) -> bool:
+    """True when ``sql`` is the resolver's membership read.
+
+    The resolver's read JOINs tenants (to filter provisioning_state, F5) and
+    SELECTs the identity + the four selection columns, filtered only on ``:u``.
+    That JOIN is what distinguishes it from the role-lookup query, which also
+    selects from user_tenant_membership but has no tenants JOIN. The mock uses
+    this to route the resolver read to the identity's rows and the role read to
+    the role result, so it does not depend on the exact column aliases (which
+    evolve between F4 and F5).
+    """
+    if "JOIN tenants" not in sql:
+        return False
+    if "user_uc_uid" not in sql:
+        return False
+    return re.search(r"user_uc_uid\s*=\s*:u", sql) is not None
+
+
 class _TenantResolutionDb:
     def __init__(self, rows_by_identity):
         self.rows_by_identity = rows_by_identity
@@ -663,12 +682,16 @@ class _TenantResolutionDb:
     async def execute(self, statement, params=None):
         sql = str(statement)
         self.calls.append((sql, params))
-        if "SELECT user_uc_uid" in sql:
+        # The resolver's membership read (SELECT user_uc_uid / SELECT m.user_uc_uid)
+        # returns the identity's rows. A role lookup ("SELECT role") returns
+        # admin (so dispatch-level assertions are satisfied). A membership gate
+        # ("user_is_active_member") returns a single active row.
+        if _is_membership_select(sql):
             return _MappingRows(self.rows_by_identity.get(params["u"], []))
         if "user_is_active_member" in sql:
-            return _MappingRows([])
+            return _MappingRows([{"user_uc_uid": params["u"], "is_active": True}])
         if "SELECT role" in sql:
-            return _MappingRows([])
+            return _MappingRows([{"role_name": "admin"}])
         return _MappingRows([])
 
 
@@ -729,18 +752,21 @@ async def test_resolution_membership_query_pinned(rsa_keypair, monkeypatch):
 
     # Exactly one membership read ran, with the identity as the only parameter.
     membership_calls = [
-        (sql, params) for sql, params in db.calls if "SELECT user_uc_uid" in sql
+        (sql, params) for sql, params in db.calls if _is_membership_select(sql)
     ]
     assert len(membership_calls) == 1
     sql, params = membership_calls[0]
 
     # Pin the SQL: parameterized placeholder, status filter in-SQL (F4), the
-    # four selection columns, and a single equality predicate on the identity.
+    # tenants JOIN that drops suspended / archived workspaces (F5), the
+    # selection columns, and a single equality predicate on the identity.
     assert ":u" in sql
     assert re.search(r"status\s*=\s*'active'", sql), "status filter must be in the SQL"
+    assert "JOIN tenants" in sql, "F5: the read must join tenants to filter provisioning_state"
+    assert re.search(r"provisioning_state", sql), "F5: suspended/archived tenants must be excluded"
     for col in ("user_uc_uid", "tenant_id", "is_default", "added_at"):
         assert col in sql
-    assert re.search(r"WHERE\s+user_uc_uid\s*=\s*:u", sql)
+    assert re.search(r"user_uc_uid\s*=\s*:u", sql)
     # Only the identity parameter is bound -- no tenant id can be passed in.
     assert params == {"u": "connector-human"}
 
@@ -749,6 +775,102 @@ async def test_resolution_membership_query_pinned(rsa_keypair, monkeypatch):
     # identity's own memberships). A later bind (the role lookup, bound to the
     # resolved tenant) is expected and not asserted here.
     assert bound[0] == ("", "connector-human")
+
+
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.integration
+async def test_resolution_membership_sql_excludes_suspended_and_archived():
+    """F5: run the resolver's exact _MEMBERSHIP_SQL against a real Postgres.
+
+    The sandbox has no full Contact-Ops schema (the contrib extensions the
+    migrations need are unavailable), so a minimal ``tenants`` +
+    ``user_tenant_membership`` pair is hand-built on the scratch test DB and the
+    resolver's own SQL constant is executed against it. This verifies the F5
+    JOIN/filter behavior: an active tenant's membership is returned; a suspended
+    and an archived tenant's memberships are excluded (so the resolver cannot
+    pick a tenant Ops-Center has deactivated)."""
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from contact_ops.middleware import jwt_validation
+
+    dsn = os.environ.get("CONTACT_OPS_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("no test database (set CONTACT_OPS_TEST_DATABASE_URL)")
+
+    url = dsn.replace("postgresql://", "postgresql+asyncpg://")
+    engine = create_async_engine(url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(sa.text("DROP TABLE IF EXISTS user_tenant_membership"))
+            await conn.execute(sa.text("DROP TABLE IF EXISTS tenants"))
+            await conn.execute(
+                sa.text(
+                    """
+                    CREATE TABLE tenants (
+                        id uuid PRIMARY KEY,
+                        provisioning_state text DEFAULT 'active'
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                sa.text(
+                    """
+                    CREATE TABLE user_tenant_membership (
+                        user_uc_uid text NOT NULL,
+                        tenant_id uuid NOT NULL,
+                        status text NOT NULL DEFAULT 'active',
+                        is_default boolean NOT NULL DEFAULT false,
+                        added_at timestamptz NOT NULL DEFAULT now()
+                    )
+                    """
+                )
+            )
+            # Fixed UUIDs (no pg_uuidv7 extension needed in the scratch DB): the
+            # point is the F5 join/filter behavior, not the generated value.
+            active_tenant = "33333333-3333-3333-3333-333333333333"
+            suspended_tenant = "11111111-1111-1111-1111-111111111111"
+            archived_tenant = "22222222-2222-2222-2222-222222222222"
+            await conn.execute(
+                sa.text("INSERT INTO tenants (id, provisioning_state) VALUES (:i, :s)"),
+                {"i": active_tenant, "s": "active"},
+            )
+            await conn.execute(
+                sa.text("INSERT INTO tenants (id, provisioning_state) VALUES (:i, :s)"),
+                {"i": suspended_tenant, "s": "suspended"},
+            )
+            await conn.execute(
+                sa.text("INSERT INTO tenants (id, provisioning_state) VALUES (:i, :s)"),
+                {"i": archived_tenant, "s": "archived"},
+            )
+            for tenant in (active_tenant, suspended_tenant, archived_tenant):
+                await conn.execute(
+                    sa.text(
+                        """
+                        INSERT INTO user_tenant_membership
+                            (user_uc_uid, tenant_id, status, is_default, added_at)
+                        VALUES ('f5-user', :t, 'active', true, now())
+                        """
+                    ),
+                    {"t": tenant},
+                )
+
+            rows = (
+                await conn.execute(
+                    sa.text(jwt_validation.JWTValidationMiddleware._MEMBERSHIP_SQL),
+                    {"u": "f5-user"},
+                )
+            ).mappings().all()
+
+        tenant_ids = {str(r["tenant_id"]) for r in rows}
+        assert tenant_ids == {str(active_tenant)}, (
+            "the resolver SQL must return only the active tenant's membership"
+        )
+        assert str(suspended_tenant) not in tenant_ids
+        assert str(archived_tenant) not in tenant_ids
+    finally:
+        await engine.dispose()
 
 
 def _human_connector_token(private_pem, *, sub="connector-human", **extra):
@@ -945,7 +1067,7 @@ async def test_verified_human_token_with_tenant_claim_is_unchanged(rsa_keypair, 
     assert result is not None
     assert result["tenant_id"] == TENANT_A
     assert result["uc_uid"] == "connector-human"
-    assert not any("SELECT user_uc_uid" in sql for sql, _ in db.calls)
+    assert not any(_is_membership_select(sql) for sql, _ in db.calls)
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -1258,7 +1380,7 @@ async def test_service_account_token_without_tenant_keeps_invalid_path(
     middleware._jwks_expires = time.time() + 3600
 
     assert await middleware._validate(token) is None
-    assert not any("SELECT user_uc_uid" in sql for sql, _ in db.calls)
+    assert not any(_is_membership_select(sql) for sql, _ in db.calls)
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -1279,7 +1401,7 @@ async def test_act_token_without_tenant_keeps_invalid_path(
     middleware._jwks_expires = time.time() + 3600
 
     assert await middleware._validate(token) is None
-    assert not any("SELECT user_uc_uid" in sql for sql, _ in db.calls)
+    assert not any(_is_membership_select(sql) for sql, _ in db.calls)
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -1316,7 +1438,7 @@ async def test_cross_tenant_probe_is_refused(rsa_keypair, monkeypatch):
     assert result is not None
     assert result["tenant_id"] == TENANT_A
     membership_lookups = [
-        params for sql, params in db.calls if "SELECT user_uc_uid" in sql
+        params for sql, params in db.calls if _is_membership_select(sql)
     ]
     assert membership_lookups
     assert all(params == {"u": "connector-human"} for params in membership_lookups)
@@ -1329,7 +1451,7 @@ async def test_cross_tenant_probe_is_refused(rsa_keypair, monkeypatch):
     result_b = await middleware._validate(probe_token)
     assert result_b is not None
     assert result_b["tenant_id"] == TENANT_B
-    assert not any("SELECT user_uc_uid" in sql for sql, _ in db_b.calls)
+    assert not any(_is_membership_select(sql) for sql, _ in db_b.calls)
 
 
 @pytest.mark.asyncio(loop_scope="function")

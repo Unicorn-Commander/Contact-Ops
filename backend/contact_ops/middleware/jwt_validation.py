@@ -729,23 +729,29 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             resolution=resolution,
         )
 
-    # The resolver's membership read (F4): kept as a module constant so the test
-    # can pin the exact SQL (parameterized, never f-string) and the RLS binding
-    # it relies on. The status filter lives in the SQL so the read uses the
-    # utm_user_active_idx partial index instead of a heap scan of every row.
+    # The resolver's membership read (F4/F5): kept as a module constant so the
+    # test can pin the exact SQL (parameterized, never f-string) and the RLS
+    # binding it relies on. The status filter is in the SQL (utm_user_active_idx
+    # partial index); the JOIN to tenants excludes suspended / archived workspaces
+    # (F5) so the resolver never picks a tenant Ops-Center has deactivated.
     _MEMBERSHIP_SQL = """
-        SELECT user_uc_uid, tenant_id::text AS tenant_id,
-               status, is_default, added_at
-        FROM user_tenant_membership
-        WHERE user_uc_uid = :u
-          AND status = 'active'
+        SELECT m.user_uc_uid, m.tenant_id::text AS tenant_id,
+               m.status, m.is_default, m.added_at
+        FROM user_tenant_membership m
+        JOIN tenants t ON t.id = m.tenant_id
+        WHERE m.user_uc_uid = :u
+          AND m.status = 'active'
+          AND coalesce(t.provisioning_state, 'active') = 'active'
         """
 
     async def _load_local_memberships(self, identity: str) -> list[dict[str, Any]]:
         """Read one local identity's active membership rows under its own RLS scope.
 
         F4: the status filter is in the SQL (uses the utm_user_active_idx
-        partial index). The rows are bound by ``app.uc_uid`` (set by
+        partial index). F5: the JOIN to tenants drops memberships of suspended
+        or archived workspaces, so the resolver never resolves a tenant
+        Ops-Center has deactivated (it is refused downstream, and should not be
+        offered at sign-in). The rows are bound by ``app.uc_uid`` (set by
         bind_session_context before the read) so the RLS policy on
         user_tenant_membership scopes the read to this identity; the SELECT does
         not re-filter by tenant, so a tenant id can never be passed in to probe
