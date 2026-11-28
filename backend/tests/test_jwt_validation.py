@@ -1955,6 +1955,99 @@ async def test_resolved_tenant_requires_human_session(rsa_keypair, monkeypatch):
 
 
 @pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_token_without_sid_refused_not_a_human_session(
+    rsa_keypair, monkeypatch
+):
+    """R5-3: the MCP-aud + human-session assertions run for EVERY resolved
+    token, OUTSIDE the azp-listed branch. With TENANT_CLAIM_AZP_ENFORCE off and
+    a non-listed azp (which only warns on the azp gate), a token that carries a
+    resolved tenant but NO session (sid) must still be refused 403
+    not_a_human_session -- a cached tenant is never a reason to admit a
+    non-human credential.
+
+    A fresh sid-less token 401s before the gate (the resolver requires a
+    session). To reach the gate, seed the middleware's resolution cache with a
+    successful resolution (as a prior human-session request would): step 4
+    consults the cache BEFORE the human-session check, takes the cached tenant
+    (resolved), and step 4b's human-session assertion -- outside the azp branch
+    -- refuses 403. The human-session assertion fires first (the MCP aud is
+    named), so the azp list is never consulted; the test is independent of the
+    azp gate and the empty-allowlist case is equally covered."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    settings.TENANT_CLAIM_AZP_ENFORCE = False
+    _azp_probe_memberships(monkeypatch)
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # Seed the cache as a prior human-session request would (same sub). The
+    # sid-less token below has no session, so step 4 takes the cached tenant
+    # (resolved) and step 4b's human-session gate refuses it.
+    middleware._resolution_cache["connector-human"] = (
+        time.monotonic() + 30,
+        "connector-human",
+        TENANT_A,
+        "subject",
+    )
+    sid_less_token = _human_connector_token(
+        rsa_keypair["private_pem"], azp="rogue-uchub-client", sid=None
+    )
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(sid_less_token)
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["detail"] == "not_a_human_session", body
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_resolved_token_without_mcp_aud_refused_not_a_mcp_credential(
+    rsa_keypair, monkeypatch
+):
+    """R5-3: the MCP-aud assertion runs for EVERY resolved token, OUTSIDE the
+    azp-listed branch. A page token (a page-client azp, a non-MCP aud) that
+    resolves a tenant must still be refused 403 not_a_mcp_credential even when
+    its azp is NOT on the TENANT_CLAIM_ALLOWED_AZP allow-list (which would
+    only warn, ENFORCE off): the MCP-aud gate fires before the azp list is
+    ever consulted, so a non-MCP credential cannot ride the resolver path on
+    any branch, listed or unlisted.
+
+    The token uses a page-client azp so it passes the step 3b page-token check
+    and reaches the resolver (which needs a human session); its aud is the page
+    audience, not the MCP audience. With the azp allow-list NOT including the
+    page client, the only thing that could refuse it is the MCP-aud gate --
+    proving the gate runs outside the azp-listed branch."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    # The page client is deliberately NOT on the allow-list: the azp gate would
+    # only warn (ENFORCE off), so the MCP-aud gate is the sole refuser.
+    settings.TENANT_CLAIM_ALLOWED_AZP = ["contact-ops-mcp"]
+    settings.TENANT_CLAIM_AZP_ENFORCE = False
+    db = _azp_probe_memberships(monkeypatch)
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    # Page token: page-client azp (passes step 3b), page aud (not MCP), a human
+    # session (sid), no tenant -> the resolver runs and resolves; step 4b's
+    # MCP-aud gate (outside the azp branch) refuses.
+    page_token = _human_connector_token(
+        rsa_keypair["private_pem"], aud="contact-ops-app", azp="contact-ops-app"
+    )
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(page_token)
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["detail"] == "not_a_mcp_credential", body
+    assert any(_is_membership_select(sql) for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_resolution_cache_hits_and_does_not_cache_refusals(rsa_keypair, monkeypatch):
     """F7: a successful tenant resolution is memoized for a short TTL, so a
     second request for the same sub skips the membership reads (served from

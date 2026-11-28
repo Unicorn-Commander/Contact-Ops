@@ -518,7 +518,22 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         claims.pop("_resolved_by_email", None)
         tenant_was_resolved = False
         if not claims.get("tenant_id") and not allow_missing_tenant:
-            if self._is_human_uchub_session(claims):
+            # R5-3: consult the short-TTL resolution cache BEFORE the
+            # human-session check. A token that carries no session (no sid /
+            # session_state) would otherwise 401 here and never reach the
+            # step-4b gate; a cached tenant is not a reason to admit a
+            # non-human credential, so it must still run the MCP-aud +
+            # human-session assertions and be refused there. A cache hit stamps
+            # the tenant and is treated as resolved; a miss falls through to a
+            # fresh human-session resolution (or 401 for a machine credential).
+            cached = self._resolution_cache_hit(str(claims.get("sub") or ""))
+            if cached is not None:
+                cached_identity, cached_tenant, _resolution = cached
+                claims["uc_uid"] = cached_identity
+                claims["tenant_id"] = cached_tenant
+                resolved_identity = cached_identity
+                tenant_was_resolved = True
+            elif self._is_human_uchub_session(claims):
                 resolved_identity = await self._resolve_human_tenant(claims, token)
                 tenant_was_resolved = True
             else:
@@ -548,16 +563,42 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # that reached the resolver is still gated: the azp allow-list is the
         # only per-client control the resolver path has, and skipping it (the
         # Round-3 fix) let any sanctioned uchub client drive a membership read
-        # for a human session that did not name the MCP audience. So on the
-        # resolved path the token must additionally (a) name the MCP audience
-        # (the resolved tenant is an MCP credential, not a page credential) and
-        # (b) be a human session (sid present, no act chain, no
-        # client-credentials marker) -- both already required for the resolver
-        # to run, asserted here so the gate and the resolver cannot drift. A
-        # non-listed azp with TENANT_CLAIM_AZP_ENFORCE on is a 403 (the token
-        # is verified, only its credential is not sanctioned), not a 401; while
-        # enforcement is off the unlisted azp warns (jwt_azp_not_allowlisted_
-        # warn_only) and passes, as on every other path.
+        # for a human session that did not name the MCP audience. A non-listed
+        # azp with TENANT_CLAIM_AZP_ENFORCE on is a 403 (the token is verified,
+        # only its credential is not sanctioned), not a 401; while enforcement
+        # is off the unlisted azp warns (jwt_azp_not_allowlisted_warn_only) and
+        # passes, as on every other path.
+        #
+        # R5-3: the MCP-aud + human-session assertions run for EVERY
+        # tenant_was_resolved token, OUTSIDE the azp-listed branch. A resolved
+        # tenant is an MCP credential, so the token must name the MCP audience
+        # and be a human session regardless of whether its azp is on the
+        # allow-list -- an unlisted azp (ENFORCE off) and an EMPTY
+        # TENANT_CLAIM_ALLOWED_AZP must get the same gate, not skip it. A page
+        # token (a different aud) or a machine credential (no session) must not
+        # ride the resolver path on any branch.
+        if tenant_was_resolved:
+            if self.settings.KEYCLOAK_AUDIENCE not in _audiences(claims):
+                logger.warning(
+                    "jwt_resolved_tenant_not_mcp_aud",
+                    azp=claims.get("azp") or claims.get("client_id"),
+                    aud=_audiences(claims),
+                )
+                raise _RequestRefusedError(_forbidden("not_a_mcp_credential"))
+            if not (
+                (claims.get("sid") or claims.get("session_state"))
+                and not claims.get("act")
+                and "client_id" not in claims
+                and "clientId" not in claims
+            ):
+                logger.warning(
+                    "jwt_resolved_tenant_not_human_session",
+                    azp=claims.get("azp") or claims.get("client_id"),
+                    has_sid=bool(claims.get("sid") or claims.get("session_state")),
+                    has_act=bool(claims.get("act")),
+                )
+                raise _RequestRefusedError(_forbidden("not_a_human_session"))
+
         allowed_azp = self.settings.TENANT_CLAIM_ALLOWED_AZP
         if allowed_azp:
             azp = claims.get("azp") or claims.get("client_id")
@@ -581,31 +622,6 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                     tenant_id=claims.get("tenant_id"),
                     resolved=tenant_was_resolved,
                 )
-            elif tenant_was_resolved:
-                # The azp is sanctioned; prove the credential is an MCP human
-                # session (the resolved tenant is an MCP credential). A page
-                # token (a different aud) or a machine credential (no session)
-                # must not ride the resolver path.
-                if self.settings.KEYCLOAK_AUDIENCE not in _audiences(claims):
-                    logger.warning(
-                        "jwt_resolved_tenant_not_mcp_aud",
-                        azp=azp,
-                        aud=_audiences(claims),
-                    )
-                    raise _RequestRefusedError(_forbidden("not_a_mcp_credential"))
-                if not (
-                    (claims.get("sid") or claims.get("session_state"))
-                    and not claims.get("act")
-                    and "client_id" not in claims
-                    and "clientId" not in claims
-                ):
-                    logger.warning(
-                        "jwt_resolved_tenant_not_human_session",
-                        azp=azp,
-                        has_sid=bool(claims.get("sid") or claims.get("session_state")),
-                        has_act=bool(claims.get("act")),
-                    )
-                    raise _RequestRefusedError(_forbidden("not_a_human_session"))
 
         # 5. Resolve the actor identity. Contact-Ops keys identity on the
         # Keycloak subject (the keycloakId) for KC-issued tokens. This is the
@@ -728,6 +744,28 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return False
         return True
 
+    def _resolution_cache_hit(self, subject: str) -> tuple[str, str, str] | None:
+        """Return (identity, tenant_id, resolution) from the short-TTL cache.
+
+        F7: a verified human's tenant resolution is memoized by sub. A hit
+        re-stamps the same identity / tenant the resolver would have derived and
+        skips the two membership reads. R5-3: the lookup is consulted at step 4
+        (BEFORE the human-session check) so a token that carries no session but
+        has a cached resolution still reaches the step-4b MCP-aud +
+        human-session gate and is refused there -- a cached tenant is never
+        admitted for a non-human credential. The cache stores the (possibly
+        email) identity, reused as the membership key and returned to step 5.
+        """
+        if self._resolution_cache_ttl <= 0 or not subject:
+            return None
+        cached = self._resolution_cache.get(subject)
+        if cached is None:
+            return None
+        expires_at, cached_identity, cached_tenant, cached_resolution = cached
+        if time.monotonic() >= expires_at:
+            return None
+        return (cached_identity, cached_tenant, cached_resolution)
+
     async def _resolve_human_tenant(
         self, claims: dict[str, Any], token: str
     ) -> str:
@@ -745,25 +783,21 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         claims namespace (R4-F1), so no token claim can steer the pin.
         """
         subject = str(claims.get("sub") or "")
-        # F7: serve a recent resolution from the short-TTL cache. The cache key
-        # is the verified sub (the resolver's stable input); a hit re-stamps the
-        # same identity / tenant the resolver would have derived, and skips the
-        # two membership reads. The cache stores the (possibly email) identity,
-        # which is reused as the membership key and returned to step 5.
-        now = time.monotonic()
-        if self._resolution_cache_ttl > 0:
-            cached = self._resolution_cache.get(subject)
-            if cached is not None:
-                expires_at, cached_identity, cached_tenant, cached_resolution = cached
-                if now < expires_at:
-                    claims["uc_uid"] = cached_identity
-                    claims["tenant_id"] = cached_tenant
-                    logger.debug(
-                        "jwt_tenant_resolution_cache_hit",
-                        resolution=cached_resolution,
-                        tenant_id=cached_tenant,
-                    )
-                    return cached_identity
+        # F7: serve a recent resolution from the short-TTL cache (R5-3: the
+        # lookup is also consulted at step 4, before the human-session check, so
+        # a non-session token with a cached tenant still reaches the step-4b
+        # gate and is refused there).
+        hit = self._resolution_cache_hit(subject)
+        if hit is not None:
+            cached_identity, cached_tenant, cached_resolution = hit
+            claims["uc_uid"] = cached_identity
+            claims["tenant_id"] = cached_tenant
+            logger.debug(
+                "jwt_tenant_resolution_cache_hit",
+                resolution=cached_resolution,
+                tenant_id=cached_tenant,
+            )
+            return cached_identity
         has_row = await self._load_has_membership_row(subject)
         rows = await self._load_local_memberships(subject)
         identity = subject
@@ -835,7 +869,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # boundary is never frozen in.
         if self._resolution_cache_ttl > 0:
             self._resolution_cache[subject] = (
-                now + self._resolution_cache_ttl,
+                time.monotonic() + self._resolution_cache_ttl,
                 identity,
                 tenant_id,
                 resolution,
