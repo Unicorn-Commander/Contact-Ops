@@ -864,22 +864,43 @@ async def test_resolution_membership_sql_excludes_suspended_and_archived():
 
     import asyncpg
 
+    # R5-1: parse the DSN with the repo's own convention (sqlalchemy make_url,
+    # the same call conftest.py uses) instead of a hand-written parser that
+    # dropped the password and mis-split 'user:pw'. make_url carries the
+    # password, so the CI URL postgres:test@postgres:5432/contact_ops_test works.
+    #
+    # A Unix-socket DSN (user@/sockdir:port/db) mis-parses under make_url (the
+    # /sockdir path lands in `database`). Detect that and reconnect through the
+    # asyncpg query-param form (?host=/...&port=...&dbname=...), which asyncpg
+    # reads correctly. The CI URL is a plain TCP host, so it takes the first
+    # branch untouched.
+    from sqlalchemy.engine import make_url
+
     schema = f"f5_{uuid.uuid4().hex[:12]}"
-    # The test DB is reachable on a Unix socket (no host port). asyncpg's
-    # connect() does NOT understand the ``${CONTACT_OPS_DATABASE_URL}
-    # DSN form (it falls back to 127.0.0.1:5432 and refuses), so parse the
-    # socket dir and port out of the DSN and connect with an explicit host.
-    dsn_body = dsn.split("://", 1)[1]
-    dsn_user = dsn_body.split("@", 1)[0]
-    dsn_rest = dsn_body.split("@", 1)[1]
-    dsn_sock_dir, dsn_db = dsn_rest.rsplit("/", 1)
-    dsn_sock_dir, dsn_sock_port = dsn_sock_dir.rsplit(":", 1)
-    apg = await asyncpg.connect(
-        user=dsn_user,
-        host=dsn_sock_dir,
-        port=int(dsn_sock_port),
-        database=dsn_db,
-    )
+    url = make_url(dsn)
+    if url.host and url.port and url.database:
+        apg = await asyncpg.connect(
+            user=url.username,
+            password=url.password,
+            host=url.host,
+            port=url.port,
+            database=url.database,
+        )
+    else:
+        # Socket form: make_url parked /sockdir:port/db in `database`. Reconnect
+        # through the asyncpg query-param DSN (?host=/sockdir&port=N&dbname=db),
+        # which asyncpg reads correctly (it takes host/port/db from the query).
+        raw = dsn.split("://", 1)[1].split("?", 1)[0].split("@", 1)[1]
+        raw_db = raw.rsplit("/", 1)[1]
+        raw_sock = raw.rsplit("/", 1)[0]
+        sock_dir, _, sock_port = raw_sock.rpartition(":")
+        apg = await asyncpg.connect(
+            dsn=(
+                f"${CONTACT_OPS_DATABASE_URL} or 'postgres'}@?"
+                f"host={sock_dir.rstrip('/')}&port={int(sock_port)}"
+                f"&dbname={raw_db}"
+            )
+        )
     try:
         await apg.execute(f'CREATE SCHEMA "{schema}"')
         await apg.execute(f'SET search_path TO "{schema}"')
