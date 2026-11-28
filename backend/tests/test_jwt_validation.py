@@ -846,84 +846,82 @@ async def test_resolution_membership_sql_excludes_suspended_and_archived():
 
     The sandbox has no full Contact-Ops schema (the contrib extensions the
     migrations need are unavailable), so a minimal ``tenants`` +
-    ``user_tenant_membership`` pair is hand-built on the scratch test DB and the
-    resolver's own SQL constant is executed against it. This verifies the F5
-    JOIN/filter behavior: an active tenant's membership is returned; a suspended
-    and an archived tenant's memberships are excluded (so the resolver cannot
-    pick a tenant Ops-Center has deactivated)."""
-    import sqlalchemy as sa
-    from sqlalchemy.ext.asyncio import create_async_engine
+    ``user_tenant_membership`` pair is hand-built in a THROWAWAY schema on the
+    scratch test DB and the resolver's own SQL constant is executed against it
+    (the constant is schema-qualified by search_path, not by name). This
+    verifies the F5 JOIN/filter behavior: an active tenant's membership is
+    returned; a suspended and an archived tenant's memberships are excluded (so
+    the resolver cannot pick a tenant Ops-Center has deactivated).
 
+    The schema is unique per run and dropped at the end, so the test never
+    touches the shared ``public`` schema's tables (the CI shared DB runs the
+    whole suite against one database)."""
     from contact_ops.middleware import jwt_validation
 
     dsn = os.environ.get("CONTACT_OPS_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("no test database (set CONTACT_OPS_TEST_DATABASE_URL)")
 
-    url = dsn.replace("postgresql://", "postgresql+asyncpg://")
-    engine = create_async_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(sa.text("DROP TABLE IF EXISTS user_tenant_membership"))
-            await conn.execute(sa.text("DROP TABLE IF EXISTS tenants"))
-            await conn.execute(
-                sa.text(
-                    """
-                    CREATE TABLE tenants (
-                        id uuid PRIMARY KEY,
-                        provisioning_state text DEFAULT 'active'
-                    )
-                    """
-                )
-            )
-            await conn.execute(
-                sa.text(
-                    """
-                    CREATE TABLE user_tenant_membership (
-                        user_uc_uid text NOT NULL,
-                        tenant_id uuid NOT NULL,
-                        status text NOT NULL DEFAULT 'active',
-                        is_default boolean NOT NULL DEFAULT false,
-                        added_at timestamptz NOT NULL DEFAULT now()
-                    )
-                    """
-                )
-            )
-            # Fixed UUIDs (no pg_uuidv7 extension needed in the scratch DB): the
-            # point is the F5 join/filter behavior, not the generated value.
-            active_tenant = "33333333-3333-3333-3333-333333333333"
-            suspended_tenant = "11111111-1111-1111-1111-111111111111"
-            archived_tenant = "22222222-2222-2222-2222-222222222222"
-            await conn.execute(
-                sa.text("INSERT INTO tenants (id, provisioning_state) VALUES (:i, :s)"),
-                {"i": active_tenant, "s": "active"},
-            )
-            await conn.execute(
-                sa.text("INSERT INTO tenants (id, provisioning_state) VALUES (:i, :s)"),
-                {"i": suspended_tenant, "s": "suspended"},
-            )
-            await conn.execute(
-                sa.text("INSERT INTO tenants (id, provisioning_state) VALUES (:i, :s)"),
-                {"i": archived_tenant, "s": "archived"},
-            )
-            for tenant in (active_tenant, suspended_tenant, archived_tenant):
-                await conn.execute(
-                    sa.text(
-                        """
-                        INSERT INTO user_tenant_membership
-                            (user_uc_uid, tenant_id, status, is_default, added_at)
-                        VALUES ('f5-user', :t, 'active', true, now())
-                        """
-                    ),
-                    {"t": tenant},
-                )
+    import asyncpg
 
-            rows = (
-                await conn.execute(
-                    sa.text(jwt_validation.JWTValidationMiddleware._MEMBERSHIP_SQL),
-                    {"u": "f5-user"},
-                )
-            ).mappings().all()
+    schema = f"f5_{uuid.uuid4().hex[:12]}"
+    # The test DB is reachable on a Unix socket (no host port). asyncpg's
+    # connect() does NOT understand the ``${CONTACT_OPS_DATABASE_URL}
+    # DSN form (it falls back to 127.0.0.1:5432 and refuses), so parse the
+    # socket dir and port out of the DSN and connect with an explicit host.
+    dsn_body = dsn.split("://", 1)[1]
+    dsn_user = dsn_body.split("@", 1)[0]
+    dsn_rest = dsn_body.split("@", 1)[1]
+    dsn_sock_dir, dsn_db = dsn_rest.rsplit("/", 1)
+    dsn_sock_dir, dsn_sock_port = dsn_sock_dir.rsplit(":", 1)
+    apg = await asyncpg.connect(
+        user=dsn_user,
+        host=dsn_sock_dir,
+        port=int(dsn_sock_port),
+        database=dsn_db,
+    )
+    try:
+        await apg.execute(f'CREATE SCHEMA "{schema}"')
+        await apg.execute(f'SET search_path TO "{schema}"')
+        await apg.execute(
+            "CREATE TABLE tenants ("
+            "id uuid PRIMARY KEY, provisioning_state text DEFAULT 'active')"
+        )
+        await apg.execute(
+            "CREATE TABLE user_tenant_membership ("
+            "user_uc_uid text NOT NULL, tenant_id uuid NOT NULL, "
+            "status text NOT NULL DEFAULT 'active', "
+            "is_default boolean NOT NULL DEFAULT false, "
+            "added_at timestamptz NOT NULL DEFAULT now())"
+        )
+        # Fixed UUIDs (no pg_uuidv7 extension needed in the scratch DB): the
+        # point is the F5 join/filter behavior, not the generated value.
+        active_tenant = "33333333-3333-3333-3333-333333333333"
+        suspended_tenant = "11111111-1111-1111-1111-111111111111"
+        archived_tenant = "22222222-2222-2222-2222-222222222222"
+        for tenant, state in (
+            (active_tenant, "active"),
+            (suspended_tenant, "suspended"),
+            (archived_tenant, "archived"),
+        ):
+            await apg.execute(
+                "INSERT INTO tenants (id, provisioning_state) VALUES ($1, $2)",
+                tenant, state,
+            )
+        for tenant in (active_tenant, suspended_tenant, archived_tenant):
+            await apg.execute(
+                "INSERT INTO user_tenant_membership "
+                "(user_uc_uid, tenant_id, status, is_default, added_at) "
+                "VALUES ('f5-user', $1, 'active', true, now())",
+                tenant,
+            )
+
+        # The resolver's own SQL constant (schema-qualified by search_path,
+        # not by name): run it against the throwaway schema.
+        sql = jwt_validation.JWTValidationMiddleware._MEMBERSHIP_SQL
+        # Convert the :u named param to asyncpg's $1 positional style.
+        apg_sql = sql.replace(":u", "$1").strip()
+        rows = await apg.fetch(apg_sql, "f5-user")
 
         tenant_ids = {str(r["tenant_id"]) for r in rows}
         assert tenant_ids == {str(active_tenant)}, (
@@ -932,7 +930,10 @@ async def test_resolution_membership_sql_excludes_suspended_and_archived():
         assert str(suspended_tenant) not in tenant_ids
         assert str(archived_tenant) not in tenant_ids
     finally:
-        await engine.dispose()
+        # Drop the throwaway schema (and its tables) so the shared DB is left
+        # exactly as the test found it.
+        await apg.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apg.close()
 
 
 def _human_connector_token(private_pem, *, sub="connector-human", **extra):
