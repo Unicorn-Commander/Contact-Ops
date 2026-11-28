@@ -623,3 +623,308 @@ async def test_human_owner_effective_role_passes_create_person_role_gate(
     )
 
     assert result.display_name == "Workspace owner"
+
+
+class _MappingRows:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self._rows
+
+    def scalar_one_or_none(self):
+        return "member"
+
+    def scalar(self):
+        return True
+
+
+class _TenantResolutionDb:
+    def __init__(self, rows_by_identity):
+        self.rows_by_identity = rows_by_identity
+        self.calls = []
+
+    async def execute(self, statement, params=None):
+        sql = str(statement)
+        self.calls.append((sql, params))
+        if "SELECT user_uc_uid" in sql:
+            return _MappingRows(self.rows_by_identity.get(params["u"], []))
+        if "user_is_active_member" in sql:
+            return _MappingRows([])
+        if "SELECT role" in sql:
+            return _MappingRows([])
+        return _MappingRows([])
+
+
+def _human_connector_token(private_pem, *, sub="connector-human", **extra):
+    now = int(time.time())
+    claims = {
+        "sub": sub,
+        "iss": VALID_ISSUER,
+        "aud": VALID_AUD,
+        "typ": "Bearer",
+        "azp": "contact-ops-mcp",
+        "sid": "fictional-session",
+        "iat": now - 60,
+        "exp": now + 300,
+        "nbf": now - 60,
+    }
+    claims.update(extra)
+    return _make_token(claims, private_pem)
+
+
+def _resolution_backend(monkeypatch, rows_by_identity):
+    from contact_ops.middleware import jwt_validation
+
+    db = _TenantResolutionDb(rows_by_identity)
+
+    @asynccontextmanager
+    async def session_maker():
+        yield db
+
+    async def no_bind(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(jwt_validation, "async_session_maker", session_maker)
+    monkeypatch.setattr(jwt_validation, "bind_session_context", no_bind)
+    return db
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_verified_human_without_tenant_resolves_one_membership(
+    rsa_keypair, monkeypatch
+):
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "status": "active",
+                    "is_default": False,
+                    "last_switched_at": None,
+                }
+            ]
+        },
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    result = await middleware._validate(token)
+
+    assert result is not None
+    assert result["tenant_id"] == "00000000-0000-0000-0000-000000000001"
+
+
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (
+            [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "status": "active",
+                    "is_default": True,
+                    "last_switched_at": None,
+                },
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": "00000000-0000-0000-0000-000000000002",
+                    "status": "active",
+                    "is_default": False,
+                    "last_switched_at": None,
+                },
+            ],
+            "00000000-0000-0000-0000-000000000001",
+        ),
+        (
+            [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "status": "active",
+                    "is_default": False,
+                    "last_switched_at": "2026-11-27T20:00:00+00:00",
+                },
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": "00000000-0000-0000-0000-000000000002",
+                    "status": "active",
+                    "is_default": False,
+                    "last_switched_at": "2026-11-27T21:00:00+00:00",
+                },
+            ],
+            "00000000-0000-0000-0000-000000000002",
+        ),
+    ],
+)
+async def test_verified_human_uses_default_or_last_tenant(
+    rsa_keypair, monkeypatch, rows, expected
+):
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(monkeypatch, {"connector-human": rows})
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    result = await middleware._validate(token)
+
+    assert result is not None
+    assert result["tenant_id"] == expected
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_verified_human_with_ambiguous_memberships_is_refused(
+    rsa_keypair, monkeypatch
+):
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "status": "active",
+                    "is_default": False,
+                    "last_switched_at": None,
+                },
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": "00000000-0000-0000-0000-000000000002",
+                    "status": "active",
+                    "is_default": False,
+                    "last_switched_at": None,
+                },
+            ]
+        },
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    assert _json.loads(refused.value.response.body) == {"error": "tenant_ambiguous"}
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_verified_human_with_no_account_gets_onboarding_url(
+    rsa_keypair, monkeypatch
+):
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(monkeypatch, {"connector-human": []})
+    settings = get_settings()
+    settings.CONTACT_OPS_ONBOARDING_URL = "https://contacts.example.com/onboard"
+    token = _human_connector_token(rsa_keypair["private_pem"])
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+        await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    assert _json.loads(refused.value.response.body) == {
+        "error": "no_account",
+        "onboarding_url": "https://contacts.example.com/onboard",
+    }
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_missing_email_uses_matching_oidc_userinfo_subject(
+    rsa_keypair, monkeypatch
+):
+    import respx
+
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "REMOVED": [
+                {
+                    "user_uc_uid": "REMOVED",
+                    "tenant_id": "00000000-0000-0000-0000-000000000001",
+                    "status": "active",
+                    "is_default": False,
+                    "last_switched_at": None,
+                }
+            ]
+        },
+    )
+    token = _human_connector_token(rsa_keypair["private_pem"], email=None)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email": "REMOVED", "email_verified": True}
+        )
+        middleware = JWTValidationMiddleware(app, get_settings())
+        middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+        middleware._jwks_expires = time.time() + 3600
+        result = await middleware._validate(token)
+
+    assert result is not None
+    assert result["tenant_id"] == "00000000-0000-0000-0000-000000000001"
+    assert result["uc_uid"] == "REMOVED"
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_userinfo_subject_mismatch_is_refused(rsa_keypair, monkeypatch):
+    import respx
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(monkeypatch, {"connector-human": []})
+    token = _human_connector_token(rsa_keypair["private_pem"], email=None)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "different-human", "email": "REMOVED", "email_verified": True}
+        )
+        middleware = JWTValidationMiddleware(app, get_settings())
+        middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+        middleware._jwks_expires = time.time() + 3600
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_machine_token_without_tenant_keeps_invalid_token_path(
+    rsa_keypair, monkeypatch
+):
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    db = _resolution_backend(monkeypatch, {})
+    token = _human_connector_token(
+        rsa_keypair["private_pem"],
+        sid=None,
+        client_id="contact-ops-machine",
+        azp="contact-ops-machine",
+    )
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    assert await middleware._validate(token) is None
+    assert not any("SELECT user_uc_uid" in sql for sql, _ in db.calls)

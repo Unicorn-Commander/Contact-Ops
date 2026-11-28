@@ -484,10 +484,22 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # not-yet-provisioned user legitimately has no tenant_id yet. uc_uid still
         # resolves from `sub` below, so onboard provisions against the right user.
         if not claims.get("tenant_id") and not allow_missing_tenant:
-            logger.warning(
-                "jwt_missing_tenant_id", sub=claims.get("sub"), iss=claims.get("iss")
-            )
-            return None
+            if self._is_human_uchub_session(claims):
+                await self._resolve_human_tenant(claims, token)
+            else:
+                logger.warning(
+                    "jwt_missing_tenant_id", sub=claims.get("sub"), iss=claims.get("iss")
+                )
+                return None
+
+            # A resolver refusal is returned above; this guard preserves the
+            # old fail-closed behavior if a future resolver implementation ever
+            # returns without setting a tenant.
+            if not claims.get("tenant_id"):
+                logger.warning(
+                    "jwt_missing_tenant_id", sub=claims.get("sub"), iss=claims.get("iss")
+                )
+                return None
 
         # 4b. azp/client_id allow-list (design §5): only sanctioned Keycloak
         # clients may present a tenant_id claim, so a rogue uchub client cannot
@@ -595,6 +607,136 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 _append_effective_human_role(claims, membership_role)
 
         return claims
+
+    def _is_human_uchub_session(self, claims: dict[str, Any]) -> bool:
+        """Return true only for a signed-in Keycloak person session.
+
+        Connector access tokens have a session marker. Client-credentials,
+        token-exchange (``act``), and other machine credentials do not enter the
+        local-user tenant resolver; their missing-tenant behavior stays the
+        existing 401 path.
+        """
+        return bool(
+            claims.get("iss") == self.settings.KEYCLOAK_ISSUER
+            and claims.get("typ") == BEARER_TYP
+            and claims.get("sub")
+            and (claims.get("sid") or claims.get("session_state"))
+            and not claims.get("act")
+            and not claims.get("client_id")
+            and not claims.get("clientId")
+        )
+
+    async def _resolve_human_tenant(
+        self, claims: dict[str, Any], token: str
+    ) -> None:
+        """Resolve a verified human's workspace without trusting token input.
+
+        Contact-Ops' local user key is the membership's ``user_uc_uid``. The
+        subject is tried first; the normalized verified email is the legacy
+        identity fallback when a subject has no local membership. Both reads
+        are self-scoped by ``app.uc_uid`` before the membership query runs.
+        """
+        subject = str(claims.get("sub") or "")
+        rows = await self._load_local_memberships(subject)
+        identity = subject
+        if not rows:
+            email = await self._verified_email(claims, token)
+            if email:
+                rows = await self._load_local_memberships(email)
+                identity = email
+
+        active_rows = [row for row in rows if str(row.get("status") or "") == "active"]
+        if not active_rows:
+            raise _RequestRefusedError(
+                _no_account(
+                    self.settings.CONTACT_OPS_ONBOARDING_URL
+                    or self.settings.FRONTEND_URL
+                )
+            )
+
+        tenant_id = _select_human_tenant(active_rows)
+        if tenant_id is None:
+            raise _RequestRefusedError(_tenant_ambiguous())
+
+        # Keep the local identity used by membership gates and RLS. For the
+        # normal subject path this is exactly the verified sub; the fallback is
+        # only used when the local membership was stored under the verified
+        # email identity.
+        claims["uc_uid"] = identity
+        claims["tenant_id"] = tenant_id
+        logger.info(
+            "jwt_tenant_resolved_without_claim",
+            uc_uid=identity,
+            tenant_id=tenant_id,
+            resolution="subject" if identity == subject else "verified_email",
+        )
+
+    async def _load_local_memberships(self, identity: str) -> list[dict[str, Any]]:
+        """Read one local identity's membership rows under its own RLS scope."""
+        if not identity:
+            return []
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, "", identity, self.settings)
+                result = await db.execute(
+                    text(
+                        """
+                        SELECT user_uc_uid, tenant_id::text AS tenant_id,
+                               status, is_default, last_switched_at
+                        FROM user_tenant_membership
+                        WHERE user_uc_uid = :u
+                        """
+                    ),
+                    {"u": identity},
+                )
+                return [dict(row) for row in result.mappings().all()]
+        except Exception as exc:
+            logger.warning(
+                "human_tenant_lookup_failed",
+                identity_kind="subject_or_email",
+                error_type=type(exc).__name__,
+            )
+            raise _RequestRefusedError(_membership_unavailable()) from exc
+
+    async def _verified_email(
+        self, claims: dict[str, Any], token: str
+    ) -> str | None:
+        """Return an issuer-verified email, fetching OIDC userinfo if needed."""
+        email = claims.get("email")
+        if email:
+            if claims.get("email_verified") is True:
+                return str(email).strip().lower() or None
+            return None
+
+        userinfo_url = (
+            f"{str(claims.get('iss') or '').rstrip('/')}/"
+            "protocol/openid-connect/userinfo"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    userinfo_url, headers={"Authorization": f"Bearer {token}"}
+                )
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "oidc_userinfo_lookup_failed", error_type=type(exc).__name__
+            )
+            return None
+        if response.status_code != 200:
+            logger.warning("oidc_userinfo_lookup_failed", status=response.status_code)
+            return None
+        try:
+            userinfo = response.json()
+        except ValueError:
+            logger.warning("oidc_userinfo_lookup_failed", error_type="invalid_json")
+            return None
+        if userinfo.get("sub") != claims.get("sub"):
+            logger.warning("oidc_userinfo_subject_mismatch")
+            raise _RequestRefusedError(_forbidden("userinfo subject mismatch"))
+        if userinfo.get("email_verified") is not True:
+            return None
+        email = str(userinfo.get("email") or "").strip().lower()
+        return email or None
 
     def _org_claim_token_kind(self, claims: dict[str, Any]) -> str:
         """Classify an accepted Keycloak token for the org-claim check (R2-3).
@@ -1636,9 +1778,49 @@ def _role_from_scopes(scopes: list[Any]) -> str:
     return "CLIENT"
 
 
+def _select_human_tenant(rows: list[dict[str, Any]]) -> str | None:
+    """Choose one active tenant, honoring default then last-switched state."""
+    tenant_ids = [str(row["tenant_id"]) for row in rows if row.get("tenant_id")]
+    if len(set(tenant_ids)) == 1:
+        return tenant_ids[0]
+
+    defaults = [row for row in rows if bool(row.get("is_default"))]
+    if len(defaults) == 1:
+        return str(defaults[0]["tenant_id"])
+    if len(defaults) > 1:
+        return None
+
+    switched = [row for row in rows if row.get("last_switched_at") is not None]
+    if not switched:
+        return None
+    latest = max(row["last_switched_at"] for row in switched)
+    latest_rows = [row for row in switched if row["last_switched_at"] == latest]
+    if len(latest_rows) != 1:
+        return None
+    return str(latest_rows[0]["tenant_id"])
+
+
 def _forbidden(reason: str) -> Response:
     return Response(
         content=json.dumps({"error": "forbidden", "detail": reason}).encode(),
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
+
+
+def _tenant_ambiguous() -> Response:
+    return Response(
+        content=b'{"error":"tenant_ambiguous"}',
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
+
+
+def _no_account(onboarding_url: str) -> Response:
+    return Response(
+        content=json.dumps(
+            {"error": "no_account", "onboarding_url": onboarding_url}
+        ).encode(),
         status_code=status.HTTP_403_FORBIDDEN,
         media_type="application/json",
     )
