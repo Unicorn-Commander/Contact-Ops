@@ -1825,3 +1825,81 @@ async def test_resolved_email_identity_kept_through_dispatch(
     # which has no local membership row).
     assert await jwt_validation._user_is_active_member(db, email_identity, TENANT_A) is True
     assert await jwt_validation._user_is_active_member(db, "connector-human", TENANT_A) is False
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_forged_resolved_by_email_claim_overrides_sub_pin(rsa_keypair, monkeypatch):
+    """R4-F1: a forged ``_resolved_by_email`` token claim must NOT steer the
+    uc_uid pin.
+
+    A token that carries ``tenant_id=B, uc_uid="victim-sub"`` and
+    ``_resolved_by_email: true`` never touches the resolver (it has a
+    tenant_id). Before the fix, the pin in step 5 read the flag from the
+    decoded claims, so every downstream gate (role read, membership gate,
+    RLS app.uc_uid, audit) keyed on the attacker-chosen uc_uid. The pin must
+    be driven by the resolver's return value alone, so uc_uid is always the
+    verified sub unless the resolver itself resolved an email identity."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    # The resolver is installed but must never run: the token has a tenant_id.
+    db = _resolution_backend(monkeypatch, {})
+    settings = get_settings()
+    settings.MEMBERSHIP_GATE_ENFORCED = False
+    token = _human_connector_token(
+        rsa_keypair["private_pem"],
+        tenant_id=TENANT_B,
+        uc_uid="victim-sub",
+        **{"_resolved_by_email": True},
+    )
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    result = await middleware._validate(token)
+
+    assert result is not None
+    # The pin to sub is unconditional here: the forged claim is ignored.
+    assert result["uc_uid"] == "connector-human"
+    assert result["tenant_id"] == TENANT_B
+    # The forged flag never leaked into the claims the downstream stack reads.
+    assert "_resolved_by_email" not in result
+    # The resolver never ran for a tenant-bearing token.
+    assert not any(_is_membership_select(sql) for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_forged_uc_uid_claim_alone_does_not_rekey(rsa_keypair, monkeypatch):
+    """R4-F1: a tenant-less token with a forged uc_uid claim (no resolver
+    resolution, no memberships) must be refused, and a forged
+    ``_resolved_by_email`` must not turn the refusal into an admission under
+    the forged identity."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    # No rows anywhere: the resolver refuses no_account (userinfo returns no
+    # email). The forged claims must not change the refusal or the identity.
+    import respx
+
+    _resolution_backend(monkeypatch, {})
+    settings = get_settings()
+    settings.MEMBERSHIP_GATE_ENFORCED = True
+    token = _human_connector_token(
+        rsa_keypair["private_pem"],
+        uc_uid="victim-sub",
+        **{"_resolved_by_email": True},
+    )
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email_verified": False}
+        )
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
+
+    assert refused.value.response.status_code == 403
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "no_account"

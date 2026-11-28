@@ -507,10 +507,19 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # narrowly by dispatch() for POST /api/auth/onboard), because a
         # not-yet-provisioned user legitimately has no tenant_id yet. uc_uid still
         # resolves from `sub` below, so onboard provisions against the right user.
+        #
+        # R4-F1: a token can carry ANY claim name in its payload, so resolver
+        # state is NEVER kept in the decoded claims dict. The resolver returns
+        # the identity it resolved (local ``resolved_identity`` below), and the
+        # uc_uid pin in step 5 reads that local, not the token. A forged
+        # ``_resolved_by_email`` claim is stripped right after decode so it
+        # cannot influence anything below.
+        resolved_identity: str | None = None
+        claims.pop("_resolved_by_email", None)
         tenant_was_resolved = False
         if not claims.get("tenant_id") and not allow_missing_tenant:
             if self._is_human_uchub_session(claims):
-                await self._resolve_human_tenant(claims, token)
+                resolved_identity = await self._resolve_human_tenant(claims, token)
                 tenant_was_resolved = True
             else:
                 logger.warning(
@@ -570,12 +579,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # One exception: when the resolver fell back to the verified-email
         # identity (F1), the membership key is that email, not sub. The pin to
         # sub must NOT overwrite it, or every downstream gate (org claim, role
-        # read, membership gate, RLS) re-keys on sub and 403s the user. A stray
-        # uc_uid token claim is still ignored: only a resolver-established email
-        # identity (claims["_resolved_by_email"], set solely by
-        # _resolve_human_tenant) is preserved.
+        # read, membership gate, RLS) re-keys on sub and 403s the user. The
+        # exception is driven by ``resolved_identity`` (set ONLY by the resolver
+        # call in step 4, R4-F1) -- never by a token claim, which a Keycloak
+        # mapper or user attribute must not be able to choose. A stray uc_uid
+        # token claim is still ignored.
         sub = claims.get("sub")
-        resolved_identity = claims.get("_resolved_by_email") and claims.get("uc_uid")
         claimed_uc_uid = claims.get("uc_uid") if not resolved_identity else None
         if claimed_uc_uid and claimed_uc_uid != sub:
             logger.error(
@@ -677,28 +686,26 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
 
     async def _resolve_human_tenant(
         self, claims: dict[str, Any], token: str
-    ) -> None:
+    ) -> str:
         """Resolve a verified human's workspace without trusting token input.
 
         Contact-Ops' local user key is the membership's ``user_uc_uid``. The
         subject is tried first; the normalized verified email is the legacy
-        identity fallback when a subject has no local membership. Both reads
-        are self-scoped by ``app.uc_uid`` before the membership query runs.
+        identity fallback when a subject has NO local membership row at all.
+        Both reads are self-scoped by ``app.uc_uid`` before the membership query
+        runs.
 
-        When the email fallback resolves the tenant, ``claims["uc_uid"]`` is set
-        to that verified email -- the membership key -- and ``claims["_resolved_by_email"]``
-        is stamped so step 5 (the uc_uid=sub pin) does NOT overwrite it. A stray
-        ``uc_uid`` token claim is still ignored (see step 5); only a resolver-
-        established email identity is preserved.
+        Returns the identity the tenant was resolved from (the subject, or the
+        verified email on the fallback path). Step 5 (the uc_uid=sub pin) reads
+        that return value -- the resolver's result is kept OUT of the token
+        claims namespace (R4-F1), so no token claim can steer the pin.
         """
         subject = str(claims.get("sub") or "")
         # F7: serve a recent resolution from the short-TTL cache. The cache key
         # is the verified sub (the resolver's stable input); a hit re-stamps the
-        # same identity / tenant / resolution the resolver would have derived,
-        # and skips the two membership reads. The cache stores the (possibly
-        # email) identity, NOT the raw email: it is reused as the membership key
-        # and, for the verified-email fallback, step 5 restores it via
-        # _resolved_by_email.
+        # same identity / tenant the resolver would have derived, and skips the
+        # two membership reads. The cache stores the (possibly email) identity,
+        # which is reused as the membership key and returned to step 5.
         now = time.monotonic()
         if self._resolution_cache_ttl > 0:
             cached = self._resolution_cache.get(subject)
@@ -707,23 +714,24 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 if now < expires_at:
                     claims["uc_uid"] = cached_identity
                     claims["tenant_id"] = cached_tenant
-                    if cached_resolution == "verified_email":
-                        claims["_resolved_by_email"] = True
                     logger.debug(
                         "jwt_tenant_resolution_cache_hit",
                         resolution=cached_resolution,
                         tenant_id=cached_tenant,
                     )
-                    return
+                    return cached_identity
         rows = await self._load_local_memberships(subject)
         identity = subject
         active_rows = _active_membership_rows(rows)
         if not active_rows and rows:
-            # A row exists under the subject but none is active: the account
-            # is gone (revoked, ended, suspended). It must not fall through
-            # to the legacy email identity -- that is a different account --
-            # and must not be sent to onboarding to mint a second one.
-            raise _RequestRefusedError(_no_account(self._onboarding_url()))
+            # R4-A: a row exists under the subject but none is active: the
+            # membership is gone (removed, revoked, suspended, or ended_claim)
+            # or the only rows sit in a suspended / archived workspace. This
+            # is NOT a new user: it must not fall through to the legacy email
+            # identity (a different account) and it must not be sent to
+            # onboarding, where POST /api/auth/onboard would provision a fresh
+            # personal workspace for the removed account.
+            raise _RequestRefusedError(_membership_inactive())
         if not active_rows:
             # No row at all under the subject. A legacy account may still
             # carry memberships stored under its verified email; look there
@@ -743,6 +751,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 rows = await self._load_local_memberships(email)
                 identity = email
                 active_rows = _active_membership_rows(rows)
+                if not active_rows and rows:
+                    # R4-A: a row exists under the verified email but none is
+                    # active: that legacy account is gone too. Same refusal as
+                    # the subject case -- never no_account (onboarding would
+                    # mint a second workspace for it).
+                    raise _RequestRefusedError(_membership_inactive())
 
         if not active_rows:
             raise _RequestRefusedError(_no_account(self._onboarding_url()))
@@ -758,13 +772,6 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         claims["uc_uid"] = identity
         claims["tenant_id"] = tenant_id
         resolution = "subject" if identity == subject else "verified_email"
-        if resolution == "verified_email":
-            # Tell step 5 (the uc_uid=sub pin) NOT to overwrite the email
-            # identity: it is the membership key every downstream gate (org
-            # claim, role read, membership gate, RLS) must key on. A stray
-            # uc_uid token claim is still ignored -- this flag is only set here,
-            # by the resolver, after the verified-email membership read.
-            claims["_resolved_by_email"] = True
         # F7: log the resolution (a non-sensitive fact) -- NOT the raw email.
         # The email is personal data (and, under the verified-email fallback,
         # the identity is the email); logging it verbatim leaks it into every
@@ -787,6 +794,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 tenant_id,
                 resolution,
             )
+        return identity
 
     # The resolver's membership read (F4/F5): kept as a module constant so the
     # test can pin the exact SQL (parameterized, never f-string) and the RLS
@@ -1974,6 +1982,27 @@ def _no_account(onboarding_url: str) -> Response:
     return Response(
         content=json.dumps(
             {"error": "no_account", "onboarding_url": onboarding_url}
+        ).encode(),
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
+
+
+def _membership_inactive() -> Response:
+    """403 when a membership row exists for the identity but none is active.
+
+    Removed / revoked / suspended / ended_claim rows (or active rows only in a
+    suspended / archived workspace) mean the account's access has ended. This
+    is NOT ``no_account``: there is no onboarding_url, and the answer must
+    never route the user to POST /api/auth/onboard, where it would provision a
+    fresh personal workspace for the removed account (R4-A).
+    """
+    return Response(
+        content=json.dumps(
+            {
+                "error": "membership_inactive",
+                "detail": "no active membership for this user",
+            }
         ).encode(),
         status_code=status.HTTP_403_FORBIDDEN,
         media_type="application/json",
