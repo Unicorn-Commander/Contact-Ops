@@ -496,9 +496,11 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # narrowly by dispatch() for POST /api/auth/onboard), because a
         # not-yet-provisioned user legitimately has no tenant_id yet. uc_uid still
         # resolves from `sub` below, so onboard provisions against the right user.
+        tenant_was_resolved = False
         if not claims.get("tenant_id") and not allow_missing_tenant:
             if self._is_human_uchub_session(claims):
                 await self._resolve_human_tenant(claims, token)
+                tenant_was_resolved = True
             else:
                 logger.warning(
                     "jwt_missing_tenant_id", sub=claims.get("sub"), iss=claims.get("iss")
@@ -515,12 +517,19 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 return None
 
         # 4b. azp/client_id allow-list (design §5): only sanctioned Keycloak
-        # clients may present a tenant_id claim, so a rogue uchub client cannot
+        # clients may PRESENT a tenant_id claim, so a rogue uchub client cannot
         # forge a workspace binding. Brigade/PAT use separate validation paths.
         # Warn-only until TENANT_CLAIM_AZP_ENFORCE is set, so real azp values can
         # be observed in logs before any hard rejection.
+        #
+        # F6: when the tenant was SERVER-RESOLVED from the identity's membership
+        # (no tenant_id in the token), the binding was derived by the resolver,
+        # not forged by the client, so the azp allow-list does not apply. The
+        # allow-list guards against a client CLAIMING a workspace; a resolved
+        # tenant is not a client claim. The membership read (RLS-scoped to the
+        # identity) and the membership gate are the real security boundary here.
         allowed_azp = self.settings.TENANT_CLAIM_ALLOWED_AZP
-        if allowed_azp:
+        if allowed_azp and not tenant_was_resolved:
             azp = claims.get("azp") or claims.get("client_id")
             if azp not in allowed_azp:
                 if self.settings.TENANT_CLAIM_AZP_ENFORCE:

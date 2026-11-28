@@ -1455,6 +1455,70 @@ async def test_cross_tenant_probe_is_refused(rsa_keypair, monkeypatch):
 
 
 @pytest.mark.asyncio(loop_scope="function")
+async def test_server_resolved_tenant_skips_azp_allow_list(rsa_keypair, monkeypatch):
+    """F6: the azp allow-list guards against a client FORGING a workspace binding
+    (presenting a tenant_id claim). When the tenant is SERVER-RESOLVED from the
+    identity's membership (no tenant_id in the token), the binding was derived
+    by the resolver, not claimed by the client, so the allow-list does not apply.
+    A token whose azp is NOT in the allow-list must therefore still be admitted
+    when the tenant is resolved; the same azp IS rejected when the tenant is
+    presented via the claim (the allow-list still guards that path)."""
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    settings = get_settings()
+    # A strict allow-list that does NOT include the connector's azp. With
+    # enforcement on, a token presenting a tenant_id via a non-listed azp is
+    # rejected; a resolved tenant is not subject to the check.
+    allowed_azp = ["contact-ops-app", "contact-ops-switch", "contact-ops-mcp"]
+    monkeypatch.setattr(settings, "TENANT_CLAIM_ALLOWED_AZP", allowed_azp, raising=False)
+    monkeypatch.setattr(settings, "TENANT_CLAIM_AZP_ENFORCE", True, raising=False)
+
+    _resolution_backend(
+        monkeypatch,
+        {
+            "connector-human": [
+                {
+                    "user_uc_uid": "connector-human",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        },
+    )
+
+    # A client id that is NOT in the allow-list. The token carries NO tenant_id,
+    # so the resolver runs and picks TENANT_A from membership. F6: admitted.
+    rogue_azp_token = _human_connector_token(
+        rsa_keypair["private_pem"], azp="rogue-uchub-client"
+    )
+    middleware = JWTValidationMiddleware(app, settings)
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    result = await middleware._validate(rogue_azp_token)
+    assert result is not None, (
+        "F6: a server-resolved tenant must not be gated by the azp allow-list"
+    )
+    assert result["tenant_id"] == TENANT_A
+
+    # The SAME rogue azp, but with a tenant_id CLAIM: the allow-list guards the
+    # forged-binding path, so this is rejected (_validate returns None) with
+    # enforce on. This proves the allow-list still applies when a client
+    # PRESENTS a tenant_id -- F6 only exempts the resolver-derived case.
+    claim_token = _human_connector_token(
+        rsa_keypair["private_pem"], azp="rogue-uchub-client", tenant_id=TENANT_B
+    )
+    result_claims = await middleware._validate(claim_token)
+    assert result_claims is None, (
+        "the azp allow-list must still reject a client presenting a tenant_id "
+        "claim with a non-listed azp (F6 only exempts the server-resolved case)"
+    )
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_resolved_human_tenant_passes_dispatch_end_to_end(rsa_keypair, monkeypatch):
     """Full dispatch() on /mcp with a verified tenant-less connector token and
     a single active membership: the request is admitted with tenant A, while a
