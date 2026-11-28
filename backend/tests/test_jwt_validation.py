@@ -25,6 +25,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -845,6 +846,8 @@ async def test_verified_human_token_with_tenant_claim_is_unchanged(rsa_keypair, 
 async def test_verified_human_with_no_account_gets_onboarding_url(
     rsa_keypair, monkeypatch
 ):
+    import respx
+
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
@@ -858,8 +861,15 @@ async def test_verified_human_with_no_account_gets_onboarding_url(
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
 
-    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
-        await middleware._validate(token)
+    # F2: the email fallback consults userinfo. A SUCCESSFUL read that yields
+    # no email (email_verified false, no email) is the only path to no_account;
+    # a userinfo OUTAGE would be 503. Mock a successful, email-less read.
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email_verified": False}
+        )
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
 
     assert refused.value.response.status_code == 403
     assert _json.loads(refused.value.response.body) == {
@@ -874,6 +884,8 @@ async def test_verified_human_with_no_account_defaults_to_frontend_url(
 ):
     """With CONTACT_OPS_ONBOARDING_URL unset, the onboarding_url is the public
     app URL (FRONTEND_URL), so the refusal is actionable by default."""
+    import respx
+
     from contact_ops.middleware import jwt_validation
     from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
 
@@ -886,8 +898,13 @@ async def test_verified_human_with_no_account_defaults_to_frontend_url(
     middleware._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware._jwks_expires = time.time() + 3600
 
-    with pytest.raises(jwt_validation._RequestRefusedError) as refused:
-        await middleware._validate(token)
+    # F2: successful userinfo read with no email -> no_account (not 503).
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email_verified": False}
+        )
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
 
     assert refused.value.response.status_code == 403
     assert _json.loads(refused.value.response.body) == {
@@ -1072,6 +1089,49 @@ async def test_userinfo_subject_mismatch_is_refused(rsa_keypair, monkeypatch):
 
 
 @pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.parametrize("respond", [
+    "transport_error",   # httpx.HTTPError (endpoint unreachable)
+    "http_500",          # non-200 response
+    "invalid_json",      # 200 but body is not JSON
+])
+async def test_userinfo_outage_refuses_with_503_not_no_account(
+    rsa_keypair, monkeypatch, respond
+):
+    """F2: a verified human whose token carries no email resolves through the
+    issuer's userinfo endpoint. When that endpoint FAILS (transport error,
+    non-200, or invalid JSON) the answer must be retryable 503, never
+    no_account -- a transient outage must not send a valid member to
+    onboarding. Only a SUCCESSFUL userinfo read that yields no email may
+    answer no_account."""
+    import respx
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    _resolution_backend(monkeypatch, {"connector-human": []})
+    token = _human_connector_token(rsa_keypair["private_pem"], email=None)
+    userinfo_url = f"{VALID_ISSUER}/protocol/openid-connect/userinfo"
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.get(userinfo_url)
+        if respond == "transport_error":
+            route.side_effect = httpx.ConnectError("connection refused")
+        elif respond == "http_500":
+            route.respond(status_code=500)
+        else:  # invalid_json
+            route.respond(status_code=200, content=b"not-json",
+                          headers={"content-type": "application/json"})
+        middleware = JWTValidationMiddleware(app, get_settings())
+        middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+        middleware._jwks_expires = time.time() + 3600
+        with pytest.raises(jwt_validation._RequestRefusedError) as refused:
+            await middleware._validate(token)
+
+    assert refused.value.response.status_code == 503
+    body = _json.loads(refused.value.response.body)
+    assert body["error"] == "unavailable"
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_service_account_token_without_tenant_keeps_invalid_path(
     rsa_keypair, monkeypatch
 ):
@@ -1242,7 +1302,15 @@ async def test_resolved_human_tenant_passes_dispatch_end_to_end(rsa_keypair, mon
     middleware2._jwks = _jwks_response(rsa_keypair["jwk"])
     middleware2._jwks_expires = time.time() + 3600
     request2 = _build("/mcp", _human_connector_token(rsa_keypair["private_pem"]))
-    resp2 = await middleware2.dispatch(request2, _call_next)
+    # F2: the email fallback consults userinfo; a SUCCESSFUL read with no
+    # email (not an outage) is the only path to no_account.
+    import respx
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{VALID_ISSUER}/protocol/openid-connect/userinfo").respond(
+            json={"sub": "connector-human", "email_verified": False}
+        )
+        resp2 = await middleware2.dispatch(request2, _call_next)
 
     assert resp2.status_code == 403
     body2 = _json.loads(resp2.body)

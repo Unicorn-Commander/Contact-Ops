@@ -74,6 +74,19 @@ class _RequestRefusedError(Exception):
         super().__init__("request refused")
         self.response = response
 
+
+class _UserinfoUnavailableError(Exception):
+    """The OIDC userinfo lookup could not be completed (transport / HTTP / JSON).
+
+    A verified human whose token carries no email must be resolved through the
+    issuer's userinfo endpoint. When that endpoint is unreachable, errors, or
+    returns invalid JSON, the lookup FAILED -- it is not the same as "the user
+    has no account". Refusing with ``no_account`` (403) on a transient userinfo
+    outage would send a valid member to onboarding; the answer must be retryable
+    503. Only a SUCCESSFUL userinfo read that yields no email may refuse with
+    ``no_account`` (F2).
+    """
+
 _HUMAN_ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
     "admin": "ADMIN",
@@ -673,7 +686,16 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             # carry memberships stored under its verified email; look there
             # before refusing, so an existing account is never sent to
             # onboarding.
-            email = await self._verified_email(claims, token)
+            #
+            # F2: the email fallback consults the issuer's userinfo endpoint.
+            # A FAILED consultation (outage, non-200, bad JSON) is a transient
+            # infrastructure problem: answer retryable 503, never no_account.
+            # Only a SUCCESSFUL userinfo read that yields no email may fall
+            # through to no_account below.
+            try:
+                email = await self._verified_email(claims, token)
+            except _UserinfoUnavailableError as exc:
+                raise _RequestRefusedError(_membership_unavailable()) from exc
             if email:
                 rows = await self._load_local_memberships(email)
                 identity = email
@@ -737,7 +759,14 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
     async def _verified_email(
         self, claims: dict[str, Any], token: str
     ) -> str | None:
-        """Return an issuer-verified email, fetching OIDC userinfo if needed."""
+        """Return an issuer-verified email, fetching OIDC userinfo if needed.
+
+        Raises :class:`_UserinfoUnavailableError` when the userinfo endpoint
+        could not be consulted (transport error, non-200, or invalid JSON). The
+        caller answers 503 (retryable) for that -- a failed lookup is NOT "no
+        account". A successful read that yields no verified email returns None,
+        which the caller answers ``no_account`` (F2).
+        """
         email = claims.get("email")
         if email:
             if claims.get("email_verified") is True:
@@ -757,15 +786,15 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning(
                 "oidc_userinfo_lookup_failed", error_type=type(exc).__name__
             )
-            return None
+            raise _UserinfoUnavailableError() from exc
         if response.status_code != 200:
             logger.warning("oidc_userinfo_lookup_failed", status=response.status_code)
-            return None
+            raise _UserinfoUnavailableError()
         try:
             userinfo = response.json()
-        except ValueError:
+        except ValueError as exc:
             logger.warning("oidc_userinfo_lookup_failed", error_type="invalid_json")
-            return None
+            raise _UserinfoUnavailableError() from exc
         if userinfo.get("sub") != claims.get("sub"):
             logger.warning("oidc_userinfo_subject_mismatch")
             raise _RequestRefusedError(_forbidden("userinfo subject mismatch"))
