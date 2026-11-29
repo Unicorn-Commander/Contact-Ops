@@ -576,7 +576,8 @@ async def _purge_external_best_effort(
             person_id=person_id,
             error=str(exc),
         )
-        out["qdrant"] = {"error": str(exc)}
+        # ERR-CNT-2: fixed answer; raw detail (may carry internal hostnames) in the log.
+        out["qdrant"] = {"error": "external_purge_failed"}
 
     # --- Garage objects (per-tenant photo / voice buckets) -------------------
     try:
@@ -604,7 +605,8 @@ async def _purge_external_best_effort(
             person_id=person_id,
             error=str(exc),
         )
-        out["garage"] = {"error": str(exc)}
+        # ERR-CNT-2: fixed answer; raw detail (may carry internal hostnames) in the log.
+        out["garage"] = {"error": "external_purge_failed"}
 
     # --- FalkorDB graph node -------------------------------------------------
     try:
@@ -639,7 +641,8 @@ async def _purge_external_best_effort(
             person_id=person_id,
             error=str(exc),
         )
-        out["falkordb"] = {"error": str(exc)}
+        # ERR-CNT-2: fixed answer; raw detail (may carry internal hostnames) in the log.
+        out["falkordb"] = {"error": "external_purge_failed"}
 
     return out
 

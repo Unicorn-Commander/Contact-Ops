@@ -1301,7 +1301,9 @@ async def _purge_tenant_external_best_effort(
         out["garage"] = await delete_tenant_buckets(tenant_slug=slug)
     except Exception as exc:  # noqa: BLE001
         logger.warning("offboard.garage_failed", slug=slug, error=str(exc))
-        out["garage"] = {"error": str(exc)}
+        # ERR-CNT-2: never echo the raw exception (may carry internal hostnames)
+        # to the caller. The store name is the dict key; the detail is in the log.
+        out["garage"] = {"error": "external_purge_failed"}
 
     # --- FalkorDB: drop the whole tenant graph -------------------------------
     if graph_name:
@@ -1320,7 +1322,8 @@ async def _purge_tenant_external_best_effort(
             logger.warning(
                 "offboard.falkordb_failed", graph=graph_name, error=str(exc)
             )
-            out["falkordb"] = {"error": str(exc)}
+            # ERR-CNT-2: fixed answer, raw detail (with the graph host) in the log.
+            out["falkordb"] = {"error": "external_purge_failed"}
 
     return out
 
