@@ -295,10 +295,16 @@ async def apply_vcard_text_to_db(
         await session.flush()
     elif person.canonical_owner_tenant_id != principal_tenant_id:
         # HIPAA fence — never cross-tenant-merge via CardDAV PUT.
-        raise CrossTenantWriteRefused(
-            f"person {person.id} is owned by tenant "
-            f"{person.canonical_owner_tenant_id}, not {principal_tenant_id}"
+        # ERR-CNT-4: the caller-facing message must NOT carry the other tenant's
+        # person id or owner tenant id (cross-tenant existence leak). Those ids
+        # go to the log only; the router maps this to a fixed 403 body.
+        logger.warning(
+            "carddav.cross_tenant_write_refused",
+            person_id=str(person.id),
+            owner_tenant_id=str(person.canonical_owner_tenant_id),
+            principal_tenant_id=str(principal_tenant_id),
         )
+        raise CrossTenantWriteRefused("vCard UID is owned by another tenant")
 
     _apply_canonical_scalars(person, canonical)
     await _sync_emails(session, person.id, canonical.emails)
