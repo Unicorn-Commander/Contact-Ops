@@ -366,6 +366,72 @@ def test_no_token_returns_401_not_anonymous():
 
 
 @pytest.mark.asyncio(loop_scope="function")
+async def test_token_without_typ_claim_is_401_with_zero_membership_reads(
+    rsa_keypair, monkeypatch
+):
+    """CNT-R8-FU-A: a verified human session that OMITS the typ claim is
+    refused 401 by the human-session check (_is_human_uchub_session, the
+    ``typ != BEARER_TYP`` half of its first predicate line) BEFORE the
+    resolver's step-4 tenant read: ZERO membership reads. Without the check
+    the resolver would run (and a membership holder would be admitted) --
+    that regression is exactly what this test pins."""
+    import respx
+
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    # One ACTIVE membership: if the typ check were removed, this token would
+    # resolve tenant A and be admitted (200). The assertion that the answer is
+    # 401 with zero membership reads proves the refusal happens BEFORE any
+    # resolver read.
+    db = _resolution_backend(
+        monkeypatch,
+        {
+            "no-typ-user": [
+                {
+                    "user_uc_uid": "no-typ-user",
+                    "tenant_id": TENANT_A,
+                    "status": "active",
+                    "is_default": True,
+                    "added_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        },
+    )
+
+    now = int(time.time())
+    claims = {
+        "sub": "no-typ-user",
+        "iss": VALID_ISSUER,
+        "aud": VALID_AUD,
+        "azp": "contact-ops-mcp",
+        "sid": "fictional-session",
+        "iat": now - 60,
+        "exp": now + 300,
+        "nbf": now - 60,
+    }
+    token = _make_token(claims, rsa_keypair["private_pem"])
+    # Guard the test's own premise: the token really has no typ claim.
+    decoded = _json.loads(
+        base64.urlsafe_b64decode(
+            token.split(".")[1] + "=" * (-len(token.split(".")[1]) % 4)
+        )
+    )
+    assert "typ" not in decoded
+
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    with respx.mock(assert_all_called=False) as mock:
+        _mock_jwks(mock, rsa_keypair["jwk"])
+        resp = _mcp_post(token)
+
+    assert resp.status_code == 401
+    assert not any(_is_membership_select(sql) for sql, _ in db.calls)
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_kc_uc_uid_pinned_to_sub_ignores_divergent_claim(rsa_keypair):
     """A KC token whose uc_uid claim differs from sub resolves uc_uid to sub.
 
