@@ -13,6 +13,10 @@ from contact_ops.mcp.registry import list_tools
 logger = structlog.get_logger(__name__)
 
 _last_successful_registration_at: str | None = None
+_last_attempt_at: str | None = None
+_attempt_count: int = 0
+# Raw Brigade response body + last exception text are kept process-local for
+# the log only; they are NEVER returned to tool callers (ERR-CNT-1).
 _last_response: dict[str, Any] | None = None
 _last_error: str | None = None
 
@@ -113,6 +117,9 @@ async def register_with_brigade(settings: Settings | None = None) -> None:
         logger.warning("brigade_registration_skipped", reason="BRIGADE_SERVICE_TOKEN unset")
         return
     global _last_error, _last_response, _last_successful_registration_at
+    global _last_attempt_at, _attempt_count
+    _attempt_count += 1
+    _last_attempt_at = datetime.now(UTC).isoformat()
     try:
         async with httpx.AsyncClient(timeout=5) as client:
             response = await client.post(
@@ -127,14 +134,33 @@ async def register_with_brigade(settings: Settings | None = None) -> None:
                 _last_response = {"status_code": response.status_code, "text": response.text[:500]}
             _last_successful_registration_at = datetime.now(UTC).isoformat()
             _last_error = None
+            # Raw body stays in the log only (ERR-CNT-1): never returned to callers.
+            logger.info("brigade_registration_ok", response=_last_response)
     except httpx.HTTPError as exc:
         _last_error = str(exc)
         logger.warning("brigade_registration_failed", error=str(exc))
 
 
 def registration_status() -> dict[str, Any]:
+    """Answer-shaped registration state (ERR-CNT-1).
+
+    Returns only a fixed status word, the timestamps and the attempt count. The
+    raw Brigade body (``_last_response``) and the last exception text
+    (``_last_error``) stay process-local and are written to the log by
+    ``register_with_brigade``; they are deliberately NOT surfaced here so any
+    CLIENT-role caller cannot read Brigade internals or internal hostnames.
+    """
+    if not get_settings().BRIGADE_SERVICE_TOKEN:
+        status = "not_configured"
+    elif _last_successful_registration_at is not None:
+        status = "registered"
+    elif _last_error is not None:
+        status = "failed"
+    else:
+        status = "pending"
     return {
+        "status": status,
         "last_successful_registration_at": _last_successful_registration_at,
-        "last_response": _last_response,
-        "last_error": _last_error,
+        "last_attempt_at": _last_attempt_at,
+        "attempt_count": _attempt_count,
     }

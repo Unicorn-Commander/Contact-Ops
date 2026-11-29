@@ -35,9 +35,13 @@ class GetBrigadeRegistrationStatusInput(BaseModel):
 
 
 class GetBrigadeRegistrationStatusOutput(ToolOutput):
+    # ERR-CNT-1: the raw Brigade body (last_response) and the last exception
+    # text (last_error) were dropped from this model. They stay in the log only.
+    # Callers get a fixed status word, the timestamps and the attempt count.
+    status: str
     last_successful_registration_at: str | None
-    last_response: dict[str, Any] | None
-    last_error: str | None
+    last_attempt_at: str | None
+    attempt_count: int
 
 
 async def run_dedup_agent_now(ctx: MCPContext, req: RunDedupAgentNowInput) -> AgentRunOutput:
