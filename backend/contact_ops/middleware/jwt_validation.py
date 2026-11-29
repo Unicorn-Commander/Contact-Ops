@@ -35,7 +35,7 @@ from contact_ops.core.database import (
 )
 from contact_ops.core.ops_center import ops_center_membership_role, token_issued_at
 from contact_ops.oauth_discovery import mcp_unauthorized_response
-from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt
+from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt_async
 from contact_ops.services.control_plane_admission import admit_from_control_plane
 
 logger = structlog.get_logger(__name__)
@@ -1420,7 +1420,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             return None
 
     async def _validate_brigade(self, token: str) -> dict[str, Any] | None:
-        brigade_claims = verify_brigade_jwt(token)
+        brigade_claims = await verify_brigade_jwt_async(token)
         if brigade_claims is None:
             return None
 

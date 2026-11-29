@@ -6,6 +6,7 @@ verified claims. All failures are fail-closed and logged without token content.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from dataclasses import dataclass
@@ -34,7 +35,10 @@ logger = structlog.get_logger(__name__)
 # module's decode path to PyJWT (already a dependency — it does EdDSA) and add a
 # real EdDSA round-trip test; python-jose will not gain EdDSA support.
 ALLOWED_BRIGADE_ALGORITHMS = ["RS256"]
-BRIGADE_JWKS_TTL_SECONDS = 24 * 60 * 60
+# 300 s cache TTL: short enough that a Brigade key rotation is picked up within
+# a few minutes without a kid-miss refresh, long enough to avoid hammering the
+# JWKS endpoint on every request.
+BRIGADE_JWKS_TTL_SECONDS = 300
 BRIGADE_CLOCK_SKEW_SECONDS = 30
 
 
@@ -110,7 +114,7 @@ class BrigadeJWKSCache:
             fetched_any = False
             for issuer, jwks_url in urls.items():
                 try:
-                    with httpx.Client(timeout=10) as client:
+                    with httpx.Client(timeout=5) as client:
                         response = client.get(jwks_url)
                         response.raise_for_status()
                         jwks = cast(dict[str, Any], response.json())
@@ -178,6 +182,19 @@ def prime_brigade_jwks_cache(settings: Settings | None = None) -> None:
 
 def verify_brigade_jwt(token: str) -> dict[str, Any] | None:
     return verify_brigade_jwt_with_reason(token).claims
+
+
+async def verify_brigade_jwt_async(token: str) -> dict[str, Any] | None:
+    """Async entry point for the JWT middleware.
+
+    ``verify_brigade_jwt`` is synchronous and, on a JWKS cache miss, performs a
+    blocking ``httpx.Client`` fetch (up to 5 s per issuer) under a thread lock.
+    Calling it directly from the async middleware would stall the whole event
+    loop for that duration. This wrapper runs the blocking verify on a worker
+    thread so a slow or unreachable Brigade JWKS endpoint cannot block other
+    in-flight requests.
+    """
+    return await asyncio.to_thread(verify_brigade_jwt, token)
 
 
 def verify_brigade_jwt_with_reason(token: str) -> BrigadeJWTVerificationResult:

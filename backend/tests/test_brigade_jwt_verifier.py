@@ -12,7 +12,9 @@ here is RS256, round-tripped through the same library the verifier uses, plus:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import threading
 import time
 from typing import Any
 
@@ -387,3 +389,47 @@ def _b64url(data: bytes) -> str:
 def _b64url_uint(value: int) -> str:
     length = (value.bit_length() + 7) // 8 or 1
     return _b64url(value.to_bytes(length, "big"))
+
+
+async def test_verify_brigade_jwt_async_does_not_block_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F92: the JWKS-backed verify must run off the event loop.
+
+    The sync verify does a blocking httpx fetch on a cache miss. The async
+    wrapper runs it on a worker thread, so a slow Brigade JWKS endpoint cannot
+    stall other in-flight requests. A ticker coroutine must keep turning while
+    the verify blocks in its thread.
+    """
+    import contact_ops.services.brigade_jwt_verifier as b
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_verify(token: str) -> None:
+        entered.set()
+        release.wait(5.0)
+        return None
+
+    monkeypatch.setattr(b, "verify_brigade_jwt", _blocking_verify)
+
+    task = asyncio.create_task(b.verify_brigade_jwt_async("tok"))
+    for _ in range(400):
+        if entered.is_set():
+            break
+        await asyncio.sleep(0.005)
+    assert entered.is_set(), "worker thread never entered the blocking verify"
+
+    ticks = 0
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    await asyncio.wait_for(_ticker(), timeout=2.0)
+    assert ticks == 5, "event loop was blocked while the JWKS verify ran"
+
+    release.set()
+    await task
