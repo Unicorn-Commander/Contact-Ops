@@ -6,6 +6,7 @@ import uuid
 
 from urllib.parse import quote
 
+import structlog
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import text
@@ -18,6 +19,8 @@ from contact_ops.core.config import get_settings
 from contact_ops.core.database import async_session_maker, bind_session_context
 
 router = APIRouter(tags=["Connectors"])
+
+logger = structlog.get_logger(__name__)
 
 
 @router.get("/api/connectors/{provider}/oauth/callback")
@@ -64,7 +67,11 @@ async def connector_oauth_callback(
             else await exchange_gmail_code(code, stored.code_verifier)
         )
     except Exception as exc:
-        return _redirect_with_error(str(exc))
+        # ERR-CNT-6: the redirect is user-visible; carry only a fixed error code,
+        # never str(exc) (can leak internal hostnames / upstream detail). The raw
+        # exception goes to the log for diagnosis.
+        logger.warning("connector_oauth_exchange_failed", provider=provider, error=str(exc))
+        return _redirect_with_error("oauth_exchange_failed")
 
     tenant_id = uuid.UUID(stored.tenant_id)
     settings = get_settings()
