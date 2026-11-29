@@ -35,6 +35,7 @@ from starlette.testclient import TestClient
 
 from contact_ops.core.config import Settings, get_settings
 from contact_ops.main import app
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -913,7 +914,9 @@ async def test_resolution_membership_query_pinned(rsa_keypair, monkeypatch):
 
 @pytest.mark.asyncio(loop_scope="function")
 @pytest.mark.integration
-async def test_resolution_membership_sql_excludes_suspended_and_archived():
+async def test_resolution_membership_sql_excludes_suspended_and_archived(
+    rsa_keypair, monkeypatch
+):
     """F5: run the resolver's exact _MEMBERSHIP_SQL against a real Postgres.
 
     The sandbox has no full Contact-Ops schema (the contrib extensions the
@@ -995,11 +998,64 @@ async def test_resolution_membership_sql_excludes_suspended_and_archived():
         assert str(suspended_tenant) not in tenant_ids
         assert str(archived_tenant) not in tenant_ids
 
-        # CNT-R8-2: a second live request after the membership is removed must
-        # see the removal. Without a resolution cache the resolver re-runs the
-        # same SQL against the live rows, so the answer on the second request
-        # is derived from the current state (the row is gone: empty result),
-        # exactly as a fresh request would answer.
+        # CNT-R8-2: a second LIVE REQUEST after the membership is removed must
+        # see the removal, sent through the middleware exactly as the app wires
+        # it (JWTValidationMiddleware on the app, with the app's settings): the
+        # resolver re-runs the same SQL against the live rows, so the answer on
+        # the second request is derived from the current state (the active row
+        # is gone; the suspended and archived rows remain, so the any-row check
+        # still finds a row and the refusal is membership_inactive -- the cold
+        # answer a fresh request would get, never a cached admission).
+        from contact_ops.core import database
+
+        real_bind = database.bind_session_context
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from sqlalchemy.pool import NullPool
+
+        scratch_dsn = dsn.replace("postgresql://", "postgresql+asyncpg://")
+        # server_settings runs SET search_path at connect time (before any
+        # transaction), so the resolver's unqualified SQL resolves against the
+        # throwaway schema. The app's bind_session_context only sets the RLS
+        # GUCs, not the search path.
+        scratch_engine = create_async_engine(
+            scratch_dsn,
+            poolclass=NullPool,
+            connect_args={"server_settings": {"search_path": schema}},
+        )
+
+        scratch_maker = async_sessionmaker(
+            bind=scratch_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autocommit=False,
+            autoflush=False,
+        )
+
+        @asynccontextmanager
+        async def _real_maker():
+            db = scratch_maker()
+            try:
+                yield db
+            finally:
+                await db.close()
+
+        async def _session_ctx(db, tenant_id, uc_uid, settings=None):
+            await real_bind(db, tenant_id, uc_uid, settings)
+
+        monkeypatch.setattr(jwt_validation, "async_session_maker", _real_maker)
+        monkeypatch.setattr(jwt_validation, "bind_session_context", _session_ctx)
+
+        token = _human_connector_token(rsa_keypair["private_pem"], sub="f5-user")
+        middleware = _f5_middleware(rsa_keypair["jwk"])
+
+        first = await middleware.dispatch(_f5_request(token), _f5_call_next)
+        assert first.status_code == 200, (
+            "the first request must resolve the active tenant: "
+            f"got {first.status_code}"
+        )
+        assert _seen_f5["claims"]["tenant_id"] == active_tenant
+        assert _seen_f5["claims"]["uc_uid"] == "f5-user"
+
         removed = await apg.fetchval(
             "DELETE FROM user_tenant_membership "
             "WHERE user_uc_uid = 'f5-user' AND tenant_id = $1 "
@@ -1007,18 +1063,24 @@ async def test_resolution_membership_sql_excludes_suspended_and_archived():
             active_tenant,
         )
         assert removed == "f5-user", "the test must remove its own fixture row"
-        second_rows = await apg.fetch(apg_sql, "f5-user")
-        assert second_rows == [], (
-            "a second request after the membership is removed must see no "
-            "active row (the resolver would then refuse membership_inactive: "
-            "the row still exists in the any-row sense only if another row "
-            "remains, so the answer tracks the live rows, never a cached one)"
+
+        second = await middleware.dispatch(_f5_request(token), _f5_call_next)
+        assert second.status_code == 403, (
+            "the second request must see the removal live (never a cached "
+            f"admission): got {second.status_code}"
+        )
+        second_body = _json.loads(second.body)
+        assert second_body["error"] == "membership_inactive", (
+            "the row still exists in the any-row sense (the suspended and "
+            f"archived rows remain), so the cold answer is membership_inactive: "
+            f"got {second_body!r}"
         )
     finally:
         # Drop the throwaway schema (and its tables) so the shared DB is left
         # exactly as the test found it.
         await apg.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await apg.close()
+        await scratch_engine.dispose()
 
 
 def _human_connector_token(private_pem, *, sub="connector-human", **extra):
@@ -1037,6 +1099,48 @@ def _human_connector_token(private_pem, *, sub="connector-human", **extra):
     }
     claims.update(extra)
     return _make_token(claims, private_pem)
+
+
+def _f5_middleware(jwk: dict):
+    """A real POST /mcp through the middleware as the app wires it.
+
+    The app installs the middleware by passing ``settings`` (main.py,
+    ``app.add_middleware(JWTValidationMiddleware, settings=settings)``); this
+    builds the same middleware on the same app with the same settings object
+    and pre-seeds the JWKS cache so verification runs offline (no respx)."""
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(jwk)
+    middleware._jwks_expires = time.time() + 3600
+    return middleware
+
+
+def _f5_request(token: str):
+    """Build the POST /mcp request scope the way dispatch() reads it."""
+    from starlette.requests import Request
+
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"authorization", f"Bearer {token}".encode()),
+    ]
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": headers,
+    }
+    return Request(scope)
+
+
+_seen_f5: dict = {}
+
+
+async def _f5_call_next(request):
+    _seen_f5["claims"] = request.state.jwt_claims
+    return Response(content=b"ok", status_code=200)
 
 
 def _resolution_backend(monkeypatch, rows_by_identity):
