@@ -150,14 +150,17 @@ def registration_status() -> dict[str, Any]:
     Returns only a fixed status word, the timestamps and the attempt count. The
     last exception text (``_last_error``) stays process-local and is written to
     the log by ``register_with_brigade``; it is deliberately NOT surfaced here
-    so any CLIENT-role caller cannot read internal hostnames.
+    so any CLIENT-role caller cannot read internal hostnames. ``_last_error`` is
+    cleared on every success, so when it is set the LATEST attempt failed: that
+    wins over an older success (R2-2), while the last success time is still
+    reported.
     """
     if not get_settings().BRIGADE_SERVICE_TOKEN:
         status = "not_configured"
-    elif _last_successful_registration_at is not None:
-        status = "registered"
     elif _last_error is not None:
         status = "failed"
+    elif _last_successful_registration_at is not None:
+        status = "registered"
     else:
         status = "pending"
     return {

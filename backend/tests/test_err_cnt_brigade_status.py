@@ -133,3 +133,35 @@ async def test_brigade_success_log_has_no_body(
     assert "SECRET_BEARER_VALUE" not in caplog.text
     assert "body_length" in caplog.text
     assert str(len(body)) in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_brigade_status_failed_wins_over_older_success(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # R2-2: an older success followed by a LATEST failure must answer "failed",
+    # while the last success time is still reported.
+    caplog.set_level(logging.WARNING)
+    br._last_successful_registration_at = None
+    br._last_error = None
+    br._last_attempt_at = None
+    br._attempt_count = 0
+    monkeypatch.setattr(br, "get_settings", lambda: _Settings())
+    monkeypatch.setattr(br, "build_brigade_descriptor", lambda *_a, **_k: {})
+
+    client = _FakeClient([_FakeResponse(b'{"ok": true}'), httpx.ConnectError(_LEAK)])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: client)
+
+    await br.register_with_brigade(_Settings())  # type: ignore[arg-type]
+    assert br.registration_status()["status"] == "registered"
+    success_at = br._last_successful_registration_at
+    assert success_at is not None
+
+    await br.register_with_brigade(_Settings())  # type: ignore[arg-type]
+    out = await get_brigade_registration_status(
+        _ctx(), GetBrigadeRegistrationStatusInput()
+    )
+    dumped = out.model_dump()
+    assert dumped["status"] == "failed"
+    assert dumped["last_successful_registration_at"] == success_at
+    assert _LEAK not in str(dumped)
