@@ -8,10 +8,12 @@ loops depend on.
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from contact_ops.services.storage import (
+    GarageS3Backend,
     LocalFilesystemBackend,
     StorageService,
 )
@@ -82,3 +84,46 @@ async def test_storage_service_delete(tmp_root: Path) -> None:
     assert await svc.head(bucket="b", key="k") is not None
     await svc.delete(bucket="b", key="k")
     assert await svc.head(bucket="b", key="k") is None
+
+
+def _garage_backend() -> GarageS3Backend:
+    return GarageS3Backend(
+        endpoint="https://garage.example.com",
+        access_key="AKIAEXAMPLE",
+        secret_key="secret",
+    )
+
+
+@pytest.mark.asyncio
+async def test_garage_presigned_put_binds_content_type() -> None:
+    """F87(b): the presigned PUT must sign Content-Type into the request.
+
+    Without it a STAFF caller could store text/html under an image asset key on
+    the Garage origin. The signed-headers list must name content-type, and a
+    different content_type must yield a different signature.
+    """
+    backend = _garage_backend()
+    url = await backend.presigned_put_url(
+        bucket="photos", key="p/a.jpg", content_type="image/jpeg", expires_seconds=900
+    )
+    q = parse_qs(urlparse(url).query)
+    signed = q["X-Amz-SignedHeaders"][0].split(";")
+    assert "content-type" in signed
+    assert "host" in signed
+
+    other = await backend.presigned_put_url(
+        bucket="photos", key="p/a.jpg", content_type="text/html", expires_seconds=900
+    )
+    q2 = parse_qs(urlparse(other).query)
+    assert "content-type" in q2["X-Amz-SignedHeaders"][0].split(";")
+    assert q2["X-Amz-Signature"][0] != q["X-Amz-Signature"][0]
+
+
+@pytest.mark.asyncio
+async def test_garage_presigned_get_does_not_bind_content_type() -> None:
+    backend = _garage_backend()
+    url = await backend.presigned_get_url(
+        bucket="photos", key="p/a.jpg", expires_seconds=900
+    )
+    q = parse_qs(urlparse(url).query)
+    assert "content-type" not in q["X-Amz-SignedHeaders"][0].split(";")

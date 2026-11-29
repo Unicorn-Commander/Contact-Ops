@@ -231,11 +231,16 @@ class GarageS3Backend:
     async def presigned_put_url(
         self, *, bucket: str, key: str, content_type: str, expires_seconds: int
     ) -> str:
+        # Bind Content-Type into the signed headers so the store rejects an
+        # upload that sends a different Content-Type than the one the caller was
+        # issued (e.g. text/html stored under an image asset key). The client
+        # must echo the exact content_type on the PUT or the signature breaks.
         return self._presign(
             method="PUT",
             bucket=bucket,
             key=key,
             expires_seconds=expires_seconds,
+            signed_headers={"content-type": content_type},
         )
 
     async def presigned_get_url(
