@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import httpx
+import structlog
 
 from contact_ops.connectors.base import Connector
 from contact_ops.importers.base import CanonicalImportRecord
@@ -15,6 +16,8 @@ from contact_ops.importers.icloud_carddav import (
 
 if TYPE_CHECKING:
     from contact_ops.mcp.registry import MCPContext
+
+logger = structlog.get_logger(__name__)
 
 
 class ICloudConnector(Connector):
@@ -47,10 +50,13 @@ async def validate_icloud_credentials(apple_id: str, app_password: str) -> None:
         )
     # 207 Multi-Status is the standard CardDAV PROPFIND success; 200 is also
     # accepted by some legacy paths. Anything else after redirects are
-    # resolved is an unexpected failure mode — surface the body so future
-    # failures are diagnosable.
+    # resolved is an unexpected failure mode. ERR-CNT-5: the caller-facing
+    # message is fixed; the raw status + body go to the log only (the body can
+    # carry internal hostnames / upstream detail that must not reach a member).
     if response.status_code not in {200, 207}:
-        raise ValueError(
-            f"Unexpected iCloud response (HTTP {response.status_code}): "
-            f"{response.text[:200]}"
+        logger.warning(
+            "icloud_validation_failed",
+            status_code=response.status_code,
+            body=response.text[:200],
         )
+        raise ValueError("iCloud validation failed")

@@ -13,7 +13,12 @@ from contact_ops.mcp.registry import list_tools
 logger = structlog.get_logger(__name__)
 
 _last_successful_registration_at: str | None = None
-_last_response: dict[str, Any] | None = None
+_last_attempt_at: str | None = None
+_attempt_count: int = 0
+# The last exception text is kept process-local for the log only; it is NEVER
+# returned to tool callers (ERR-CNT-1). The raw Brigade body is no longer
+# retained at all (R2-1): an upstream that echoes the request could put the
+# service bearer in the log, so we log only the status code and body length.
 _last_error: str | None = None
 
 
@@ -112,7 +117,10 @@ async def register_with_brigade(settings: Settings | None = None) -> None:
     if not settings.BRIGADE_SERVICE_TOKEN:
         logger.warning("brigade_registration_skipped", reason="BRIGADE_SERVICE_TOKEN unset")
         return
-    global _last_error, _last_response, _last_successful_registration_at
+    global _last_error, _last_successful_registration_at
+    global _last_attempt_at, _attempt_count
+    _attempt_count += 1
+    _last_attempt_at = datetime.now(UTC).isoformat()
     try:
         async with httpx.AsyncClient(timeout=5) as client:
             response = await client.post(
@@ -121,20 +129,43 @@ async def register_with_brigade(settings: Settings | None = None) -> None:
                 headers={"Authorization": f"Bearer {settings.BRIGADE_SERVICE_TOKEN}"},
             )
             response.raise_for_status()
-            try:
-                _last_response = response.json()
-            except ValueError:
-                _last_response = {"status_code": response.status_code, "text": response.text[:500]}
             _last_successful_registration_at = datetime.now(UTC).isoformat()
             _last_error = None
+            # R2-1: log only the status code and body length, never the body.
+            # An upstream that echoes the request could otherwise put the
+            # service bearer token into the log.
+            logger.info(
+                "brigade_registration_ok",
+                status_code=response.status_code,
+                body_length=len(response.content),
+            )
     except httpx.HTTPError as exc:
         _last_error = str(exc)
         logger.warning("brigade_registration_failed", error=str(exc))
 
 
 def registration_status() -> dict[str, Any]:
+    """Answer-shaped registration state (ERR-CNT-1).
+
+    Returns only a fixed status word, the timestamps and the attempt count. The
+    last exception text (``_last_error``) stays process-local and is written to
+    the log by ``register_with_brigade``; it is deliberately NOT surfaced here
+    so any CLIENT-role caller cannot read internal hostnames. ``_last_error`` is
+    cleared on every success, so when it is set the LATEST attempt failed: that
+    wins over an older success (R2-2), while the last success time is still
+    reported.
+    """
+    if not get_settings().BRIGADE_SERVICE_TOKEN:
+        status = "not_configured"
+    elif _last_error is not None:
+        status = "failed"
+    elif _last_successful_registration_at is not None:
+        status = "registered"
+    else:
+        status = "pending"
     return {
+        "status": status,
         "last_successful_registration_at": _last_successful_registration_at,
-        "last_response": _last_response,
-        "last_error": _last_error,
+        "last_attempt_at": _last_attempt_at,
+        "attempt_count": _attempt_count,
     }

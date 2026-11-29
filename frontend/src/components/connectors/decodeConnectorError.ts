@@ -16,6 +16,8 @@
  *   - OAUTH_SCOPE_REJECTED    (OAuth callback — user un-ticked Contacts in
  *                              the provider's consent step)
  *   - OAUTH_REDIRECT_MISMATCH (provider rejected the registered callback URL)
+ *   - OAUTH_EXCHANGE_FAILED    (OAuth callback — the token exchange itself
+ *                              failed; the backend hides the raw error)
  *
  * Public API is single-shot: `decodeConnectorError(input, opts?)`. The
  * provider hint chooses the correct console name in the REDIRECT_MISMATCH
@@ -51,7 +53,8 @@ const KNOWN_CODES = [
   "INVALID_CREDENTIALS",
   "OAUTH_STATE_MISMATCH",
   "OAUTH_SCOPE_REJECTED",
-  "OAUTH_REDIRECT_MISMATCH"
+  "OAUTH_REDIRECT_MISMATCH",
+  "OAUTH_EXCHANGE_FAILED"
 ] as const;
 
 type KnownCode = (typeof KNOWN_CODES)[number];
@@ -99,7 +102,8 @@ const MESSAGES: Record<KnownCode, (opts: DecodeConnectorErrorOptions) => string>
   OAUTH_SCOPE_REJECTED: (opts) =>
     `${providerScopeName(opts.provider) === "the provider" ? "Microsoft/Google" : providerScopeName(opts.provider)} didn't grant access to contacts. Click Connect again and tick the contacts permission.`,
   OAUTH_REDIRECT_MISMATCH: (opts) =>
-    `The provider rejected the callback URL. Contact-Ops admin needs to verify the OAuth app's redirect URI in ${consoleNameFor(opts.provider)}.`
+    `The provider rejected the callback URL. Contact-Ops admin needs to verify the OAuth app's redirect URI in ${consoleNameFor(opts.provider)}.`,
+  OAUTH_EXCHANGE_FAILED: () => "The connection could not be completed. Try again."
 };
 
 /**

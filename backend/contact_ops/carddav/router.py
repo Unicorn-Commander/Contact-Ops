@@ -367,12 +367,22 @@ async def put_vcard(
     _assert_principal_owns(principal, user_id=user_id, tenant_slug=tenant_slug)
     vcard_uid = _strip_vcf(vcard_uid_with_ext)
 
-    body = await request.body()
-    if len(body) > _MAX_VCARD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"vcard exceeds {_MAX_VCARD_BYTES} bytes",
-        )
+    # CNT-UP-1: read the body as a bounded stream instead of request.body(),
+    # which buffers the ENTIRE payload before the size check runs (a client
+    # could force unbounded memory by streaming a huge PUT). Accumulate chunks
+    # and bail with 413 the instant the running total passes the cap, so at most
+    # cap + one chunk is ever read. Same cap, same 413 body as before.
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > _MAX_VCARD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"vcard exceeds {_MAX_VCARD_BYTES} bytes",
+            )
+    body = b"".join(chunks)
 
     if_match = request.headers.get("if-match")
     if_none_match = request.headers.get("if-none-match")
