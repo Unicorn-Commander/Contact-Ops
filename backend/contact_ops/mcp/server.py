@@ -42,6 +42,7 @@ from contact_ops.mcp.registry import MCPContext, get_tool, list_tools
 from contact_ops.mcp.tools import register_all_tools
 from contact_ops.mcp.tools.common import enforce_tool_rbac
 from contact_ops.oauth_discovery import bearer_token_present, mcp_unauthorized_response
+from contact_ops.observability.error_text import describe_exception
 
 logger = structlog.get_logger(__name__)
 register_all_tools()
@@ -396,7 +397,16 @@ async def _dispatch_one(server: MCPServerInstance, raw: Any) -> dict[str, Any] |
             return None
         return _jsonrpc_error(req.id, -32602, str(exc))
     except Exception as exc:
-        logger.error("mcp_internal_error", method=req.method, error=str(exc), exc_info=True)
+        # Log the class + a redacted message only. str(exc) of an arbitrary
+        # exception can carry a BYOK key / OAuth token, and an httpx error
+        # stringifies to include the full request URL (query string included);
+        # exc_info would also print the unredacted exception repr.
+        logger.error(
+            "mcp_internal_error",
+            method=req.method,
+            error_class=type(exc).__name__,
+            error=describe_exception(exc),
+        )
         if is_notification:
             return None
         return _jsonrpc_error(req.id, -32603, "Internal error")

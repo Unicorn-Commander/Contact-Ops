@@ -56,6 +56,7 @@ from contact_ops.oauth_discovery import (
     router as oauth_discovery_router,
 )
 from contact_ops.observability.access_log import install_access_log_redaction
+from contact_ops.observability.error_text import describe_exception
 from contact_ops.observability.sentry import init_sentry
 from contact_ops.ops.rls_status import (
     RLSSelfTestError,
@@ -462,12 +463,16 @@ def create_application() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Any, exc: Exception) -> JSONResponse:
+        # Class + redacted message only: str(exc) of an arbitrary exception can
+        # carry a BYOK key / OAuth token, and an httpx error stringifies to
+        # include the full request URL (query string included). exc_info would
+        # also print the unredacted exception repr. The client body stays fixed.
         logger.error(
             "unhandled_exception",
             path=request.url.path,
             method=request.method,
-            error=str(exc),
-            exc_info=True,
+            error_class=type(exc).__name__,
+            error=describe_exception(exc),
         )
         return JSONResponse(
             status_code=500,

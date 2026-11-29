@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
+import structlog
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -17,6 +18,7 @@ from contact_ops.connectors.crypto import ConnectorCipher
 from contact_ops.core.config import get_settings
 from contact_ops.core.database import async_session_maker, bind_session_context
 from contact_ops.importers.base import CanonicalImportRecord
+from contact_ops.observability.error_text import describe_exception
 from contact_ops.services.agents.confidence_approver import run_confidence_approver
 from contact_ops.services.agents.dedup_agent import run_dedup_agent
 from contact_ops.services.agents.quality_filter import run_quality_filter
@@ -24,6 +26,8 @@ from contact_ops.services.proposal_emit import emit_person_create_proposal, impo
 
 if TYPE_CHECKING:
     from contact_ops.mcp.registry import MCPContext
+
+logger = structlog.get_logger(__name__)
 
 Provider = Literal["icloud", "m365", "gmail"]
 
@@ -173,11 +177,22 @@ async def run_connector_pull(
             result.proposed_count += 1
         await _finish_run(ctx, connector_id, run_id, result, None)
     except Exception as exc:
-        result.errors.append(str(exc))
+        # Store a classified token in run history (owner-visible), keep the raw
+        # text only in the log, redacted + truncated, with the exception class.
+        reason = _classify_connector_error(exc)
+        result.errors.append(reason)
+        logger.warning(
+            "connector_pull_failed",
+            connector_id=str(connector_id),
+            provider=connector.provider,
+            error_class=type(exc).__name__,
+            error=describe_exception(exc),
+            reason=reason,
+        )
         # The MCP request transaction (ctx.db) is rolled back when this raises,
         # so the failure must be recorded in an independent committed session or
         # it vanishes from run history and the connector's status.
-        await _persist_run_failure(ctx, connector_id, triggered_by, result, str(exc))
+        await _persist_run_failure(ctx, connector_id, triggered_by, result, reason)
         raise
     return run_id, result
 
@@ -215,6 +230,32 @@ async def _refresh_and_persist_if_needed(
 
 def _is_provider_unauthorized(exc: Exception) -> bool:
     return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401
+
+
+def _classify_connector_error(exc: BaseException) -> str:
+    """Map a connector pull failure to a fixed, non-secret status token.
+
+    ``connector_runs.error_message`` and ``connector_configs.last_error`` are
+    shown to the connector owner, so they carry a classified token (plus the
+    HTTP status where there is one), never the raw upstream text — which can
+    name the provider host or echo an upstream body. The raw text goes to the
+    log, redacted and truncated, with the exception class.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in (401, 403):
+            return f"auth_failed:{code}"
+        return f"error:{code}"
+    if isinstance(exc, TimeoutError | httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.ConnectError):
+        return "unreachable"
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "timedout" in name:
+        return "timeout"
+    if "auth" in name:
+        return "auth_failed"
+    return "error"
 
 
 def _is_invalid_grant(exc: Exception) -> bool:
