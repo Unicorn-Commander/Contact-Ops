@@ -74,6 +74,19 @@ class _RequestRefusedError(Exception):
         super().__init__("request refused")
         self.response = response
 
+
+class _UserinfoUnavailableError(Exception):
+    """The OIDC userinfo lookup could not be completed (transport / HTTP / JSON).
+
+    A verified human whose token carries no email must be resolved through the
+    issuer's userinfo endpoint. When that endpoint is unreachable, errors, or
+    returns invalid JSON, the lookup FAILED -- it is not the same as "the user
+    has no account". Refusing with ``no_account`` (403) on a transient userinfo
+    outage would send a valid member to onboarding; the answer must be retryable
+    503. Only a SUCCESSFUL userinfo read that yields no email may refuse with
+    ``no_account`` (F2).
+    """
+
 _HUMAN_ROLE_LADDER = {"CLIENT": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3}
 _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
     "admin": "ADMIN",
@@ -483,30 +496,115 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # narrowly by dispatch() for POST /api/auth/onboard), because a
         # not-yet-provisioned user legitimately has no tenant_id yet. uc_uid still
         # resolves from `sub` below, so onboard provisions against the right user.
+        #
+        # R4-F1: a token can carry ANY claim name in its payload, so resolver
+        # state is NEVER kept in the decoded claims dict. The resolver returns
+        # the identity it resolved (local ``resolved_identity`` below), and the
+        # uc_uid pin in step 5 reads that local, not the token. A forged
+        # ``_resolved_by_email`` claim is stripped right after decode so it
+        # cannot influence anything below.
+        resolved_identity: str | None = None
+        claims.pop("_resolved_by_email", None)
+        tenant_was_resolved = False
         if not claims.get("tenant_id") and not allow_missing_tenant:
-            logger.warning(
-                "jwt_missing_tenant_id", sub=claims.get("sub"), iss=claims.get("iss")
-            )
-            return None
+            # CNT-R8-1: there is no resolution cache. Every request without a
+            # tenant_id runs the one cold path, which re-reads the live
+            # membership rows, so a removed / suspended member (or a suspended
+            # tenant) is refused on the NEXT request exactly as on this one --
+            # the answer never depends on any earlier request. A token that is
+            # not a genuine human uchub session is refused here (401 missing
+            # tenant); the step-4b gate re-checks the human session for every
+            # resolved token so the gate and the resolver cannot drift.
+            if self._is_human_uchub_session(claims):
+                resolved_identity = await self._resolve_human_tenant(claims, token)
+                tenant_was_resolved = True
+            else:
+                logger.warning(
+                    "jwt_missing_tenant_id", sub=claims.get("sub"), iss=claims.get("iss")
+                )
+                return None
+
+            # A resolver refusal is returned above; this guard preserves the
+            # old fail-closed behavior if a future resolver implementation ever
+            # returns without setting a tenant.
+            if not claims.get("tenant_id"):
+                logger.warning(
+                    "jwt_missing_tenant_id", sub=claims.get("sub"), iss=claims.get("iss")
+                )
+                return None
 
         # 4b. azp/client_id allow-list (design §5): only sanctioned Keycloak
-        # clients may present a tenant_id claim, so a rogue uchub client cannot
+        # clients may PRESENT a tenant_id claim, so a rogue uchub client cannot
         # forge a workspace binding. Brigade/PAT use separate validation paths.
         # Warn-only until TENANT_CLAIM_AZP_ENFORCE is set, so real azp values can
         # be observed in logs before any hard rejection.
+        #
+        # F6 (R4): the allow-list applies to EVERY tenant claim, INCLUDING the
+        # server-resolved case. The resolved tenant is derived from the
+        # identity's membership (never a client forgery), but the CREDENTIAL
+        # that reached the resolver is still gated: the azp allow-list is the
+        # only per-client control the resolver path has, and skipping it (the
+        # Round-3 fix) let any sanctioned uchub client drive a membership read
+        # for a human session that did not name the MCP audience. A non-listed
+        # azp with TENANT_CLAIM_AZP_ENFORCE on is a 403 (the token is verified,
+        # only its credential is not sanctioned), not a 401; while enforcement
+        # is off the unlisted azp warns (jwt_azp_not_allowlisted_warn_only) and
+        # passes, as on every other path.
+        #
+        # The MCP-aud + human-session assertions run for EVERY
+        # tenant_was_resolved token, OUTSIDE the azp-listed branch. A resolved
+        # tenant is an MCP credential, so the token must name the MCP audience
+        # and be a human session regardless of whether its azp is on the
+        # allow-list -- an unlisted azp (ENFORCE off) and an EMPTY
+        # TENANT_CLAIM_ALLOWED_AZP must get the same gate, not skip it. A page
+        # token (a different aud) or a machine credential (no session) must not
+        # ride the resolver path on any branch.
+        #
+        # The human-session assertion is the SAME ``_is_human_uchub_session``
+        # predicate the resolver uses to decide whether to resolve at all --
+        # not a partial copy. A partial copy that omitted ``typ == "Bearer"``
+        # refused a non-Bearer token only on some paths: calling the one
+        # predicate here means the gate and the resolver cannot drift, and a
+        # non-Bearer token is refused the same way on every path.
+        if tenant_was_resolved:
+            if self.settings.KEYCLOAK_AUDIENCE not in _audiences(claims):
+                logger.warning(
+                    "jwt_resolved_tenant_not_mcp_aud",
+                    azp=claims.get("azp") or claims.get("client_id"),
+                    aud=_audiences(claims),
+                )
+                raise _RequestRefusedError(_forbidden("not_a_mcp_credential"))
+            if not self._is_human_uchub_session(claims):
+                logger.warning(
+                    "jwt_resolved_tenant_not_human_session",
+                    azp=claims.get("azp") or claims.get("client_id"),
+                    has_sid=bool(claims.get("sid") or claims.get("session_state")),
+                    has_act=bool(claims.get("act")),
+                )
+                raise _RequestRefusedError(_forbidden("not_a_human_session"))
+
         allowed_azp = self.settings.TENANT_CLAIM_ALLOWED_AZP
         if allowed_azp:
             azp = claims.get("azp") or claims.get("client_id")
             if azp not in allowed_azp:
                 if self.settings.TENANT_CLAIM_AZP_ENFORCE:
                     logger.warning(
-                        "jwt_azp_rejected", azp=azp, tenant_id=claims.get("tenant_id")
+                        "jwt_azp_rejected",
+                        azp=azp,
+                        tenant_id=claims.get("tenant_id"),
+                        resolved=tenant_was_resolved,
                     )
+                    if tenant_was_resolved:
+                        # A verified token with a non-sanctioned credential:
+                        # forbidden, not invalid_token (never 401 for a
+                        # verified human).
+                        raise _RequestRefusedError(_forbidden("azp_not_allowlisted"))
                     return None
                 logger.warning(
                     "jwt_azp_not_allowlisted_warn_only",
                     azp=azp,
                     tenant_id=claims.get("tenant_id"),
+                    resolved=tenant_was_resolved,
                 )
 
         # 5. Resolve the actor identity. Contact-Ops keys identity on the
@@ -521,8 +619,17 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         # change is made deliberately (with memberships re-keyed in lockstep),
         # never silently. Fail-closed if `sub` is absent (same pattern as
         # tenant_id) so downstream can always rely on claims["uc_uid"].
+        #
+        # One exception: when the resolver fell back to the verified-email
+        # identity (F1), the membership key is that email, not sub. The pin to
+        # sub must NOT overwrite it, or every downstream gate (org claim, role
+        # read, membership gate, RLS) re-keys on sub and 403s the user. The
+        # exception is driven by ``resolved_identity`` (set ONLY by the resolver
+        # call in step 4, R4-F1) -- never by a token claim, which a Keycloak
+        # mapper or user attribute must not be able to choose. A stray uc_uid
+        # token claim is still ignored.
         sub = claims.get("sub")
-        claimed_uc_uid = claims.get("uc_uid")
+        claimed_uc_uid = claims.get("uc_uid") if not resolved_identity else None
         if claimed_uc_uid and claimed_uc_uid != sub:
             logger.error(
                 "jwt_uc_uid_diverges_from_sub",
@@ -537,7 +644,10 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 sub=sub,
                 tenant_id=claims.get("tenant_id"),
             )
-        claims["uc_uid"] = sub
+        if resolved_identity:
+            claims["uc_uid"] = resolved_identity
+        else:
+            claims["uc_uid"] = sub
         if not claims["uc_uid"]:
             logger.warning(
                 "jwt_missing_uc_uid", tenant_id=claims.get("tenant_id"), iss=claims.get("iss")
@@ -595,6 +705,265 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
                 _append_effective_human_role(claims, membership_role)
 
         return claims
+
+    def _is_human_uchub_session(self, claims: dict[str, Any]) -> bool:
+        """Return true only for a signed-in Keycloak person session.
+
+        A verified human access token carries a session marker (``sid`` or
+        ``session_state``), a subject, and the Keycloak issuer. Service
+        accounts and client-credentials tokens are excluded by token facts
+        (:func:`_is_service_account_token`); token-exchange (``act``) and
+        other machine credentials stay on the existing 401 path and never
+        enter the local-user tenant resolver.
+
+        The gate is sid + MCP audience + the subject's own ACTIVE membership
+        (Kit's ruling, R7-3): a human token that ALSO carries a ``client_id``
+        claim (a Keycloak client id, not the client-credentials marker) is
+        still a human session and stays admitted; ``client_id`` is not a
+        machine-credential fact here. The service-account exclusion is the
+        only client-derived refusal, and it keys on the service-account
+        ``preferred_username`` shape, never on ``client_id`` alone.
+        """
+        if claims.get("iss") != self.settings.KEYCLOAK_ISSUER:
+            return False
+        if claims.get("typ") != BEARER_TYP or not claims.get("sub"):
+            return False
+        if not (claims.get("sid") or claims.get("session_state")):
+            return False
+        if claims.get("act"):
+            return False
+        if _is_service_account_token(claims, self.settings.OPS_CENTER_SERVICE_CLIENT_IDS):
+            return False
+        return True
+
+    async def _resolve_human_tenant(
+        self, claims: dict[str, Any], token: str
+    ) -> str:
+        """Resolve a verified human's workspace without trusting token input.
+
+        Contact-Ops' local user key is the membership's ``user_uc_uid``. The
+        subject is tried first; the normalized verified email is the legacy
+        identity fallback when a subject has NO local membership row at all.
+        Both reads are self-scoped by ``app.uc_uid`` before the membership query
+        runs.
+
+        CNT-R8-1: this is the ONLY resolution path -- there is no cache. Every
+        request without a tenant_id re-runs these live reads, so the answer is
+        always derived from the current membership rows (a removed or suspended
+        member is refused on the very next request, exactly like the first).
+
+        Returns the identity the tenant was resolved from (the subject, or the
+        verified email on the fallback path). Step 5 (the uc_uid=sub pin) reads
+        that return value -- the resolver's result is kept OUT of the token
+        claims namespace (R4-F1), so no token claim can steer the pin.
+        """
+        subject = str(claims.get("sub") or "")
+        has_row = await self._load_has_membership_row(subject)
+        rows = await self._load_local_memberships(subject)
+        identity = subject
+        active_rows = _active_membership_rows(rows)
+        if not active_rows and has_row:
+            # R4-A: a row exists under the subject but none is active: the
+            # membership is gone (removed, revoked, suspended, or ended_claim)
+            # or the only rows sit in a suspended / archived workspace. This
+            # is NOT a new user: it must not fall through to the legacy email
+            # identity (a different account) and it must not be sent to
+            # onboarding, where POST /api/auth/onboard would provision a fresh
+            # personal workspace for the removed account.
+            raise _RequestRefusedError(_membership_inactive())
+        if not active_rows:
+            # No row at all under the subject. A legacy account may still
+            # carry memberships stored under its verified email; look there
+            # before refusing, so an existing account is never sent to
+            # onboarding.
+            #
+            # F2: the email fallback consults the issuer's userinfo endpoint.
+            # A FAILED consultation (outage, non-200, bad JSON) is a transient
+            # infrastructure problem: answer retryable 503, never no_account.
+            # Only a SUCCESSFUL userinfo read that yields no email may fall
+            # through to no_account below.
+            try:
+                email = await self._verified_email(claims, token)
+            except _UserinfoUnavailableError as exc:
+                raise _RequestRefusedError(_membership_unavailable()) from exc
+            if email:
+                email_has_row = await self._load_has_membership_row(email)
+                rows = await self._load_local_memberships(email)
+                identity = email
+                active_rows = _active_membership_rows(rows)
+                if not active_rows and email_has_row:
+                    # R4-A: a row exists under the verified email but none is
+                    # active: that legacy account is gone too. Same refusal as
+                    # the subject case -- never no_account (onboarding would
+                    # mint a second workspace for it).
+                    raise _RequestRefusedError(_membership_inactive())
+
+        if not active_rows:
+            raise _RequestRefusedError(_no_account(self._onboarding_url()))
+
+        tenant_id = _select_human_tenant(active_rows)
+        if tenant_id is None:
+            raise _RequestRefusedError(_tenant_ambiguous())
+
+        # Keep the local identity used by membership gates and RLS. For the
+        # normal subject path this is exactly the verified sub; the fallback is
+        # only used when the local membership was stored under the verified
+        # email identity.
+        claims["uc_uid"] = identity
+        claims["tenant_id"] = tenant_id
+        resolution = "subject" if identity == subject else "verified_email"
+        # Log the resolution (a non-sensitive fact) -- NOT the raw email. The
+        # email is personal data (and, under the verified-email fallback, the
+        # identity is the email); logging it verbatim leaks it into every log
+        # sink. The membership key it was derived from is already bound to the
+        # RLS session for downstream reads, and `resolution` tells the operator
+        # which path ran without exposing the value.
+        logger.info(
+            "jwt_tenant_resolved_without_claim",
+            tenant_id=tenant_id,
+            resolution=resolution,
+        )
+        return identity
+
+    # The resolver's membership read (F4/F5): kept as a module constant so the
+    # test can pin the exact SQL (parameterized, never f-string) and the RLS
+    # binding it relies on. The status filter is in the SQL (utm_user_active_idx
+    # partial index); the JOIN to tenants excludes suspended / archived workspaces
+    # (F5) so the resolver never picks a tenant Ops-Center has deactivated.
+    _MEMBERSHIP_SQL = """
+        SELECT m.user_uc_uid, m.tenant_id::text AS tenant_id,
+               m.status, m.is_default, m.added_at
+        FROM user_tenant_membership m
+        JOIN tenants t ON t.id = m.tenant_id
+        WHERE m.user_uc_uid = :u
+          AND m.status = 'active'
+          AND coalesce(t.provisioning_state, 'active') = 'active'
+        """
+
+    # R4-A: the any-row existence check. The active read above returns nothing
+    # for BOTH "no row at all" (new user: email fallback / no_account) and "a
+    # row exists but none is active" (removed / suspended / revoked, or active
+    # only in a suspended / archived workspace). This second read, with NO
+    # status filter and NO tenants JOIN, separates the two: a single
+    # EXISTS over the identity's rows, keyed on the identity alone (no tenant
+    # parameter, so no cross-tenant probe) and bound by app.uc_uid like the
+    # active read.
+    _HAS_MEMBERSHIP_ROW_SQL = """
+        SELECT EXISTS (
+            SELECT 1 FROM user_tenant_membership
+            WHERE user_uc_uid = :u
+        ) AS has_row
+    """
+
+    async def _load_local_memberships(self, identity: str) -> list[dict[str, Any]]:
+        """Read one local identity's active membership rows under its own RLS scope.
+
+        F4: the status filter is in the SQL (uses the utm_user_active_idx
+        partial index). F5: the JOIN to tenants drops memberships of suspended
+        or archived workspaces, so the resolver never resolves a tenant
+        Ops-Center has deactivated (it is refused downstream, and should not be
+        offered at sign-in). The rows are bound by ``app.uc_uid`` (set by
+        bind_session_context before the read) so the RLS policy on
+        user_tenant_membership scopes the read to this identity; the SELECT does
+        not re-filter by tenant, so a tenant id can never be passed in to probe
+        another workspace.
+        """
+        if not identity:
+            return []
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, "", identity, self.settings)
+                result = await db.execute(text(self._MEMBERSHIP_SQL), {"u": identity})
+                return [dict(row) for row in result.mappings().all()]
+        except Exception as exc:
+            logger.warning(
+                "human_tenant_lookup_failed",
+                identity_kind="subject_or_email",
+                error_type=type(exc).__name__,
+            )
+            raise _RequestRefusedError(_membership_unavailable()) from exc
+
+    async def _load_has_membership_row(self, identity: str) -> bool:
+        """True when ANY membership row exists for the identity (R4-A).
+
+        No status filter, no tenants JOIN: it answers "has this identity ever
+        had a membership here", which separates "no row at all" (a new user:
+        the verified-email fallback and, failing that, no_account are allowed)
+        from "a row exists but none is active" (removed / suspended / revoked,
+        or active only in a suspended / archived workspace: 403
+        membership_inactive, never the email fallback, never onboarding). A
+        read failure is the same 503 as the active read: a failed lookup must
+        not be answered as "no account".
+        """
+        if not identity:
+            return False
+        try:
+            async with async_session_maker() as db:
+                await bind_session_context(db, "", identity, self.settings)
+                result = await db.execute(
+                    text(self._HAS_MEMBERSHIP_ROW_SQL), {"u": identity}
+                )
+                return bool(result.scalar_one_or_none())
+        except Exception as exc:
+            logger.warning(
+                "human_tenant_lookup_failed",
+                identity_kind="any_row",
+                error_type=type(exc).__name__,
+            )
+            raise _RequestRefusedError(_membership_unavailable()) from exc
+
+    async def _verified_email(
+        self, claims: dict[str, Any], token: str
+    ) -> str | None:
+        """Return an issuer-verified email, fetching OIDC userinfo if needed.
+
+        Raises :class:`_UserinfoUnavailableError` when the userinfo endpoint
+        could not be consulted (transport error, non-200, or invalid JSON). The
+        caller answers 503 (retryable) for that -- a failed lookup is NOT "no
+        account". A successful read that yields no verified email returns None,
+        which the caller answers ``no_account`` (F2).
+        """
+        email = claims.get("email")
+        if email:
+            if claims.get("email_verified") is True:
+                return str(email).strip().lower() or None
+            return None
+
+        userinfo_url = (
+            f"{str(claims.get('iss') or '').rstrip('/')}/"
+            "protocol/openid-connect/userinfo"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    userinfo_url, headers={"Authorization": f"Bearer {token}"}
+                )
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "oidc_userinfo_lookup_failed", error_type=type(exc).__name__
+            )
+            raise _UserinfoUnavailableError() from exc
+        if response.status_code != 200:
+            logger.warning("oidc_userinfo_lookup_failed", status=response.status_code)
+            raise _UserinfoUnavailableError()
+        try:
+            userinfo = response.json()
+        except ValueError as exc:
+            logger.warning("oidc_userinfo_lookup_failed", error_type="invalid_json")
+            raise _UserinfoUnavailableError() from exc
+        if userinfo.get("sub") != claims.get("sub"):
+            logger.warning("oidc_userinfo_subject_mismatch")
+            raise _RequestRefusedError(_forbidden("userinfo subject mismatch"))
+        if userinfo.get("email_verified") is not True:
+            return None
+        email = str(userinfo.get("email") or "").strip().lower()
+        return email or None
+
+    def _onboarding_url(self) -> str:
+        return (
+            self.settings.CONTACT_OPS_ONBOARDING_URL
+            or self.settings.FRONTEND_URL
+        )
 
     def _org_claim_token_kind(self, claims: dict[str, Any]) -> str:
         """Classify an accepted Keycloak token for the org-claim check (R2-3).
@@ -1636,9 +2005,80 @@ def _role_from_scopes(scopes: list[Any]) -> str:
     return "CLIENT"
 
 
+def _active_membership_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in rows if str(row.get("status") or "") == "active"]
+
+
+def _select_human_tenant(rows: list[dict[str, Any]]) -> str | None:
+    """Pick the tenant for a verified human whose connector token has no tenant_id.
+
+    Returns the one active tenant, or None when the choice is ambiguous and the
+    caller must refuse with ``tenant_ambiguous``.
+
+    A single active membership resolves on its own. With several, the user's
+    home workspace is the one membership stamped ``is_default`` (the onboarding
+    path stamps exactly one). With NO default -- or MORE than one, which the DB
+    does not maintain -- there is no safe deterministic pick: choosing by
+    ``added_at`` (earliest) would silently route the user to a tenant they may
+    not intend, and a later-joined org would outrank their original workspace.
+    The resolver refuses with ``tenant_ambiguous`` (F3); the user picks
+    explicitly via switch-workspace. Never fall back to earliest.
+    """
+    if not rows:
+        return None
+    tenant_ids = {str(row["tenant_id"]) for row in rows if row.get("tenant_id")}
+    if len(tenant_ids) == 1:
+        return tenant_ids.pop()
+    # Rule (R7-2): several active memberships -> the single is_default one;
+    # zero or several defaults -> 403 tenant_ambiguous. Never pick the earliest.
+    defaults = [row for row in rows if bool(row.get("is_default"))]
+    if len(defaults) == 1:
+        return str(defaults[0]["tenant_id"])
+    return None
+
+
 def _forbidden(reason: str) -> Response:
     return Response(
         content=json.dumps({"error": "forbidden", "detail": reason}).encode(),
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
+
+
+def _tenant_ambiguous() -> Response:
+    return Response(
+        content=b'{"error":"tenant_ambiguous"}',
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
+
+
+def _no_account(onboarding_url: str) -> Response:
+    return Response(
+        content=json.dumps(
+            {"error": "no_account", "onboarding_url": onboarding_url}
+        ).encode(),
+        status_code=status.HTTP_403_FORBIDDEN,
+        media_type="application/json",
+    )
+
+
+def _membership_inactive() -> Response:
+    """403 when a membership row exists for the identity but none is active.
+
+    Removed / revoked / suspended / ended_claim rows (or active rows only in a
+    suspended / archived workspace) mean the account's access has ended. This
+    is NOT ``no_account``: there is no onboarding_url, and the answer must
+    never route the user to POST /api/auth/onboard, where it would provision a
+    fresh personal workspace for the removed account (R4-A).
+    """
+    return Response(
+        content=json.dumps(
+            {
+                "error": "membership_inactive",
+                "detail": "no active membership for this user",
+            }
+        ).encode(),
         status_code=status.HTTP_403_FORBIDDEN,
         media_type="application/json",
     )

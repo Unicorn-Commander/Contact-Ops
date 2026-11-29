@@ -98,6 +98,9 @@ class Settings(BaseSettings):
     GMAIL_CLIENT_SECRET: str = ""
     GMAIL_REDIRECT_URI: str = ""
     FRONTEND_URL: str = "https://contacts.example.com"
+    # Where a verified human with no Contact-Ops account is sent to start
+    # onboarding. Empty keeps the public app URL as the safe default.
+    CONTACT_OPS_ONBOARDING_URL: str = ""
     # Public self-serve signup (P-00075). DORMANT by default + BACKEND-driven (the
     # SPA fetches /api/auth/signup-config at the login screen, so flipping signup
     # on is a backend env change, NOT a frontend rebuild). SIGNUP_MODE: "suite" =
