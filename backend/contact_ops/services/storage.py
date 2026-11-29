@@ -35,6 +35,7 @@ import datetime as _dt
 import hashlib
 import hmac
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -57,6 +58,8 @@ class StorageBackend(Protocol):
     ) -> str: ...
 
     async def head(self, *, bucket: str, key: str) -> dict | None: ...
+
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]: ...
 
     async def delete(self, *, bucket: str, key: str) -> None: ...
 
@@ -120,6 +123,19 @@ class LocalFilesystemBackend:
         if path.exists():
             path.unlink()
 
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        base = self.root / bucket
+        if not base.exists():
+            return []
+        keys: list[str] = []
+        for path in base.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(base).as_posix()
+            if rel.startswith(prefix):
+                keys.append(rel)
+        return sorted(keys)
+
     async def put_bytes(
         self, *, bucket: str, key: str, body: bytes, content_type: str
     ) -> None:
@@ -172,6 +188,7 @@ class GarageS3Backend:
         key: str,
         expires_seconds: int,
         signed_headers: dict[str, str] | None = None,
+        extra_query: dict[str, str] | None = None,
     ) -> str:
         host = urlparse(self.endpoint).netloc
         now = _dt.datetime.now(tz=_dt.UTC)
@@ -193,6 +210,8 @@ class GarageS3Backend:
             "X-Amz-Expires": str(expires_seconds),
             "X-Amz-SignedHeaders": signed_header_names,
         }
+        if extra_query:
+            query.update(extra_query)
         canonical_query = "&".join(
             f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
             for k, v in sorted(query.items())
@@ -291,6 +310,23 @@ class GarageS3Backend:
         if response.status_code not in (200, 204, 404):
             response.raise_for_status()
 
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        # S3 ListObjectsV2 over the same SigV4 presign path. Keys are UUID-based
+        # (no XML metacharacters), so a flat <Key> scan is sufficient; the
+        # response is paginated by Garage at 1000 keys and a person's photo
+        # prefix never approaches that, so a single page is returned.
+        url = self._presign(
+            method="GET",
+            bucket=bucket,
+            key="",
+            expires_seconds=60,
+            extra_query={"list-type": "2", "prefix": prefix},
+        )
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(url)
+        response.raise_for_status()
+        return re.findall(r"<Key>(.*?)</Key>", response.text)
+
     async def put_bytes(
         self, *, bucket: str, key: str, body: bytes, content_type: str
     ) -> None:
@@ -385,6 +421,9 @@ class StorageService:
 
     async def head(self, *, bucket: str, key: str) -> dict | None:
         return await self._backend.head(bucket=bucket, key=key)
+
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        return await self._backend.list_keys(bucket=bucket, prefix=prefix)
 
     async def delete(self, *, bucket: str, key: str) -> None:
         await self._backend.delete(bucket=bucket, key=key)

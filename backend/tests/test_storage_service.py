@@ -90,7 +90,7 @@ def _garage_backend() -> GarageS3Backend:
     return GarageS3Backend(
         endpoint="https://garage.example.com",
         access_key="AKIAEXAMPLE",
-        secret_key="secret",
+        secret_key="not-a-real-secret",  # noqa: S106
     )
 
 
@@ -127,3 +127,20 @@ async def test_garage_presigned_get_does_not_bind_content_type() -> None:
     )
     q = parse_qs(urlparse(url).query)
     assert "content-type" not in q["X-Amz-SignedHeaders"][0].split(";")
+
+
+@pytest.mark.asyncio
+async def test_local_backend_list_keys_under_prefix(tmp_root: Path) -> None:
+    """F90: erasure lists every object under a person's prefix."""
+    backend = LocalFilesystemBackend(root=tmp_root)
+    person = "11111111-1111-1111-1111-111111111111"
+    other = "22222222-2222-2222-2222-222222222222"
+    for key in (
+        f"{person}/aaaa.jpg",
+        f"{person}/bbbb.png",
+        f"{other}/cccc.jpg",
+    ):
+        await backend.put_bytes(bucket="photos", key=key, body=b"x", content_type="image/jpeg")
+    found = await backend.list_keys(bucket="photos", prefix=f"{person}/")
+    assert found == [f"{person}/aaaa.jpg", f"{person}/bbbb.png"]
+    assert await backend.list_keys(bucket="photos", prefix="nope/") == []

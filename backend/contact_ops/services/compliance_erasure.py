@@ -588,16 +588,29 @@ async def _purge_external_best_effort(
         )
         svc = get_storage_service()
         removed: list[str] = []
+        objects_deleted = 0
         if slug:
-            # Photos are keyed by person id under the per-tenant photo bucket;
-            # delete is itself best-effort + idempotent (404 is fine).
+            # Photos are stored under the person's prefix as
+            # {person_id}/{asset_id}.{ext} (mcp/tools/photos.py), so an Art.17
+            # erasure must list every object under that prefix and delete each,
+            # not a single legacy "{person_id}.jpg" key that never existed.
             bucket = svc.photo_bucket(str(slug))
+            prefix = f"{person_id}/"
             try:
-                await svc.delete(bucket=bucket, key=f"{person_id}.jpg")
-                removed.append(bucket)
-            except Exception:  # noqa: BLE001 — per-object best effort
-                pass
-        out["garage"] = {"buckets_touched": removed}
+                keys = await svc.list_keys(bucket=bucket, prefix=prefix)
+            except Exception:  # noqa: BLE001 — listing is best effort
+                keys = []
+            for key in keys:
+                try:
+                    await svc.delete(bucket=bucket, key=key)
+                    objects_deleted += 1
+                except Exception:  # noqa: BLE001 — per-object best effort
+                    pass
+            removed.append(bucket)
+        out["garage"] = {
+            "buckets_touched": removed,
+            "objects_deleted": objects_deleted,
+        }
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "compliance.purge_external.garage_failed",

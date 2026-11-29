@@ -123,12 +123,18 @@ class _FakeVoiceService:
 class _FakeStorageService:
     def __init__(self) -> None:
         self.deleted: list[tuple[str, str]] = []
+        # bucket -> set of object keys present before the erasure runs.
+        self.objects: dict[str, set[str]] = {}
 
     def photo_bucket(self, tenant_slug: str) -> str:
         return f"contact-ops-photos-{tenant_slug}"
 
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        return sorted(k for k in self.objects.get(bucket, set()) if k.startswith(prefix))
+
     async def delete(self, *, bucket: str, key: str) -> None:
         self.deleted.append((bucket, key))
+        self.objects.get(bucket, set()).discard(key)
 
 
 class _FakeFalkorClient:
@@ -216,6 +222,13 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
     # Wire fakes into the three external planes the purge lazy-imports.
     fake_voice = _FakeVoiceService()
     fake_storage = _FakeStorageService()
+    photo_bucket = "contact-ops-photos-non-hipaa-org"
+    # Two photo objects under the person's prefix (the real key shape from
+    # mcp/tools/photos.py: {person_id}/{asset_id}.{ext}).
+    fake_storage.objects[photo_bucket] = {
+        f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg",
+        f"{pid}/bbbb2222-0000-0000-0000-000000000002.png",
+    }
     _FakeFalkorClient.calls = []
     _FakeFalkorClient.closed = False
     monkeypatch.setattr(
@@ -274,9 +287,15 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
     assert fake_voice.deleted_person_ids == [pid]
     assert summary["external"]["qdrant"] == {"deleted_points": 3}
 
-    photo_bucket = f"contact-ops-photos-{'non-hipaa-org'}"
-    assert (photo_bucket, f"{pid}.jpg") in fake_storage.deleted
+    # F90: every object under the person's photo prefix is purged, and the
+    # count is recorded in the erasure receipt.
     assert summary["external"]["garage"]["buckets_touched"] == [photo_bucket]
+    assert summary["external"]["garage"]["objects_deleted"] == 2
+    assert sorted(k for _b, k in fake_storage.deleted) == [
+        f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg",
+        f"{pid}/bbbb2222-0000-0000-0000-000000000002.png",
+    ]
+    assert fake_storage.objects[photo_bucket] == set()
 
     assert _FakeFalkorClient.closed is True
     assert len(_FakeFalkorClient.calls) == 1
