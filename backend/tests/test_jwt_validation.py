@@ -642,9 +642,6 @@ class _MappingRows:
     def all(self):
         return self._rows
 
-    def first(self):
-        return self._rows[0] if self._rows else None
-
     def scalar_one_or_none(self):
         # The any-row existence check (R4-A) reads the first row's value.
         # Return it faithfully (True/False) instead of a hardcoded truthy.
