@@ -351,3 +351,86 @@ async def test_owner_grant_with_real_separate_audit_transaction(db_engine, monke
         events = row.all()
         assert len(events) == 1
         assert "sensitive-proof" not in str(events)
+
+
+# --- Round 2 findings 5 and 6: the Brigade verify runs OFF the event loop on
+# both call sites (JWT middleware and this tool). The sync verify can block on a
+# JWKS fetch or on the cache lock; on the loop that stalls every request. ---
+
+
+def test_both_call_sites_are_bound_to_the_async_verify_wrapper():
+    import contact_ops.middleware.jwt_validation as auth
+    from contact_ops.services import brigade_jwt_verifier
+
+    assert auth.verify_brigade_jwt is brigade_jwt_verifier.verify_brigade_jwt_async
+    assert reader.verify_brigade_jwt is brigade_jwt_verifier.verify_brigade_jwt_async
+
+
+def _record_verify_thread(monkeypatch, claims):
+    """Patch the SYNC verify (the real work) and record which thread runs it.
+    The call sites' own binding is left as production has it."""
+    import threading
+
+    from contact_ops.services import brigade_jwt_verifier
+
+    seen = {}
+
+    def _sync_verify(token):
+        seen["thread"] = threading.get_ident()
+        seen["token"] = token
+        return claims
+
+    monkeypatch.setattr(brigade_jwt_verifier, "verify_brigade_jwt", _sync_verify)
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_middleware_brigade_verify_runs_off_the_event_loop(monkeypatch):
+    import threading
+
+    import contact_ops.middleware.jwt_validation as auth
+
+    seen = _record_verify_thread(monkeypatch, None)
+    middleware = auth.JWTValidationMiddleware(lambda *args: None, get_settings())
+
+    assert await middleware._validate_brigade("short-lived-token") is None
+    assert seen["token"] == "short-lived-token"
+    assert seen["thread"] != threading.get_ident(), "Brigade verify ran on the event loop"
+
+
+@pytest.mark.asyncio
+async def test_customer_reader_verify_runs_off_the_event_loop(monkeypatch):
+    import threading
+
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {"id": TENANT, "hipaa_mode": False}
+
+    class DB:
+        def __init__(self):
+            self.statements = []
+
+        async def execute(self, statement, params=None):
+            self.statements.append(str(statement))
+            return Result()
+
+    seen = _record_verify_thread(monkeypatch, None)
+    db = DB()
+    ctx = SimpleNamespace(
+        tenant_id=uuid.UUID(TENANT),
+        user_id=TENANT,
+        db=db,
+        claims={"iss": get_settings().KEYCLOAK_ISSUER, "scope": "tenant:write membership:write"},
+    )
+    req = reader.ConnectCustomerReaderInput(reader_proof=SecretStr("sensitive-proof-token-123"))
+
+    # The verify answers "not valid": the tool refuses, having asked off the loop.
+    with pytest.raises(ToolError):
+        await reader.connect_customer_ops_reader(ctx, req)
+    assert seen["token"] == "sensitive-proof-token-123"
+    assert seen["thread"] != threading.get_ident(), "Brigade verify ran on the event loop"
+    # Only the owner check ran: nothing was written for a refused proof.
+    assert len(db.statements) == 1 and "FOR SHARE" in db.statements[0]
