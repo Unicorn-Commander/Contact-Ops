@@ -11,6 +11,10 @@ application gate ``load_person`` (tags / relationships / photo / voice all call
 it before any write) and, for unlink, the ``tenant_visibility`` filter. Removing
 that gate turns every assertion red (see REPORT.md).
 
+CNT-ISO-FU-1a adds a positive control per refused door: tenant A running the
+same call on its OWN person succeeds and writes, so a refusal cannot pass
+because the door is simply broken.
+
 Requires the testcontainers/CI Postgres (Docker); not runnable without it.
 """
 # ruff: noqa: E501
@@ -71,6 +75,39 @@ async def _count(db, model, *conditions) -> int:
     for cond in conditions:
         stmt = stmt.where(cond)
     return int(await db.scalar(stmt) or 0)
+
+
+async def _add_person_a2(db, tenant_a: uuid.UUID) -> uuid.UUID:
+    pid = uuid.uuid4()
+    await db.execute(
+        text(
+            "INSERT INTO persons (id, display_name, canonical_owner_tenant_id) "
+            "VALUES (:id, 'Person A2', :tid)"
+        ),
+        {"id": pid, "tid": tenant_a},
+    )
+    await db.flush()
+    return pid
+
+
+class _StubStorage:
+    """Offline stand-in for the Garage storage service (CNT-ISO-FU-1a).
+
+    The photo / voice positive controls must reach the row-writing code past
+    the ``load_person`` gate; only the presigned-URL handout is stubbed, so
+    the DB writes (MediaAsset + Photo / VoiceSample) stay real.
+    """
+
+    DEFAULT_PUT_TTL_SECONDS = 600
+
+    def photo_bucket(self, slug: str) -> str:
+        return f"{slug}-photos"
+
+    def voice_bucket(self, slug: str) -> str:
+        return f"{slug}-voice"
+
+    async def presigned_put_url(self, *, bucket: str, key: str, content_type: str) -> str:
+        return f"https://storage.example.com/{bucket}/{key}?sig=test"
 
 
 @pytest.mark.asyncio
@@ -209,3 +246,89 @@ async def test_upload_voice_sample_foreign_person_fails(db_session, person_name_
     db_session.expunge_all()
     assert await _count(db_session, VoiceSample, VoiceSample.person_id == s["person_b"]) == 0
     assert await _count(db_session, MediaAsset, MediaAsset.tenant_id == s["tenant_a"]) == 0
+
+
+# ── CNT-ISO-FU-1a: positive controls on the SAME door as each refusal ───────
+#
+# Each refusal above must be the tenant fence, not a broken door: tenant A
+# running the identical call on its OWN row succeeds and writes.
+
+
+@pytest.mark.asyncio
+async def test_tag_own_person_succeeds_positive_control(db_session, person_name_setup, monkeypatch):  # noqa: F811,E501
+    s = person_name_setup
+    monkeypatch.setattr(tags, "emit_action_event", AsyncMock(return_value=None))
+    owner = _ctx(s["tenant_a"], db_session)
+
+    out = await tags.tag_person(owner, tags.TagPersonInput(person_id=s["person_a"], tags=["vip"]))
+    assert out.status == "applied"
+    assert out.added == ["vip"]
+
+    db_session.expunge_all()
+    assert await _count(
+        db_session, PersonTenantMembership,
+        PersonTenantMembership.person_id == s["person_a"],
+        PersonTenantMembership.tenant_id == s["tenant_a"],
+    ) == 1
+    assert await _count(db_session, Tag, Tag.tenant_id == s["tenant_a"], Tag.slug == "vip") == 1
+
+
+@pytest.mark.asyncio
+async def test_link_relationship_own_persons_succeeds_positive_control(db_session, person_name_setup, monkeypatch):  # noqa: F811,E501
+    s = person_name_setup
+    monkeypatch.setattr(relationships, "emit_action_event", AsyncMock(return_value=None))
+    owner = _ctx(s["tenant_a"], db_session)
+    person_a2 = await _add_person_a2(db_session, s["tenant_a"])
+
+    seeded = await relationships.link_relationship(
+        owner,
+        relationships.LinkRelationshipInput(
+            from_person_id=s["person_a"],
+            to_person_id=person_a2,
+            relation_type="colleague",
+        ),
+    )
+    await db_session.flush()
+    edge = await db_session.get(PersonPersonRelation, seeded.edge_id)
+    assert edge is not None and edge.ended_at is None
+
+
+@pytest.mark.asyncio
+async def test_upload_photo_own_person_succeeds_positive_control(db_session, person_name_setup, monkeypatch):  # noqa: F811,E501
+    s = person_name_setup
+    monkeypatch.setattr(photos, "emit_action_event", AsyncMock(return_value=None))
+    monkeypatch.setattr(photos, "get_storage_service", lambda: _StubStorage())
+    owner = _ctx(s["tenant_a"], db_session)
+
+    out = await photos.upload_photo(
+        owner,
+        photos.UploadPhotoInput(
+            person_id=s["person_a"], content_type="image/jpeg", byte_size=1024
+        ),
+    )
+    assert out.status == "pending_upload"
+
+    db_session.expunge_all()
+    assert await _count(db_session, Photo, Photo.person_id == s["person_a"]) == 1
+    assert await _count(db_session, MediaAsset, MediaAsset.tenant_id == s["tenant_a"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_upload_voice_sample_own_person_succeeds_positive_control(db_session, person_name_setup, monkeypatch):  # noqa: F811,E501
+    s = person_name_setup
+    monkeypatch.setattr(voice, "emit_action_event", AsyncMock(return_value=None))
+    monkeypatch.setattr(voice, "get_storage_service", lambda: _StubStorage())
+    owner = _ctx(s["tenant_a"], db_session)
+
+    out = await voice.upload_voice_sample(
+        owner,
+        voice.UploadVoiceSampleInput(
+            person_id=s["person_a"], content_type="audio/wav", byte_size=2048,
+            duration_seconds=3.0,
+        ),
+    )
+    assert out.status == "pending_upload"
+
+    db_session.expunge_all()
+    assert await _count(db_session, VoiceSample, VoiceSample.person_id == s["person_a"]) == 1
+    assert await _count(db_session, MediaAsset, MediaAsset.tenant_id == s["tenant_a"]) == 1

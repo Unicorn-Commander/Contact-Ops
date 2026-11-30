@@ -11,6 +11,8 @@ enumerate a vCard owned by tenant B:
 
 A positive control runs the same GET as tenant B's principal and gets 200, so
 the 404 is the per-request tenant binding + RLS, not a broken fixture.
+CNT-ISO-FU-1a adds the matching DELETE positive control (owner deletes its own
+card, gets 204).
 
 The fence is the per-request ``bind_tenant`` (app.tenant_id GUC) plus Postgres
 RLS on ``persons``; the request path runs under the unprivileged
@@ -244,6 +246,20 @@ async def test_delete_foreign_vcard_404_and_row_unchanged(monkeypatch: pytest.Mo
     assert response.status_code == 404
     # tenant B's person is still canonical (not soft-deleted by tenant A).
     assert await _merge_status(s["engine"], s["tenant_b"], s["person_b"]) == "canonical"
+
+
+async def test_delete_own_vcard_positive_control(monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict) -> None:  # noqa: E501
+    """CNT-ISO-FU-1a: the DELETE door works for the owner.
+
+    The 404 above must be the tenant fence, not a broken route: tenant B's
+    principal deleting its OWN card on the same code path gets 204 (the
+    session opener rolls the soft-delete back, so the committed row is
+    untouched for teardown either way).
+    """
+    s = carddav_two_tenants
+    monkeypatch.setattr(rd, "resolve_principal", _fake_resolve(_principal("u-b", s["tenant_b"], s["slug_b"])))
+    response = await rd.delete_vcard("u-b", s["slug_b"], f"{s['uid_b']}.vcf", _FakeRequest())  # type: ignore[arg-type]
+    assert response.status_code == 204
 
 
 async def test_propfind_and_report_hide_foreign_cards(monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict) -> None:  # noqa: E501
