@@ -73,6 +73,15 @@ class ConnectorReconnectRequiredError(RuntimeError):
     """Raised when stored OAuth consent is no longer refreshable."""
 
 
+# Fixed, owner-visible text for a revoked or expired OAuth grant. A constant, so
+# it can be stored in run history and ``last_error`` without carrying anything
+# from the provider. The frontend shows it as is.
+RECONNECT_REQUIRED_MESSAGE = (
+    "reconnect_required: OAuth refresh failed with invalid_grant; "
+    "the account revoked consent or the refresh token expired"
+)
+
+
 def token_needs_refresh(payload: dict[str, Any], *, skew_seconds: int = 300) -> bool:
     """True when the access token is missing, unparseable, or within ``skew_seconds`` of expiry.
 
@@ -212,16 +221,12 @@ async def _refresh_and_persist_if_needed(
         )
     except Exception as exc:
         if _is_invalid_grant(exc):
-            message = (
-                "reconnect_required: OAuth refresh failed with invalid_grant; "
-                "the account revoked consent or the refresh token expired"
-            )
             await _mark_connector_error(
                 tenant_id=tenant_id,
                 connector_id=connector_id,
-                message=message,
+                message=RECONNECT_REQUIRED_MESSAGE,
             )
-            raise ConnectorReconnectRequiredError(message) from exc
+            raise ConnectorReconnectRequiredError(RECONNECT_REQUIRED_MESSAGE) from exc
         raise
     if changed:
         await _persist_connector_payload(tenant_id, connector_id, connector.payload)
@@ -240,7 +245,15 @@ def _classify_connector_error(exc: BaseException) -> str:
     HTTP status where there is one), never the raw upstream text — which can
     name the provider host or echo an upstream body. The raw text goes to the
     log, redacted and truncated, with the exception class.
+
+    A revoked or expired OAuth grant is the one case with an owner action
+    attached ("reconnect"): it keeps the fixed ``reconnect_required: ...`` text
+    that ``_refresh_and_persist_if_needed`` already wrote to ``last_error``, so
+    recording the failed run does not overwrite it with a bare "error". That
+    text is a constant built in this module, never upstream text.
     """
+    if isinstance(exc, ConnectorReconnectRequiredError):
+        return RECONNECT_REQUIRED_MESSAGE
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         if code in (401, 403):

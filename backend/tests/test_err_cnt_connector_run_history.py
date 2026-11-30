@@ -66,6 +66,10 @@ def test_classify_connector_error_tokens() -> None:
     assert _classify_connector_error(_status_error(403)) == "auth_failed:403"
     assert _classify_connector_error(_status_error(503)) == "error:503"
     assert _classify_connector_error(ValueError(_LEAK)) == "error"
+    # Round 2 finding 2: a revoked grant keeps its owner-actionable text.
+    reconnect = base.ConnectorReconnectRequiredError(base.RECONNECT_REQUIRED_MESSAGE)
+    assert _classify_connector_error(reconnect) == base.RECONNECT_REQUIRED_MESSAGE
+    assert base.RECONNECT_REQUIRED_MESSAGE.startswith("reconnect_required: ")
 
 
 @pytest.mark.asyncio
@@ -99,3 +103,80 @@ async def test_run_connector_pull_stores_classified_token_not_raw(monkeypatch) -
     assert failure["error_class"] == "ConnectError"
     # The logged message keeps the host for diagnosis but drops the query secret.
     assert "SECRET" not in failure["error"]
+
+
+class _RevokedConnector(Connector):
+    """A connector whose OAuth refresh answers invalid_grant (consent revoked)."""
+
+    provider = "gmail"
+
+    def __init__(self) -> None:
+        super().__init__({})
+        self.pulled = False
+
+    async def ensure_fresh_token(self) -> bool:
+        request = httpx.Request(
+            "POST", "https://oauth2.googleapis.test/token?client_secret=SECRET"
+        )
+        response = httpx.Response(
+            400,
+            request=request,
+            json={"error": "invalid_grant", "error_description": "Token has been revoked SECRET"},
+        )
+        raise httpx.HTTPStatusError("boom SECRET", request=request, response=response)
+
+    async def pull(self, ctx: MCPContext, since: datetime | None) -> list[CanonicalImportRecord]:
+        self.pulled = True
+        return []
+
+
+@pytest.mark.asyncio
+async def test_revoked_grant_keeps_reconnect_required_in_last_error(monkeypatch) -> None:
+    """Round 2 finding 2: recording the failed run must not replace
+    ``reconnect_required: ...`` with a bare "error".
+
+    The refresh path writes last_error first (``_mark_connector_error``), then
+    the failed run is recorded (``_persist_run_failure``), which writes
+    last_error again. Both writes land in ``last_error`` here in call order, as
+    they do on connector_configs.
+    """
+    last_error: list[str] = []
+    run_history: list[str] = []
+
+    async def _fake_start_run(_ctx, _connector_id, _triggered_by):
+        return uuid.UUID("00000000-0000-0000-0000-000000000099")
+
+    async def _fake_mark(*, tenant_id, connector_id, message):
+        last_error.append(message)
+
+    async def _fake_persist_failure(_ctx, _connector_id, _triggered_by, result, error_message):
+        run_history.append(error_message)
+        last_error.append(error_message)
+        assert result.errors == [error_message]
+
+    monkeypatch.setattr(base, "_start_run", _fake_start_run)
+    monkeypatch.setattr(base, "_mark_connector_error", _fake_mark)
+    monkeypatch.setattr(base, "_persist_run_failure", _fake_persist_failure)
+
+    connector = _RevokedConnector()
+    with capture_logs() as logs:
+        with pytest.raises(base.ConnectorReconnectRequiredError):
+            await run_connector_pull(
+                ctx=_ctx(),
+                connector_id=uuid.UUID("00000000-0000-0000-0000-000000000010"),
+                connector=connector,
+                dry_run=True,
+            )
+
+    assert connector.pulled is False
+    # Two writes, and the LAST one (what the owner sees) still says reconnect.
+    assert len(last_error) == 2
+    assert last_error[-1].startswith("reconnect_required: ")
+    assert last_error[-1] == last_error[0] == base.RECONNECT_REQUIRED_MESSAGE
+    assert run_history == [base.RECONNECT_REQUIRED_MESSAGE]
+    assert "SECRET" not in "".join(last_error)
+
+    failure = next(x for x in logs if x.get("event") == "connector_pull_failed")
+    assert failure["error_class"] == "ConnectorReconnectRequiredError"
+    assert failure["reason"] == base.RECONNECT_REQUIRED_MESSAGE
+    assert "SECRET" not in str(failure)
