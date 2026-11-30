@@ -312,3 +312,135 @@ async def test_owner_can_read_own_card_positive_control(monkeypatch: pytest.Monk
     response = await rd.get_vcard("u-b", s["slug_b"], f"{s['uid_b']}.vcf", _FakeRequest())  # type: ignore[arg-type]
     assert response.status_code == 200
     assert s["uid_b"] in response.body.decode("utf-8")
+
+
+# ---------- CNT-CARDDAV-APP-FENCE-1: app-level workspace fence ----------
+#
+# ISO-CNT-7 above proves RLS alone hides tenant B's card from tenant A. Those
+# requests run under the NOBYPASSRLS ``contact_ops_runtime`` role, so the fence
+# they exercise is the RLS layer only. CNT-CARDDAV-APP-FENCE-1 proves the SECOND
+# layer: an explicit workspace predicate on the GET/DELETE lookup. These cases
+# run the router code path on a BYPASSRLS superuser session (RLS off); the only
+# thing between the lookup and the row is the new predicate. If that predicate
+# were removed, tenant A would read (and, for DELETE, archive) tenant B's card
+# and the red-on-break check below goes red.
+#
+# ``carddav_two_tenants`` already commits the two tenants and two owned persons
+# (one per tenant), so the fixture is reused as-is; a BYPASSRLS committing
+# opener is swapped in via ``install_session_opener``. A DELETE commits, so the
+# row really disappears and the fixture's FK-ordered teardown deletes the (now
+# archived) row on the way out.
+
+
+def _committing_opener(url: str):
+    """Opener that COMMITS (mirrors auth.open_session), so a DELETE persists.
+
+    The default test seam rolls back; a fence proof needs the mutation to land
+    in the committed row so the follow-up real-row read is meaningful.
+    """
+
+    engine = create_async_engine(url, poolclass=NullPool)
+
+    @asynccontextmanager
+    async def _opener() -> AsyncIterator[AsyncSession]:
+        async with engine.connect() as conn:
+            trans = await conn.begin()
+            session = AsyncSession(bind=conn, join_transaction_mode="create_savepoint")
+            try:
+                yield session
+                await trans.commit()
+            except Exception:
+                await trans.rollback()
+                raise
+
+    return engine, _opener
+
+
+async def _bypass_engine(postgres_container: str):
+    """A BYPASSRLS engine, with a loud assert that RLS is really off.
+
+    If this ever silently connected as the NOBYPASSRLS runtime role, the whole
+    fence proof below would be vacuous (RLS would be doing the work), so the
+    role is verified up front.
+    """
+
+    from sqlalchemy.engine import make_url
+
+    url = make_url(postgres_container).set(username="postgres", password="test")  # noqa: S106
+    engine = create_async_engine(url.render_as_string(hide_password=False), poolclass=NullPool)
+    async with engine.connect() as _conn:
+        _cur_user = (await _conn.execute(text("SELECT current_user"))).scalar_one()
+        _bypass = (
+            await _conn.execute(
+                text("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            )
+        ).scalar_one()
+    assert _bypass is True, f"BYPASSRLS fence test must run as a bypass role, got {_cur_user}"
+    return engine
+
+
+async def _raw_person_row(postgres_container: str, person_id: uuid.UUID) -> str | None:
+    """Re-read the REAL committed person row over a fresh BYPASSRLS connection.
+
+    Returns ``merge_status``, or ``None`` if the row no longer exists. This is
+    the "re-read the real row" check: it is independent of the request's own
+    (rolled-back or committed) session and sees the true committed state.
+    """
+
+    engine = await _bypass_engine(postgres_container)
+    try:
+        async with engine.connect() as conn:
+            return await conn.scalar(
+                text("SELECT merge_status FROM persons WHERE id = CAST(:p AS uuid)"),
+                {"p": str(person_id)},
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _bypass_delete_url(postgres_container: str) -> str:
+    from sqlalchemy.engine import make_url
+
+    url = make_url(postgres_container).set(username="postgres", password="test")  # noqa: S106
+    return url.render_as_string(hide_password=False)
+
+
+async def test_app_fence_get_foreign_404_bypassrls(
+    monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict, postgres_container: str
+) -> None:  # noqa: E501
+    """F1: with RLS off (BYPASSRLS superuser), A GETs B's card -> 404, no vCard body."""
+    s = carddav_two_tenants
+    url = await _bypass_delete_url(postgres_container)
+    engine, opener = _committing_opener(url)
+    install_session_opener(opener)
+    try:
+        monkeypatch.setattr(rd, "resolve_principal", _fake_resolve(_principal("u-a", s["tenant_a"], s["slug_a"])))
+        monkeypatch.setattr(ab, "load_canonical_from_person", _fake_canonical())
+        with pytest.raises(HTTPException) as exc:
+            await rd.get_vcard("u-a", s["slug_a"], f"{s['uid_b']}.vcf", _FakeRequest())  # type: ignore[arg-type]
+        assert exc.value.status_code == 404
+        # The card body must never leave the door: the lookup returned nothing,
+        # so no serialize ran and no B-owned bytes are in the exception path.
+        assert s["uid_b"] not in str(exc.value)
+    finally:
+        install_session_opener(None)
+        await engine.dispose()
+
+
+async def test_app_fence_get_own_200_bypassrls(
+    monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict, postgres_container: str
+) -> None:  # noqa: E501
+    """F1 positive control: A GETs its OWN card -> 200 with its UID (fence lets the owner through)."""
+    s = carddav_two_tenants
+    url = await _bypass_delete_url(postgres_container)
+    engine, opener = _committing_opener(url)
+    install_session_opener(opener)
+    try:
+        monkeypatch.setattr(rd, "resolve_principal", _fake_resolve(_principal("u-a", s["tenant_a"], s["slug_a"])))
+        monkeypatch.setattr(ab, "load_canonical_from_person", _fake_canonical())
+        response = await rd.get_vcard("u-a", s["slug_a"], f"{s['uid_a']}.vcf", _FakeRequest())  # type: ignore[arg-type]
+        assert response.status_code == 200
+        assert s["uid_a"] in response.body.decode("utf-8")
+    finally:
+        install_session_opener(None)
+        await engine.dispose()

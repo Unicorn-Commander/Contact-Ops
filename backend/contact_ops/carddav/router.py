@@ -33,7 +33,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from lxml import etree
-from sqlalchemy import select
+from sqlalchemy import exists, select
 
 from contact_ops.carddav import addressbook as ab
 from contact_ops.carddav import reports
@@ -49,7 +49,7 @@ from contact_ops.carddav.etag import (
     quote_etag,
 )
 from contact_ops.carddav.vcard_serialize import serialize_canonical_to_vcard
-from contact_ops.models import Person
+from contact_ops.models import Person, PersonTenantMembership
 
 
 logger = structlog.get_logger(__name__)
@@ -278,7 +278,9 @@ async def propfind_vcard(
 
     async with auth_session() as session:
         await bind_tenant(session, principal.tenant_id, uc_uid=principal.user_id)
-        person = await _find_person_by_uid(session, vcard_uid=vcard_uid)
+        person = await _find_person_by_uid(
+            session, vcard_uid=vcard_uid, tenant_id=principal.tenant_id
+        )
         if person is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="vcard not found")
         canonical = await ab.load_canonical_from_person(
@@ -325,7 +327,9 @@ async def get_vcard(
 
     async with auth_session() as session:
         await bind_tenant(session, principal.tenant_id, uc_uid=principal.user_id)
-        person = await _find_person_by_uid(session, vcard_uid=vcard_uid)
+        person = await _find_person_by_uid(
+            session, vcard_uid=vcard_uid, tenant_id=principal.tenant_id
+        )
         if person is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="vcard not found")
         canonical = await ab.load_canonical_from_person(
@@ -389,7 +393,9 @@ async def put_vcard(
 
     async with auth_session() as session:
         await bind_tenant(session, principal.tenant_id, uc_uid=principal.user_id)
-        existing = await _find_person_by_uid(session, vcard_uid=vcard_uid)
+        existing = await _find_person_by_uid(
+            session, vcard_uid=vcard_uid, tenant_id=principal.tenant_id
+        )
         current_etag = existing.etag if existing else None
         enforce_preconditions(
             if_match=if_match, if_none_match=if_none_match, current=current_etag
@@ -458,7 +464,9 @@ async def delete_vcard(
 
     async with auth_session() as session:
         await bind_tenant(session, principal.tenant_id, uc_uid=principal.user_id)
-        person = await _find_person_by_uid(session, vcard_uid=vcard_uid)
+        person = await _find_person_by_uid(
+            session, vcard_uid=vcard_uid, tenant_id=principal.tenant_id
+        )
         current_etag = person.etag if person else None
         enforce_preconditions(if_match=if_match, if_none_match=None, current=current_etag)
         if person is None:
@@ -525,7 +533,9 @@ async def _report_multiget(principal: CarddavPrincipal, body: bytes) -> Response
     async with auth_session() as session:
         await bind_tenant(session, principal.tenant_id, uc_uid=principal.user_id)
         for uid in uids:
-            person = await _find_person_by_uid(session, vcard_uid=uid)
+            person = await _find_person_by_uid(
+                session, vcard_uid=uid, tenant_id=principal.tenant_id
+            )
             href = reports.vcard_href(
                 base="/carddav",
                 user_id=principal.user_id,
@@ -678,14 +688,36 @@ async def _find_person_by_uid(
     session: Any,
     *,
     vcard_uid: str,
+    tenant_id: uuid.UUID,
 ) -> Person | None:
-    """Resolve a Person row by ``vcard_uid``. Tries the UUID-form first."""
+    """Resolve a Person row by ``vcard_uid``. Tries the UUID-form first.
+
+    The workspace fence is explicit (CNT-CARDDAV-APP-FENCE-1): the SELECT is
+    scoped to the requesting tenant the same way the PROPFIND/REPORT
+    doors and the REST reads are, so a card is only resolved when the
+    tenant owns it or holds a non-archived membership. RLS remains the
+    second layer.
+    """
 
     if not vcard_uid:
         return None
+    # Explicit workspace fence: owned by the tenant, or shared into it via a
+    # non-archived membership. Mirrors list_addressbook_members in addressbook.py
+    # (the sibling CardDAV door); RLS is the independent second layer.
+    tenant_clause = (
+        Person.canonical_owner_tenant_id == tenant_id
+    ) | (
+        exists(
+            select(PersonTenantMembership.person_id).where(
+                PersonTenantMembership.person_id == Person.id,
+                PersonTenantMembership.tenant_id == tenant_id,
+                PersonTenantMembership.visibility != "archived",
+            )
+        )
+    )
     # Direct vcard_uid match (this is the production happy path).
     result = await session.scalar(
-        select(Person).where(Person.vcard_uid == vcard_uid)
+        select(Person).where(Person.vcard_uid == vcard_uid, tenant_clause)
     )
     if result is not None:
         return result
@@ -694,7 +726,12 @@ async def _find_person_by_uid(
         candidate = uuid.UUID(vcard_uid.replace("urn:uuid:", "", 1))
     except ValueError:
         return None
-    return await session.get(Person, candidate)
+    row = await session.get(Person, candidate)
+    if row is not None and row.id is not None and not await session.scalar(
+        select(tenant_clause).where(Person.id == row.id)
+    ):
+        return None
+    return row
 
 
 def _assert_principal_owns(
