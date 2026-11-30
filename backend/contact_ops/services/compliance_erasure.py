@@ -40,6 +40,8 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from contact_ops.observability.error_text import describe_exception
+
 logger = structlog.get_logger(__name__)
 
 
@@ -587,17 +589,78 @@ async def _purge_external_best_effort(
             text("SELECT slug FROM tenants WHERE id = :tid"), {"tid": tenant_id}
         )
         svc = get_storage_service()
-        removed: list[str] = []
+        touched: list[str] = []
+        list_failed: list[str] = []
+        objects_deleted = 0
+        objects_failed = 0
         if slug:
-            # Photos are keyed by person id under the per-tenant photo bucket;
-            # delete is itself best-effort + idempotent (404 is fine).
-            bucket = svc.photo_bucket(str(slug))
-            try:
-                await svc.delete(bucket=bucket, key=f"{person_id}.jpg")
-                removed.append(bucket)
-            except Exception:  # noqa: BLE001 — per-object best effort
-                pass
-        out["garage"] = {"buckets_touched": removed}
+            # Photos AND voice samples are stored under the person's prefix as
+            # {person_id}/{asset_id}.{ext} (mcp/tools/photos.py, voice.py), each
+            # in its own per-tenant bucket, so an Art.17 erasure must list every
+            # object under that prefix in both buckets and delete each, not a
+            # single legacy "{person_id}.jpg" key that never existed.
+            prefix = f"{person_id}/"
+            for bucket in (svc.photo_bucket(str(slug)), svc.voice_bucket(str(slug))):
+                try:
+                    keys = await svc.list_keys(bucket=bucket, prefix=prefix)
+                except Exception as exc:  # noqa: BLE001
+                    # A listing that fails means NOTHING under this bucket was
+                    # purged. Never report that as a clean purge: log it and
+                    # stamp the receipt below. The text is redacted: an httpx
+                    # error names the presigned URL, signature included.
+                    logger.warning(
+                        "compliance.purge_external.garage_list_failed",
+                        tenant_id=tenant_id,
+                        person_id=person_id,
+                        bucket=bucket,
+                        error_class=type(exc).__name__,
+                        error=describe_exception(exc),
+                    )
+                    list_failed.append(bucket)
+                    continue
+                touched.append(bucket)
+                for key in keys:
+                    if not key.startswith(prefix):
+                        # Defence in depth on a delete loop: the listing is
+                        # trusted to filter by prefix, so a key outside the
+                        # person's prefix means the listing is wrong. Do not
+                        # delete it, and do not call the purge clean.
+                        logger.warning(
+                            "compliance.purge_external.garage_key_outside_prefix",
+                            tenant_id=tenant_id,
+                            person_id=person_id,
+                            bucket=bucket,
+                        )
+                        objects_failed += 1
+                        continue
+                    try:
+                        await svc.delete(bucket=bucket, key=key)
+                        objects_deleted += 1
+                    except Exception as exc:  # noqa: BLE001
+                        # Keep going (the other objects can still be purged),
+                        # but count it and log it: this object is still there.
+                        logger.warning(
+                            "compliance.purge_external.garage_delete_failed",
+                            tenant_id=tenant_id,
+                            person_id=person_id,
+                            bucket=bucket,
+                            key=key,
+                            error_class=type(exc).__name__,
+                            error=describe_exception(exc),
+                        )
+                        objects_failed += 1
+        garage: dict[str, Any] = {
+            "buckets_touched": touched,
+            "objects_deleted": objects_deleted,
+            "objects_failed": objects_failed,
+        }
+        if list_failed or objects_failed:
+            # Same fixed token as a total failure (ERR-CNT-2: no raw detail in
+            # the answer), with the counts, so a receipt with objects left
+            # behind can never read as a clean purge.
+            garage["error"] = "external_purge_failed"
+            garage["buckets_list_failed"] = list_failed
+        out["garage"] = garage
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "compliance.purge_external.garage_failed",

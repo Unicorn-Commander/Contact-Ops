@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from typing import Any
 
@@ -14,7 +15,9 @@ from contact_ops.mcp.errors import INSUFFICIENT_ROLE, VALIDATION_FAILED, ToolErr
 from contact_ops.mcp.rbac import require_scopes
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, register
-from contact_ops.services.brigade_jwt_verifier import verify_brigade_jwt
+from contact_ops.services.brigade_jwt_verifier import (
+    verify_brigade_jwt_async as verify_brigade_jwt,
+)
 
 
 def customer_reader_subject(claims: dict[str, Any] | None, tenant_id: str) -> str:
@@ -78,7 +81,14 @@ async def connect_customer_ops_reader(
         raise ToolError(
             VALIDATION_FAILED, "Customer reader connections require a separate HIPAA review"
         )
+    # ``verify_brigade_jwt`` is the off-event-loop async wrapper (same binding as
+    # the JWT middleware): the verify can block on a JWKS fetch or on the cache
+    # lock, and this handler holds the FOR SHARE row locks above while it waits,
+    # so it must not do that on the event loop. Tests patch the name with a plain
+    # sync callable, so await only when the result is awaitable.
     claims = verify_brigade_jwt(req.reader_proof.get_secret_value())
+    if inspect.isawaitable(claims):
+        claims = await claims
     subject = customer_reader_subject(claims, str(ctx.tenant_id))
     if subject == str(ctx.user_id):
         raise ToolError(VALIDATION_FAILED, "service and owner must be different identities")

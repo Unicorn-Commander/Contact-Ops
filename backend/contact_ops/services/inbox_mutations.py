@@ -207,15 +207,13 @@ async def approve_proposal(
                 f"typed phrase did not match expected (expected {expected!r})",
             )
 
-    if row["event_type"] == "person.create":
-        await _apply_person_create_proposal(
-            db=app_db or db,
-            tenant_id=tenant_id,
-            proposal_id=proposal_id,
-        )
-
-    # Flip action_event to applied
-    await db.execute(
+    # Claim the proposal atomically BEFORE any real-world effect. The UPDATE only
+    # matches while the row is still 'proposed', so exactly one racing approver
+    # (a human vs the confidence_approver pipeline, or two humans) wins the
+    # proposed -> applied transition; the loser sees zero rows and applies
+    # nothing. Without the status guard a concurrent pair could each pass the
+    # read check above and apply the proposal twice (e.g. person.create twice).
+    claim = await db.execute(
         text(
             """
             UPDATE action_event
@@ -224,6 +222,8 @@ async def approve_proposal(
                 time_to_decide_seconds = COALESCE(:ttd, time_to_decide_seconds),
                 snoozed_until = NULL
             WHERE event_id = CAST(:id AS uuid)
+              AND status = 'proposed'
+            RETURNING event_id
             """
         ),
         {
@@ -232,6 +232,20 @@ async def approve_proposal(
             "ttd": time_to_decide_sec,
         },
     )
+    if claim.first() is None:
+        # Lost the race (or already decided between the read above and now):
+        # apply nothing, answer "already decided".
+        raise InboxMutationError(
+            "ALREADY_RESOLVED",
+            "proposal already decided",
+        )
+
+    if row["event_type"] == "person.create":
+        await _apply_person_create_proposal(
+            db=app_db or db,
+            tenant_id=tenant_id,
+            proposal_id=proposal_id,
+        )
 
     # Realize the proposal's real-world effect when it needs more than a status
     # flip. A dedup.propose_merge approval actually merges the two person records
