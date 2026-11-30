@@ -126,6 +126,14 @@ class UploadPhotoOutput(ToolOutput):
     object_key: str
     upload_url: str
     upload_url_expires_seconds: int
+    upload_headers: dict[str, str] = Field(
+        description=(
+            "Headers the PUT to upload_url MUST send, exactly as given. "
+            "Content-Type is bound into the URL's signature: the store refuses a "
+            "PUT without it (400) or with a different value (403 "
+            "SignatureDoesNotMatch)."
+        )
+    )
     is_primary_requested: bool
     status: str
 
@@ -196,6 +204,7 @@ async def upload_photo(
         object_key=object_key,
         upload_url=upload_url,
         upload_url_expires_seconds=storage.DEFAULT_PUT_TTL_SECONDS,
+        upload_headers={"Content-Type": req.content_type},
         is_primary_requested=req.is_primary,
         status="pending_upload",
     )
@@ -522,7 +531,11 @@ def register_photo_tools() -> None:
         name="upload_photo",
         description=(
             "Reserve a media_asset + photo row and return a presigned PUT URL "
-            "for the client to upload the bytes. Requires STAFF and media:write."
+            "for the client to upload the bytes. The PUT must send every header "
+            "in upload_headers exactly as returned (Content-Type equal to the "
+            "content_type requested): it is part of the URL's signature, and "
+            "the store refuses the upload without it (400) or with another "
+            "value (403 SignatureDoesNotMatch). Requires STAFF and media:write."
         ),
         input_model=UploadPhotoInput,
         output_model=UploadPhotoOutput,
