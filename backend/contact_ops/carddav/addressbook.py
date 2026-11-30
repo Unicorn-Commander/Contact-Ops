@@ -192,8 +192,8 @@ async def load_canonical_from_person(
     relations = (
         await session.execute(
             select(PersonPersonRelation, Person)
-            .join(Person, Person.id == PersonPersonRelation.related_person_id)
-            .where(PersonPersonRelation.subject_person_id == person.id)
+            .join(Person, Person.id == PersonPersonRelation.to_person_id)
+            .where(PersonPersonRelation.from_person_id == person.id)
         )
     ).all()
 
