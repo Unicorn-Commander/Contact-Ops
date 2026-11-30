@@ -269,6 +269,9 @@ async def test_propfind_and_report_hide_foreign_cards(monkeypatch: pytest.Monkey
     propfind = await rd.propfind_addressbook(
         "u-a", s["slug_a"], _FakeRequest(b"", {"depth": "1"})  # type: ignore[arg-type]
     )
+    # CNT-ISO-FU-1b: A's own card IS listed (an empty listing would pass the
+    # absence check alone), and B's is not.
+    assert s["uid_a"] in propfind.body.decode("utf-8")
     assert s["uid_b"] not in propfind.body.decode("utf-8")
 
     query_body = (
@@ -277,6 +280,7 @@ async def test_propfind_and_report_hide_foreign_cards(monkeypatch: pytest.Monkey
         b"<prop><getetag/></prop></c:addressbook-query>"
     )
     report = await rd.report_addressbook("u-a", s["slug_a"], _FakeRequest(query_body))  # type: ignore[arg-type]
+    assert s["uid_a"] in report.body.decode("utf-8")
     assert s["uid_b"] not in report.body.decode("utf-8")
 
 
