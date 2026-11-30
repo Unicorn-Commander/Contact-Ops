@@ -39,6 +39,7 @@ from contact_ops.models import (
     VoiceSample,
 )
 
+from .test_carddav_auth import _ensure_runtime_role
 from .test_person_names import person_name_setup  # noqa: F811
 
 _SCOPES = "tag:write relationship:write media:write voice:write"
@@ -332,3 +333,64 @@ async def test_upload_voice_sample_own_person_succeeds_positive_control(db_sessi
     db_session.expunge_all()
     assert await _count(db_session, VoiceSample, VoiceSample.person_id == s["person_a"]) == 1
     assert await _count(db_session, MediaAsset, MediaAsset.tenant_id == s["tenant_a"]) == 1
+
+
+# ── CNT-ISO-FU-1d: the same door on the NOBYPASSRLS runtime role ────────────
+
+
+@pytest.mark.asyncio
+async def test_tag_cross_tenant_fence_holds_on_runtime_role(
+    db_session, postgres_container, person_name_setup, monkeypatch  # noqa: F811,E501
+):
+    """CNT-ISO-FU-1d: the tag fence on the runtime role, so RLS is exercised.
+
+    The tests above run as the postgres superuser, where RLS is inert and
+    only the ``load_person`` gate fences. Here the session switches to the
+    unprivileged ``contact_ops_runtime`` role (NOBYPASSRLS, the role the
+    request path uses) with ``app.tenant_id`` set, so a cross-tenant person
+    is hidden by RLS itself before the gate even sees it, and the owner's
+    own write still lands (the door is not simply broken).
+    """
+    s = person_name_setup
+    _ensure_runtime_role(postgres_container)
+    monkeypatch.setattr(tags, "emit_action_event", AsyncMock(return_value=None))
+
+    conn = await db_session.connection()
+    await conn.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+    # Prove the fence is real: the session really runs as the NOBYPASSRLS
+    # runtime role (the cnt7 Round-3 assertion; a silent superuser fallback
+    # would make every assertion below vacuous).
+    cur_user = (await conn.execute(text("SELECT current_user"))).scalar_one()
+    bypass = (
+        await conn.execute(
+            text("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user")
+        )
+    ).scalar_one()
+    assert cur_user == "contact_ops_runtime"
+    assert bypass is False
+    await conn.execute(
+        text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(s["tenant_a"])}
+    )
+    # RLS is genuinely filtering, not just the app gate: the foreign person
+    # is invisible to a raw SELECT under tenant A's GUC.
+    visible = (
+        await conn.execute(
+            text("SELECT count(*) FROM persons WHERE id = CAST(:p AS uuid)"),
+            {"p": str(s["person_b"])},
+        )
+    ).scalar_one()
+    assert visible == 0
+
+    foreign = _ctx(s["tenant_a"], db_session)
+    with pytest.raises(ToolError) as exc:
+        await tags.tag_person(foreign, tags.TagPersonInput(person_id=s["person_b"], tags=["vip"]))
+    assert exc.value.code == PERSON_NOT_FOUND
+
+    out = await tags.tag_person(foreign, tags.TagPersonInput(person_id=s["person_a"], tags=["vip"]))
+    assert out.status == "applied"
+
+    db_session.expunge_all()
+    assert await _count(
+        db_session, PersonTenantMembership,
+        PersonTenantMembership.person_id == s["person_a"],
+    ) == 1
