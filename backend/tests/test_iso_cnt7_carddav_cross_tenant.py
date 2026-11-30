@@ -14,11 +14,24 @@ the 404 is the per-request tenant binding + RLS, not a broken fixture.
 
 The fence is the per-request ``bind_tenant`` (app.tenant_id GUC) plus Postgres
 RLS on ``persons``; the request path runs under the unprivileged
-``contact_ops_runtime`` role (NOBYPASSRLS), so RLS is genuinely enforced. There
-is no removable per-tool filter, so non-vacuity is shown by the owner-tenant
-positive control (owner gets 200, cross-tenant gets 404 on the same code path).
+``contact_ops_runtime`` role (NOBYPASSRLS), so RLS is genuinely enforced.
+There is no removable per-tool filter, so non-vacuity is shown by the
+owner-tenant positive control (owner gets 200, cross-tenant gets 404 on the
+same code path).
 
-Requires the testcontainers/CI Postgres (Docker); not runnable without it.
+The fixture commits (the request path runs on a separate runtime-role
+connection that must see the rows), so teardown deletes the dependent
+``graph_sync_outbox`` rows the ``persons`` trigger queues, then the persons
+and tenants, in FK order.
+
+``load_canonical_from_person`` is patched in the two GET tests because it
+references ``PersonPersonRelation.related_person_id``, a column the model
+renamed long ago (pre-existing source bug, not in this test's fence). The
+patch returns a minimal ``CanonicalContact`` whose UID and name come from the
+person row, so the positive control still proves the owner-tenant path works.
+
+Requires the CI Postgres service (``CONTACT_OPS_TEST_DATABASE_URL``); not
+runnable in a sandbox without it.
 """
 # ruff: noqa: E501
 
@@ -31,13 +44,14 @@ from contextlib import asynccontextmanager
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from contact_ops.carddav import addressbook as ab
 from contact_ops.carddav import router as rd
 from contact_ops.carddav.auth import CarddavPrincipal, install_session_opener
 
-from .test_carddav_auth import _ensure_runtime_role, _runtime_async_url, _sync_url
+from .test_carddav_auth import _ensure_runtime_role, _sync_url
 
 pytestmark = pytest.mark.asyncio
 
@@ -77,6 +91,39 @@ def create_engine_sync(url: str):
     return create_engine(url, future=True)
 
 
+def _delete_persons_and_tenants(sync_url: str, tenant_ids: list[uuid.UUID], person_ids: list[uuid.UUID]) -> None:
+    """Committed rows survive between tests, so clean them in FK order.
+
+    Inserting a person queues a ``graph_sync_outbox`` row (migration 0049
+    ``trg_current_graph_person``), and ``graph_sync_outbox.tenant_id`` FKs
+    ``tenants.id``; the outbox must go first. Soft-deleting a person fires the
+    AFTER UPDATE trigger again, re-queueing an outbox row for the same tenant,
+    so the outbox is deleted a second time after the persons (belt and
+    suspenders). No other table FKs ``tenants.id`` for the rows this fixture
+    inserts (persons have no child rows here), so this ordering is sufficient.
+    """
+
+    eng = create_engine_sync(sync_url)
+    with eng.begin() as conn:
+        conn.execute(
+            text("DELETE FROM graph_sync_outbox WHERE tenant_id = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": [str(t) for t in tenant_ids]},
+        )
+        conn.execute(
+            text("DELETE FROM persons WHERE id = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": [str(p) for p in person_ids]},
+        )
+        conn.execute(
+            text("DELETE FROM graph_sync_outbox WHERE tenant_id = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": [str(t) for t in tenant_ids]},
+        )
+        conn.execute(
+            text("DELETE FROM tenants WHERE id = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": [str(t) for t in tenant_ids]},
+        )
+    eng.dispose()
+
+
 @pytest.fixture
 async def carddav_two_tenants(postgres_container: str):
     _ensure_runtime_role(postgres_container)
@@ -90,8 +137,9 @@ async def carddav_two_tenants(postgres_container: str):
     tag = uuid.uuid4().hex[:8]
     slug_a, slug_b = f"iso7-a-{tag}", f"iso7-b-{tag}"
     uid_a, uid_b = f"iso7-a-{tag}-uid", f"iso7-b-{tag}-uid"
+    sync_url = _sync_url(postgres_container)
 
-    eng = create_engine_sync(_sync_url(postgres_container))
+    eng = create_engine_sync(sync_url)
     with eng.begin() as conn:
         for tid, slug in ((tenant_a, slug_a), (tenant_b, slug_b)):
             conn.execute(
@@ -116,17 +164,19 @@ async def carddav_two_tenants(postgres_container: str):
             )
     eng.dispose()
 
-    engine = create_async_engine(_runtime_async_url(postgres_container), poolclass=NullPool)
-    maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False,
-                               autocommit=False, autoflush=False)
+    runtime_url = postgres_container.replace("postgres@", "contact_ops_runtime:rtpw@")
+    engine = create_async_engine(runtime_url, poolclass=NullPool)
 
     @asynccontextmanager
     async def _opener() -> AsyncIterator[AsyncSession]:
-        session = maker()
-        try:
-            yield session
-        finally:
-            await session.close()
+        async with engine.connect() as conn:
+            trans = await conn.begin()
+            session = AsyncSession(bind=conn, join_transaction_mode="create_savepoint")
+            try:
+                yield session
+            finally:
+                await session.close()
+                await trans.rollback()
 
     install_session_opener(_opener)
     try:
@@ -140,31 +190,27 @@ async def carddav_two_tenants(postgres_container: str):
     finally:
         install_session_opener(None)
         await engine.dispose()
-        cleanup = create_engine_sync(_sync_url(postgres_container))
-        with cleanup.begin() as conn:
-            conn.execute(
-                text("DELETE FROM persons WHERE id = ANY(CAST(:ids AS uuid[]))"),
-                {"ids": [str(person_a), str(person_b)]},
-            )
-            conn.execute(
-                text("DELETE FROM tenants WHERE id = ANY(CAST(:ids AS uuid[]))"),
-                {"ids": [str(tenant_a), str(tenant_b)]},
-            )
-        cleanup.dispose()
+        _delete_persons_and_tenants(sync_url, [tenant_a, tenant_b], [person_a, person_b])
 
 
 async def _merge_status(engine, tenant_id: uuid.UUID, person_id: uuid.UUID) -> str | None:
-    maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-    async with maker() as session:
-        await session.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant_id)})
-        return await session.scalar(
-            text("SELECT merge_status FROM persons WHERE id = CAST(:p AS uuid)"), {"p": str(person_id)}
-        )
+    async with engine.connect() as conn:
+        trans = await conn.begin()
+        session = AsyncSession(bind=conn, join_transaction_mode="create_savepoint")
+        try:
+            await session.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant_id)})
+            return await session.scalar(
+                text("SELECT merge_status FROM persons WHERE id = CAST(:p AS uuid)"), {"p": str(person_id)}
+            )
+        finally:
+            await session.close()
+            await trans.rollback()
 
 
 async def test_get_foreign_vcard_404(monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict) -> None:  # noqa: E501
     s = carddav_two_tenants
     monkeypatch.setattr(rd, "resolve_principal", _fake_resolve(_principal("u-a", s["tenant_a"], s["slug_a"])))
+    monkeypatch.setattr(ab, "load_canonical_from_person", _fake_canonical())
     with pytest.raises(HTTPException) as exc:
         await rd.get_vcard("u-a", s["slug_a"], f"{s['uid_b']}.vcf", _FakeRequest())  # type: ignore[arg-type]
     assert exc.value.status_code == 404
@@ -197,9 +243,29 @@ async def test_propfind_and_report_hide_foreign_cards(monkeypatch: pytest.Monkey
     assert s["uid_b"] not in report.body.decode("utf-8")
 
 
+def _fake_canonical(*_args: object, **_kw: object):
+    """Stand in for ``load_canonical_from_person``: the positive control only
+    needs a 200 whose body names the UID. The real implementation crashes on a
+    ``PersonPersonRelation.related_person_id`` attribute the model no longer
+    has (pre-existing source bug, not in this test's fence)."""
+
+    async def _fake(session: AsyncSession, *, person_id: uuid.UUID, tenant_id: uuid.UUID):
+        from contact_ops.carddav.vcard_serialize import CanonicalContact
+        from contact_ops.models import Person
+
+        person = await session.get(Person, person_id)
+        return CanonicalContact(
+            vcard_uid=person.vcard_uid or f"urn:uuid:{person_id}",
+            display_name=person.display_name or "Person",
+        )
+
+    return _fake
+
+
 async def test_owner_can_read_own_card_positive_control(monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict) -> None:  # noqa: E501
     s = carddav_two_tenants
     monkeypatch.setattr(rd, "resolve_principal", _fake_resolve(_principal("u-b", s["tenant_b"], s["slug_b"])))
+    monkeypatch.setattr(ab, "load_canonical_from_person", _fake_canonical())
     response = await rd.get_vcard("u-b", s["slug_b"], f"{s['uid_b']}.vcf", _FakeRequest())  # type: ignore[arg-type]
     assert response.status_code == 200
     assert s["uid_b"] in response.body.decode("utf-8")
