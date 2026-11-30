@@ -594,12 +594,13 @@ async def _purge_external_best_effort(
         objects_deleted = 0
         objects_failed = 0
         if slug:
-            # Photos are stored under the person's prefix as
-            # {person_id}/{asset_id}.{ext} (mcp/tools/photos.py), so an Art.17
-            # erasure must list every object under that prefix and delete each,
-            # not a single legacy "{person_id}.jpg" key that never existed.
+            # Photos AND voice samples are stored under the person's prefix as
+            # {person_id}/{asset_id}.{ext} (mcp/tools/photos.py, voice.py), each
+            # in its own per-tenant bucket, so an Art.17 erasure must list every
+            # object under that prefix in both buckets and delete each, not a
+            # single legacy "{person_id}.jpg" key that never existed.
             prefix = f"{person_id}/"
-            for bucket in (svc.photo_bucket(str(slug)),):
+            for bucket in (svc.photo_bucket(str(slug)), svc.voice_bucket(str(slug))):
                 try:
                     keys = await svc.list_keys(bucket=bucket, prefix=prefix)
                 except Exception as exc:  # noqa: BLE001

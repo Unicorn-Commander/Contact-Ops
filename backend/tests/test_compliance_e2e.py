@@ -129,6 +129,9 @@ class _FakeStorageService:
     def photo_bucket(self, tenant_slug: str) -> str:
         return f"contact-ops-photos-{tenant_slug}"
 
+    def voice_bucket(self, tenant_slug: str) -> str:
+        return f"contact-ops-voice-samples-{tenant_slug}"
+
     async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
         return sorted(k for k in self.objects.get(bucket, set()) if k.startswith(prefix))
 
@@ -229,6 +232,15 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
         f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg",
         f"{pid}/bbbb2222-0000-0000-0000-000000000002.png",
     }
+    # One voice sample object too (mcp/tools/voice.py: same key shape, in the
+    # tenant's voice bucket), and another person's objects in both buckets.
+    voice_bucket = "contact-ops-voice-samples-non-hipaa-org"
+    other = uuid.uuid4()
+    fake_storage.objects[voice_bucket] = {
+        f"{pid}/cccc3333-0000-0000-0000-000000000003.wav",
+        f"{other}/eeee5555-0000-0000-0000-000000000005.wav",
+    }
+    fake_storage.objects[photo_bucket].add(f"{other}/dddd4444-0000-0000-0000-000000000004.jpg")
     _FakeFalkorClient.calls = []
     _FakeFalkorClient.closed = False
     monkeypatch.setattr(
@@ -289,16 +301,23 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
 
     # F90: every object under the person's photo prefix is purged, and the
     # count is recorded in the erasure receipt.
-    assert summary["external"]["garage"]["buckets_touched"] == [photo_bucket]
-    assert summary["external"]["garage"]["objects_deleted"] == 2
+    assert summary["external"]["garage"]["buckets_touched"] == [photo_bucket, voice_bucket]
+    assert summary["external"]["garage"]["objects_deleted"] == 3
     # Round 2: a clean purge carries no error marker and no failed count.
     assert summary["external"]["garage"]["objects_failed"] == 0
     assert "error" not in summary["external"]["garage"]
-    assert sorted(k for _b, k in fake_storage.deleted) == [
-        f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg",
-        f"{pid}/bbbb2222-0000-0000-0000-000000000002.png",
+    assert sorted(fake_storage.deleted) == [
+        (photo_bucket, f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg"),
+        (photo_bucket, f"{pid}/bbbb2222-0000-0000-0000-000000000002.png"),
+        (voice_bucket, f"{pid}/cccc3333-0000-0000-0000-000000000003.wav"),
     ]
-    assert fake_storage.objects[photo_bucket] == set()
+    # Only the subject's objects went: the other person's are untouched.
+    assert fake_storage.objects[photo_bucket] == {
+        f"{other}/dddd4444-0000-0000-0000-000000000004.jpg"
+    }
+    assert fake_storage.objects[voice_bucket] == {
+        f"{other}/eeee5555-0000-0000-0000-000000000005.wav"
+    }
 
     assert _FakeFalkorClient.closed is True
     assert len(_FakeFalkorClient.calls) == 1
@@ -369,6 +388,7 @@ def _wire_external_fakes(monkeypatch, storage) -> None:
 
 
 _PHOTO_BUCKET = "contact-ops-photos-non-hipaa-org"
+_VOICE_BUCKET = "contact-ops-voice-samples-non-hipaa-org"
 
 
 async def test_purge_person_list_failure_is_not_a_clean_receipt(
@@ -392,7 +412,7 @@ async def test_purge_person_list_failure_is_not_a_clean_receipt(
 
     garage = summary["external"]["garage"]
     assert garage["error"] == "external_purge_failed"
-    assert garage["buckets_list_failed"] == [_PHOTO_BUCKET]
+    assert garage["buckets_list_failed"] == [_PHOTO_BUCKET, _VOICE_BUCKET]
     assert garage["buckets_touched"] == []
     assert garage["objects_deleted"] == 0
     assert storage.deleted == []
@@ -400,7 +420,7 @@ async def test_purge_person_list_failure_is_not_a_clean_receipt(
     assert "garage.internal.test" not in str(summary)
     # The failure is in the log, with the signed URL's query redacted.
     failed = [x for x in logs if x.get("event") == "compliance.purge_external.garage_list_failed"]
-    assert [x["bucket"] for x in failed] == [_PHOTO_BUCKET]
+    assert [x["bucket"] for x in failed] == [_PHOTO_BUCKET, _VOICE_BUCKET]
     assert failed[0]["person_id"] == str(pid)
     assert failed[0]["error_class"] == "RuntimeError"
     assert "SIGNATURE" not in str(failed[0])
@@ -436,7 +456,7 @@ async def test_purge_person_counts_and_logs_a_failed_object_delete(
     assert garage["objects_deleted"] == 2
     assert garage["objects_failed"] == 1
     assert garage["error"] == "external_purge_failed"
-    assert garage["buckets_touched"] == [_PHOTO_BUCKET]
+    assert garage["buckets_touched"] == [_PHOTO_BUCKET, _VOICE_BUCKET]
     assert garage["buckets_list_failed"] == []
     assert storage.objects[_PHOTO_BUCKET] == {stuck}
     failed = [
