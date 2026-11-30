@@ -255,6 +255,61 @@ async def test_approve_proposal_already_resolved(db_session: AsyncSession) -> No
     assert exc.value.code == "ALREADY_RESOLVED"
 
 
+async def test_approve_proposal_concurrent_claim_applies_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F92: a second approval racing the first applies nothing, answers decided.
+
+    The claim UPDATE carries ``WHERE status = 'proposed'``, so only the first
+    proposed->applied transition wins. The race is forced deterministically: the
+    row is already 'applied' in the DB, but ``get_proposal_for_decision`` is made
+    to return a stale 'proposed' row, so the read check passes and the guarded
+    UPDATE is what stops the re-apply. Without the ``status = 'proposed'`` guard
+    the UPDATE would match, the downstream effect would run again, and a second
+    inbox_decisions row would appear.
+    """
+    import contact_ops.services.inbox_mutations as im
+
+    tenant = await _make_tenant(db_session)
+    person = await _make_person(db_session, tenant_id=tenant, display_name="Race Person")
+    eid = await _make_proposal(
+        db_session, tenant_id=tenant, aggregate_id=person,
+        confidence=0.92, reversibility="reversible", tier=2,
+    )
+    reviewer = uuid.uuid4()
+
+    first = await approve_proposal(
+        db=db_session, tenant_id=tenant, reviewer_id=reviewer, proposal_id=eid,
+        tier_assigned=1, typed_phrase=None, field_choices=None, custom_values=None,
+        time_to_decide_sec=1, keyboard_path=True, typed_phrase_used=False,
+    )
+    assert first["applied"] is True
+
+    real = await im.get_proposal_for_decision(db=db_session, proposal_id=eid, tenant_id=tenant)
+    assert real is not None and real["status"] == "applied"
+    stale = dict(real)
+    stale["status"] = "proposed"
+
+    async def _stale_read(**_: object) -> dict:
+        return stale
+
+    monkeypatch.setattr(im, "get_proposal_for_decision", _stale_read)
+
+    with pytest.raises(InboxMutationError) as exc:
+        await approve_proposal(
+            db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(), proposal_id=eid,
+            tier_assigned=1, typed_phrase=None, field_choices=None, custom_values=None,
+            time_to_decide_sec=1, keyboard_path=True, typed_phrase_used=False,
+        )
+    assert exc.value.code == "ALREADY_RESOLVED"
+
+    count = await db_session.scalar(
+        text("SELECT count(*) FROM inbox_decisions WHERE proposal_id = CAST(:id AS uuid)"),
+        {"id": str(eid)},
+    )
+    assert count == 1
+
+
 async def test_approve_proposal_hipaa_requires_typed_phrase(db_session: AsyncSession) -> None:
     tenant = await _make_tenant(db_session, hipaa=True)
     person = await _make_person(db_session, tenant_id=tenant, display_name="HIPAA Person")

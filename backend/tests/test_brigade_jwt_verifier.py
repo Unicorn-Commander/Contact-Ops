@@ -12,7 +12,9 @@ here is RS256, round-tripped through the same library the verifier uses, plus:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import threading
 import time
 from typing import Any
 
@@ -387,3 +389,239 @@ def _b64url(data: bytes) -> str:
 def _b64url_uint(value: int) -> str:
     length = (value.bit_length() + 7) // 8 or 1
     return _b64url(value.to_bytes(length, "big"))
+
+
+async def test_verify_brigade_jwt_async_does_not_block_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F92: the JWKS-backed verify must run off the event loop.
+
+    The sync verify does a blocking httpx fetch on a cache miss. The async
+    wrapper runs it on a worker thread, so a slow Brigade JWKS endpoint cannot
+    stall other in-flight requests. A ticker coroutine must keep turning while
+    the verify blocks in its thread.
+    """
+    import contact_ops.services.brigade_jwt_verifier as b
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_verify(token: str) -> None:
+        entered.set()
+        release.wait(5.0)
+        return None
+
+    monkeypatch.setattr(b, "verify_brigade_jwt", _blocking_verify)
+
+    task = asyncio.create_task(b.verify_brigade_jwt_async("tok"))
+    for _ in range(400):
+        if entered.is_set():
+            break
+        await asyncio.sleep(0.005)
+    assert entered.is_set(), "worker thread never entered the blocking verify"
+
+    ticks = 0
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    await asyncio.wait_for(_ticker(), timeout=2.0)
+    assert ticks == 5, "event loop was blocked while the JWKS verify ran"
+
+    release.set()
+    await task
+
+
+# --- Round 2 finding 4: a JWKS outage or an unknown-kid flood costs one fetch
+# per backoff window, not one per request. Verification itself is unchanged:
+# known keys still verify, unknown kids are still denied. ---
+
+
+class _CountingJWKS:
+    """JWKS endpoint double: counts every GET, and fails while ``down`` is set."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, keys: list[dict[str, Any]]) -> None:
+        self.fetches = 0
+        self.down = False
+        self.keys = keys
+        outer = self
+
+        class _Response:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {"keys": list(outer.keys)}
+
+        class _Client:
+            def __init__(self, timeout: int) -> None:
+                self.timeout = timeout
+
+            def __enter__(self) -> _Client:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def get(self, url: str) -> _Response:
+                outer.fetches += 1
+                if outer.down:
+                    raise httpx.ConnectError("JWKS endpoint unreachable")
+                return _Response()
+
+        monkeypatch.setattr(httpx, "Client", _Client)
+
+
+class _Clock:
+    """Stands in for the ``time`` module inside the verifier's cache only, so a
+    test can move the cache's clock without touching token exp/nbf checks."""
+
+    def __init__(self) -> None:
+        self.now = time.time()
+
+    def time(self) -> float:
+        return self.now
+
+
+def _cache_clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    import contact_ops.services.brigade_jwt_verifier as b
+
+    clock = _Clock()
+    monkeypatch.setattr(b, "time", clock)
+    return clock
+
+
+def test_jwks_outage_after_ttl_costs_one_fetch_per_backoff_window(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contact_ops.services.brigade_jwt_verifier import (
+        BRIGADE_JWKS_RETRY_BACKOFF_SECONDS,
+        BRIGADE_JWKS_TTL_SECONDS,
+    )
+
+    key = _rsa_keypair("brigade-key-1")
+    jwks = _CountingJWKS(monkeypatch, [key["jwk"]])
+    clock = _cache_clock(monkeypatch)
+    cache = BrigadeJWKSCache(settings)
+    cache.prime()
+    assert jwks.fetches == 1
+    token = _token(settings, key["private_key"], "brigade-key-1")
+
+    # The TTL runs out while the JWKS endpoint is down.
+    jwks.down = True
+    clock.now += BRIGADE_JWKS_TTL_SECONDS + 1
+    for _ in range(25):
+        result = _verify_brigade_jwt_with_reason(token, settings=settings, jwks_cache=cache)
+        # Prior keys are kept through the outage: a valid token still verifies.
+        assert result.valid is True
+    assert jwks.fetches == 2, "an outage must cost one fetch per window, not one per request"
+
+    # Still inside the window: nothing more.
+    clock.now += BRIGADE_JWKS_RETRY_BACKOFF_SECONDS - 1
+    assert _verify_brigade_jwt_with_reason(token, settings=settings, jwks_cache=cache).valid
+    assert jwks.fetches == 2
+
+    # The window passes: exactly one retry per window while it stays down.
+    clock.now += 2
+    for _ in range(25):
+        assert _verify_brigade_jwt_with_reason(token, settings=settings, jwks_cache=cache).valid
+    assert jwks.fetches == 3
+
+    # The endpoint comes back: the next window's fetch succeeds and the normal
+    # TTL applies again (no fetch per request).
+    jwks.down = False
+    clock.now += BRIGADE_JWKS_RETRY_BACKOFF_SECONDS + 1
+    for _ in range(25):
+        assert _verify_brigade_jwt_with_reason(token, settings=settings, jwks_cache=cache).valid
+    assert jwks.fetches == 4
+
+
+def test_jwks_outage_at_cold_start_denies_without_a_fetch_per_request(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contact_ops.services.brigade_jwt_verifier import BRIGADE_JWKS_RETRY_BACKOFF_SECONDS
+
+    key = _rsa_keypair("brigade-key-1")
+    jwks = _CountingJWKS(monkeypatch, [key["jwk"]])
+    jwks.down = True
+    clock = _cache_clock(monkeypatch)
+    cache = BrigadeJWKSCache(settings)
+    cache.prime()  # the boot-time prime fails
+    assert jwks.fetches == 1
+    token = _token(settings, key["private_key"], "brigade-key-1")
+
+    for _ in range(25):
+        result = _verify_brigade_jwt_with_reason(token, settings=settings, jwks_cache=cache)
+        # No keys were ever fetched: fail closed.
+        assert result.valid is False
+        assert result.reason == "kid-not-found"
+    assert jwks.fetches == 1
+
+    # Once the endpoint is back and the window has passed, the same token verifies.
+    jwks.down = False
+    clock.now += BRIGADE_JWKS_RETRY_BACKOFF_SECONDS + 1
+    assert _verify_brigade_jwt_with_reason(token, settings=settings, jwks_cache=cache).valid
+    assert jwks.fetches == 2
+
+
+def test_unknown_kid_flood_forces_one_fetch_per_backoff_window(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contact_ops.services.brigade_jwt_verifier import BRIGADE_JWKS_RETRY_BACKOFF_SECONDS
+
+    key = _rsa_keypair("brigade-key-1")
+    attacker = _rsa_keypair("not-a-brigade-key")
+    jwks = _CountingJWKS(monkeypatch, [key["jwk"]])
+    clock = _cache_clock(monkeypatch)
+    cache = BrigadeJWKSCache(settings)
+    cache.prime()
+    assert jwks.fetches == 1
+
+    # Anyone can send a well-formed RS256 token with a kid we have never seen.
+    for n in range(25):
+        forged = _token(settings, attacker["private_key"], f"unknown-kid-{n}")
+        result = _verify_brigade_jwt_with_reason(forged, settings=settings, jwks_cache=cache)
+        assert result.valid is False
+        assert result.reason == "kid-not-found"
+    assert jwks.fetches == 2, "a healthy endpoint: one kid-miss fetch per window"
+
+    # The real key keeps verifying throughout, with no fetch.
+    good = _token(settings, key["private_key"], "brigade-key-1")
+    assert _verify_brigade_jwt_with_reason(good, settings=settings, jwks_cache=cache).valid
+    assert jwks.fetches == 2
+
+    # Next window: one more, and a key published in the meantime is picked up
+    # by that single fetch (rotation still works under a flood).
+    rotated = _rsa_keypair("brigade-key-2")
+    jwks.keys = [key["jwk"], rotated["jwk"]]
+    clock.now += BRIGADE_JWKS_RETRY_BACKOFF_SECONDS + 1
+    new_token = _token(settings, rotated["private_key"], "brigade-key-2")
+    assert _verify_brigade_jwt_with_reason(new_token, settings=settings, jwks_cache=cache).valid
+    assert jwks.fetches == 3
+    for n in range(25):
+        forged = _token(settings, attacker["private_key"], f"other-unknown-kid-{n}")
+        assert not _verify_brigade_jwt_with_reason(
+            forged, settings=settings, jwks_cache=cache
+        ).valid
+    assert jwks.fetches == 3
+
+
+def test_kid_miss_right_after_prime_still_refreshes_for_rotation(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rate limit must not delay the FIRST kid-miss refresh: a key rotated
+    seconds after boot is picked up by the first token that carries it."""
+    old = _rsa_keypair("brigade-key-1")
+    new = _rsa_keypair("brigade-key-2")
+    jwks = _CountingJWKS(monkeypatch, [old["jwk"]])
+    _cache_clock(monkeypatch)
+    cache = BrigadeJWKSCache(settings)
+    cache.prime()
+    jwks.keys = [new["jwk"]]
+    token = _token(settings, new["private_key"], "brigade-key-2")
+
+    assert _verify_brigade_jwt_with_reason(token, settings=settings, jwks_cache=cache).valid
+    assert jwks.fetches == 2

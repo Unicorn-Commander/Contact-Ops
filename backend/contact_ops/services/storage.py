@@ -34,7 +34,9 @@ import asyncio
 import datetime as _dt
 import hashlib
 import hmac
+import html
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -47,6 +49,17 @@ import httpx
 from contact_ops.core.config import Settings, get_settings
 
 
+# ListObjectsV2 answer parsing (GarageS3Backend.list_keys). 1000 pages of up to
+# 1000 keys is far beyond one person's prefix; the limit only stops a store that
+# keeps answering "truncated" from looping for ever.
+_LIST_MAX_PAGES = 1000
+_LIST_KEY_RE = re.compile(r"<Key>(.*?)</Key>", re.DOTALL)
+_LIST_TRUNCATED_RE = re.compile(r"<IsTruncated>\s*true\s*</IsTruncated>")
+_LIST_NEXT_TOKEN_RE = re.compile(
+    r"<NextContinuationToken>(.*?)</NextContinuationToken>", re.DOTALL
+)
+
+
 class StorageBackend(Protocol):
     async def presigned_put_url(
         self, *, bucket: str, key: str, content_type: str, expires_seconds: int
@@ -57,6 +70,8 @@ class StorageBackend(Protocol):
     ) -> str: ...
 
     async def head(self, *, bucket: str, key: str) -> dict | None: ...
+
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]: ...
 
     async def delete(self, *, bucket: str, key: str) -> None: ...
 
@@ -120,6 +135,19 @@ class LocalFilesystemBackend:
         if path.exists():
             path.unlink()
 
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        base = self.root / bucket
+        if not base.exists():
+            return []
+        keys: list[str] = []
+        for path in base.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(base).as_posix()
+            if rel.startswith(prefix):
+                keys.append(rel)
+        return sorted(keys)
+
     async def put_bytes(
         self, *, bucket: str, key: str, body: bytes, content_type: str
     ) -> None:
@@ -172,6 +200,7 @@ class GarageS3Backend:
         key: str,
         expires_seconds: int,
         signed_headers: dict[str, str] | None = None,
+        extra_query: dict[str, str] | None = None,
     ) -> str:
         host = urlparse(self.endpoint).netloc
         now = _dt.datetime.now(tz=_dt.UTC)
@@ -193,6 +222,8 @@ class GarageS3Backend:
             "X-Amz-Expires": str(expires_seconds),
             "X-Amz-SignedHeaders": signed_header_names,
         }
+        if extra_query:
+            query.update(extra_query)
         canonical_query = "&".join(
             f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
             for k, v in sorted(query.items())
@@ -231,11 +262,16 @@ class GarageS3Backend:
     async def presigned_put_url(
         self, *, bucket: str, key: str, content_type: str, expires_seconds: int
     ) -> str:
+        # Bind Content-Type into the signed headers so the store rejects an
+        # upload that sends a different Content-Type than the one the caller was
+        # issued (e.g. text/html stored under an image asset key). The client
+        # must echo the exact content_type on the PUT or the signature breaks.
         return self._presign(
             method="PUT",
             bucket=bucket,
             key=key,
             expires_seconds=expires_seconds,
+            signed_headers={"content-type": content_type},
         )
 
     async def presigned_get_url(
@@ -285,6 +321,46 @@ class GarageS3Backend:
             response = await client.delete(url)
         if response.status_code not in (200, 204, 404):
             response.raise_for_status()
+
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        """Every key under ``prefix``, over S3 ListObjectsV2 (same SigV4 presign).
+
+        The caller is an Art.17 erasure, so this either returns the COMPLETE
+        list or raises: every page is followed (the store truncates a page at
+        1000 keys), and any answer it cannot read as a listing is an error,
+        never an empty list. The one "nothing there" answer is a bucket that
+        does not exist (404 with the S3 code NoSuchBucket).
+        """
+        keys: list[str] = []
+        token: str | None = None
+        async with httpx.AsyncClient(timeout=30) as client:
+            for _page in range(_LIST_MAX_PAGES):
+                extra_query = {"list-type": "2", "prefix": prefix}
+                if token is not None:
+                    extra_query["continuation-token"] = token
+                url = self._presign(
+                    method="GET",
+                    bucket=bucket,
+                    key="",
+                    expires_seconds=60,
+                    extra_query=extra_query,
+                )
+                response = await client.get(url)
+                if response.status_code == 404 and "<Code>NoSuchBucket</Code>" in response.text:
+                    return []
+                response.raise_for_status()
+                body = response.text
+                if "<ListBucketResult" not in body:
+                    raise ValueError("object listing: the answer is not a ListBucketResult")
+                # Keys are XML text: undo the entity escaping (&amp; and so on).
+                keys.extend(html.unescape(k) for k in _LIST_KEY_RE.findall(body))
+                if not _LIST_TRUNCATED_RE.search(body):
+                    return keys
+                next_token = _LIST_NEXT_TOKEN_RE.search(body)
+                if next_token is None:
+                    raise ValueError("object listing: truncated page without a continuation token")
+                token = html.unescape(next_token.group(1))
+        raise ValueError("object listing: more pages than the page limit")
 
     async def put_bytes(
         self, *, bucket: str, key: str, body: bytes, content_type: str
@@ -380,6 +456,9 @@ class StorageService:
 
     async def head(self, *, bucket: str, key: str) -> dict | None:
         return await self._backend.head(bucket=bucket, key=key)
+
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        return await self._backend.list_keys(bucket=bucket, prefix=prefix)
 
     async def delete(self, *, bucket: str, key: str) -> None:
         await self._backend.delete(bucket=bucket, key=key)
