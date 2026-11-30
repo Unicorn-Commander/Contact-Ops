@@ -444,3 +444,44 @@ async def test_app_fence_get_own_200_bypassrls(
     finally:
         install_session_opener(None)
         await engine.dispose()
+
+
+async def test_app_fence_delete_foreign_404_row_unchanged(
+    monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict, postgres_container: str
+) -> None:  # noqa: E501
+    """F2: with RLS off, A DELETEs B's card -> 404 and B's row is still present (canonical)."""
+    s = carddav_two_tenants
+    url = await _bypass_delete_url(postgres_container)
+    engine, opener = _committing_opener(url)
+    install_session_opener(opener)
+    try:
+        monkeypatch.setattr(rd, "resolve_principal", _fake_resolve(_principal("u-a", s["tenant_a"], s["slug_a"])))
+        response = await rd.delete_vcard("u-a", s["slug_a"], f"{s['uid_b']}.vcf", _FakeRequest())  # type: ignore[arg-type]
+        assert response.status_code == 404
+        # Re-read the REAL committed row (BYPASSRLS): tenant B's card must be
+        # intact (not soft-deleted by tenant A).
+        assert await _raw_person_row(postgres_container, s["person_b"]) == "canonical"
+    finally:
+        install_session_opener(None)
+        await engine.dispose()
+
+
+async def test_app_fence_delete_own_204_row_gone(
+    monkeypatch: pytest.MonkeyPatch, carddav_two_tenants: dict, postgres_container: str
+) -> None:  # noqa: E501
+    """F2 positive control: A DELETEs its OWN card -> 204 and the row is archived (gone from the book)."""
+    s = carddav_two_tenants
+    url = await _bypass_delete_url(postgres_container)
+    engine, opener = _committing_opener(url)
+    install_session_opener(opener)
+    try:
+        monkeypatch.setattr(rd, "resolve_principal", _fake_resolve(_principal("u-a", s["tenant_a"], s["slug_a"])))
+        response = await rd.delete_vcard("u-a", s["slug_a"], f"{s['uid_a']}.vcf", _FakeRequest())  # type: ignore[arg-type]
+        assert response.status_code == 204
+        # Re-read the REAL committed row: A's own card is now archived, i.e.
+        # removed from the addressbook. (CardDAV DELETE soft-deletes: the row
+        # flips to merge_status='archived', it is not hard-deleted.)
+        assert await _raw_person_row(postgres_container, s["person_a"]) == "archived"
+    finally:
+        install_session_opener(None)
+        await engine.dispose()
