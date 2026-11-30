@@ -36,6 +36,8 @@ from contact_ops.schemas.inbox import (
     RejectProposalInput,
 )
 
+from .test_carddav_auth import _ensure_runtime_role
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -174,6 +176,75 @@ async def test_inbox_cross_tenant_isolation(db_session: AsyncSession, fake_redis
     assert await _status(db_session, proposal) == "proposed"
 
     # Positive control: tenant B sees exactly that proposal (non-vacuity).
+    listed_b = await inbox._handle_list_pending_proposals(
+        _ctx(tenant_b, db_session), ListPendingProposalsInput(status="proposed", limit=50)
+    )
+    assert any(p.proposal_id == proposal for p in listed_b.proposals)
+
+async def test_inbox_cross_tenant_isolation_on_runtime_role(
+    db_session: AsyncSession, postgres_container: str, fake_redis
+) -> None:
+    """CNT-ISO-FU-1d: the inbox fence on the runtime role, so RLS is exercised.
+
+    The test above runs as the postgres superuser, where RLS is inert and
+    only the tool's own ``ae.tenant_id`` filter fences. Here the session
+    switches to the unprivileged ``contact_ops_runtime`` role (NOBYPASSRLS,
+    the role the request path uses) with ``app.tenant_id`` set, so tenant B's
+    proposal is hidden by RLS itself, and under tenant B's GUC the same
+    session lists it (the door is not simply broken).
+    """
+    _ensure_runtime_role(postgres_container)
+    tenant_a = await _make_tenant(db_session, "ra")
+    tenant_b = await _make_tenant(db_session, "rb")
+    person_b = await _make_person(db_session, tenant_b)
+    proposal = await _make_proposal(db_session, tenant_b, person_b)
+    await db_session.flush()
+
+    conn = await db_session.connection()
+    await conn.execute(text("SET LOCAL ROLE contact_ops_runtime"))
+    # Prove the fence is real: the session really runs as the NOBYPASSRLS
+    # runtime role (the cnt7 Round-3 assertion; a silent superuser fallback
+    # would make every assertion below vacuous).
+    cur_user = (await conn.execute(text("SELECT current_user"))).scalar_one()
+    bypass = (
+        await conn.execute(
+            text("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user")
+        )
+    ).scalar_one()
+    assert cur_user == "contact_ops_runtime"
+    assert bypass is False
+    await conn.execute(
+        text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant_a)}
+    )
+    # RLS is genuinely filtering, not just the tool's own filter: the foreign
+    # proposal is invisible to a raw SELECT under tenant A's GUC.
+    visible = (
+        await conn.execute(
+            text("SELECT count(*) FROM action_event WHERE event_id = CAST(:e AS uuid)"),
+            {"e": str(proposal)},
+        )
+    ).scalar_one()
+    assert visible == 0
+
+    # tenant A lists nothing and cannot approve: RLS hides the row before
+    # the tool's own tenant filter even runs.
+    listed = await inbox._handle_list_pending_proposals(
+        _ctx(tenant_a, db_session), ListPendingProposalsInput(status="proposed", limit=50)
+    )
+    assert all(p.proposal_id != proposal for p in listed.proposals)
+
+    with pytest.raises(ToolError) as exc:
+        await inbox._handle_approve_proposal(
+            _ctx(tenant_a, db_session),
+            ApproveProposalInput(proposal_id=proposal, tier_assigned=1),
+        )
+    assert exc.value.code == "PROPOSAL_NOT_FOUND"
+
+    # Positive control on the same runtime session: under tenant B's GUC the
+    # proposal is listed, so the empty tenant-A answer is the fence.
+    await conn.execute(
+        text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant_b)}
+    )
     listed_b = await inbox._handle_list_pending_proposals(
         _ctx(tenant_b, db_session), ListPendingProposalsInput(status="proposed", limit=50)
     )
