@@ -22,7 +22,7 @@ from decimal import Decimal
 
 import phonenumbers
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from contact_ops.carddav.vcard_parse import parse_vcard_to_canonical
@@ -344,7 +344,22 @@ async def soft_delete_person_for_tenant(
     record on the owning tenant remains intact).
     """
 
-    person = await session.get(Person, person_id)
+    person = await session.scalar(
+        select(Person)
+        .where(Person.id == person_id)
+        .where(
+            or_(
+                Person.canonical_owner_tenant_id == tenant_id,
+                exists(
+                    select(PersonTenantMembership.person_id).where(
+                        PersonTenantMembership.person_id == Person.id,
+                        PersonTenantMembership.tenant_id == tenant_id,
+                        PersonTenantMembership.visibility != "archived",
+                    )
+                ),
+            )
+        )
+    )
     if person is None:
         return False
     if person.canonical_owner_tenant_id == tenant_id:
