@@ -164,8 +164,29 @@ async def carddav_two_tenants(postgres_container: str):
             )
     eng.dispose()
 
-    runtime_url = postgres_container.replace("postgres@", "contact_ops_runtime:rtpw@")
-    engine = create_async_engine(runtime_url, poolclass=NullPool)
+    from sqlalchemy.engine import make_url
+
+    # Parse the URL and re-set credentials instead of string-replacing: the CI
+    # service URL (${CONTACT_OPS_DATABASE_URL}
+    # does not contain the "postgres@" substring the old replace targeted, so it
+    # was a no-op and the runtime engine connected as the superuser, bypassing
+    # RLS. make_url handles any scheme/credential shape (local, testcontainers,
+    # CI services) and only the credentials change; host/port/db stay as-is.
+    url = make_url(postgres_container).set(username="contact_ops_runtime", password="rtpw")
+    engine = create_async_engine(url.render_as_string(hide_password=False), poolclass=NullPool)
+
+    # Prove the runtime engine really connects as the unprivileged NOBYPASSRLS
+    # role: if it ever silently fell back to the superuser (the Round 3 bug),
+    # the whole cross-tenant fence below is vacuous and must fail loudly.
+    async with engine.connect() as _conn:
+        _cur_user = (await _conn.execute(text("SELECT current_user"))).scalar_one()
+        _bypass = (
+            await _conn.execute(
+                text("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            )
+        ).scalar_one()
+    assert _cur_user == "contact_ops_runtime"
+    assert _bypass is False
 
     @asynccontextmanager
     async def _opener() -> AsyncIterator[AsyncSession]:
@@ -247,7 +268,9 @@ def _fake_canonical(*_args: object, **_kw: object):
     """Stand in for ``load_canonical_from_person``: the positive control only
     needs a 200 whose body names the UID. The real implementation crashes on a
     ``PersonPersonRelation.related_person_id`` attribute the model no longer
-    has (pre-existing source bug, not in this test's fence)."""
+    has. The proper fix is the CNT-CARDDAV-REL-1 lane (fix the real
+    implementation in ``contact_ops/carddav/addressbook.py``); this stub exists
+    only because that lane has not landed and is not in this test's fence."""
 
     async def _fake(session: AsyncSession, *, person_id: uuid.UUID, tenant_id: uuid.UUID):
         from contact_ops.carddav.vcard_serialize import CanonicalContact
