@@ -291,6 +291,9 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
     # count is recorded in the erasure receipt.
     assert summary["external"]["garage"]["buckets_touched"] == [photo_bucket]
     assert summary["external"]["garage"]["objects_deleted"] == 2
+    # Round 2: a clean purge carries no error marker and no failed count.
+    assert summary["external"]["garage"]["objects_failed"] == 0
+    assert "error" not in summary["external"]["garage"]
     assert sorted(k for _b, k in fake_storage.deleted) == [
         f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg",
         f"{pid}/bbbb2222-0000-0000-0000-000000000002.png",
@@ -312,3 +315,158 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
         ),
         {"p": str(pid)},
     ) == 1
+
+
+# ---------------------------------------------------------------------------
+# Round 2 finding 1: an erasure that left objects behind never reads as clean
+# ---------------------------------------------------------------------------
+
+_SIGNED_URL_SECRET = "X-Amz-Signature=deadbeefSIGNATURE"
+
+
+class _ListFailsStorage(_FakeStorageService):
+    """The store refuses the listing (down, or it rejects the signed request)."""
+
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        raise RuntimeError(
+            f"403 for url https://garage.internal.test/{bucket}/?list-type=2&{_SIGNED_URL_SECRET}"
+        )
+
+
+class _OneDeleteFailsStorage(_FakeStorageService):
+    """Deleting one particular object fails; the others succeed."""
+
+    def __init__(self, failing_suffix: str) -> None:
+        super().__init__()
+        self.failing_suffix = failing_suffix
+
+    async def delete(self, *, bucket: str, key: str) -> None:
+        if key.endswith(self.failing_suffix):
+            raise RuntimeError(
+                f"500 for url https://garage.internal.test/{bucket}/{key}?{_SIGNED_URL_SECRET}"
+            )
+        await super().delete(bucket=bucket, key=key)
+
+
+class _ListingIgnoresPrefixStorage(_FakeStorageService):
+    """A broken listing: it returns the whole bucket, other people included."""
+
+    async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
+        return sorted(self.objects.get(bucket, set()))
+
+
+def _wire_external_fakes(monkeypatch, storage) -> None:
+    _FakeFalkorClient.calls = []
+    _FakeFalkorClient.closed = False
+    monkeypatch.setattr(
+        "contact_ops.services.qdrant_voice.get_voice_service", lambda: _FakeVoiceService()
+    )
+    monkeypatch.setattr("contact_ops.services.storage.get_storage_service", lambda: storage)
+    monkeypatch.setattr(
+        "contact_ops.agents.graph_sync.falkordb_client.FalkorDBGraphClient",
+        _FakeFalkorClient,
+    )
+
+
+_PHOTO_BUCKET = "contact-ops-photos-non-hipaa-org"
+
+
+async def test_purge_person_list_failure_is_not_a_clean_receipt(
+    db_session, seeded_tenants, monkeypatch
+):
+    """The store refuses the listing: nothing was purged there, so the receipt
+    must say so and the failure must be logged. (It used to read
+    buckets_touched=[bucket], objects_deleted=0 with no log line.)"""
+    from structlog.testing import capture_logs
+
+    tid = seeded_tenants["non_hipaa"]
+    pid = uuid.uuid4()
+    await _seed_person(db_session, pid, tid, "Photo Survivor")
+    await db_session.commit()
+    storage = _ListFailsStorage()
+    storage.objects[_PHOTO_BUCKET] = {f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg"}
+    _wire_external_fakes(monkeypatch, storage)
+
+    with capture_logs() as logs:
+        summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+
+    garage = summary["external"]["garage"]
+    assert garage["error"] == "external_purge_failed"
+    assert garage["buckets_list_failed"] == [_PHOTO_BUCKET]
+    assert garage["buckets_touched"] == []
+    assert garage["objects_deleted"] == 0
+    assert storage.deleted == []
+    # ERR-CNT-2 still holds: no raw detail in the answer.
+    assert "garage.internal.test" not in str(summary)
+    # The failure is in the log, with the signed URL's query redacted.
+    failed = [x for x in logs if x.get("event") == "compliance.purge_external.garage_list_failed"]
+    assert [x["bucket"] for x in failed] == [_PHOTO_BUCKET]
+    assert failed[0]["person_id"] == str(pid)
+    assert failed[0]["error_class"] == "RuntimeError"
+    assert "SIGNATURE" not in str(failed[0])
+    # The other planes still ran, and the legal purge itself still succeeded.
+    assert summary["external"]["qdrant"] == {"deleted_points": 3}
+    assert summary["cascade_summary"]["persons"] == 1
+    assert _FakeFalkorClient.closed is True
+
+
+async def test_purge_person_counts_and_logs_a_failed_object_delete(
+    db_session, seeded_tenants, monkeypatch
+):
+    from structlog.testing import capture_logs
+
+    tid = seeded_tenants["non_hipaa"]
+    pid = uuid.uuid4()
+    await _seed_person(db_session, pid, tid, "Half Purged")
+    await db_session.commit()
+    storage = _OneDeleteFailsStorage("0002.png")
+    stuck = f"{pid}/bbbb2222-0000-0000-0000-000000000002.png"
+    storage.objects[_PHOTO_BUCKET] = {
+        f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg",
+        stuck,
+        f"{pid}/cccc3333-0000-0000-0000-000000000003.jpg",
+    }
+    _wire_external_fakes(monkeypatch, storage)
+
+    with capture_logs() as logs:
+        summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+
+    garage = summary["external"]["garage"]
+    # The loop went on past the failure, and the receipt is not clean.
+    assert garage["objects_deleted"] == 2
+    assert garage["objects_failed"] == 1
+    assert garage["error"] == "external_purge_failed"
+    assert garage["buckets_touched"] == [_PHOTO_BUCKET]
+    assert garage["buckets_list_failed"] == []
+    assert storage.objects[_PHOTO_BUCKET] == {stuck}
+    failed = [
+        x for x in logs if x.get("event") == "compliance.purge_external.garage_delete_failed"
+    ]
+    assert [x["key"] for x in failed] == [stuck]
+    assert "SIGNATURE" not in str(failed)
+
+
+async def test_purge_person_never_deletes_a_key_outside_the_person_prefix(
+    db_session, seeded_tenants, monkeypatch
+):
+    """Defence in depth on the delete loop: if the listing hands back another
+    person's object, it is not deleted, and the receipt is not clean."""
+    tid = seeded_tenants["non_hipaa"]
+    pid = uuid.uuid4()
+    other = uuid.uuid4()
+    await _seed_person(db_session, pid, tid, "Prefix Owner")
+    await db_session.commit()
+    storage = _ListingIgnoresPrefixStorage()
+    mine = f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg"
+    theirs = f"{other}/dddd4444-0000-0000-0000-000000000004.jpg"
+    storage.objects[_PHOTO_BUCKET] = {mine, theirs}
+    _wire_external_fakes(monkeypatch, storage)
+
+    summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+
+    garage = summary["external"]["garage"]
+    assert storage.deleted == [(_PHOTO_BUCKET, mine)]
+    assert storage.objects[_PHOTO_BUCKET] == {theirs}
+    assert garage["objects_deleted"] == 1
+    assert garage["objects_failed"] == 1
+    assert garage["error"] == "external_purge_failed"

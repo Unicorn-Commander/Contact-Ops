@@ -10,8 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pytest
 
+import contact_ops.services.storage as storage_module
 from contact_ops.services.storage import (
     GarageS3Backend,
     LocalFilesystemBackend,
@@ -144,3 +146,159 @@ async def test_local_backend_list_keys_under_prefix(tmp_root: Path) -> None:
     found = await backend.list_keys(bucket="photos", prefix=f"{person}/")
     assert found == [f"{person}/aaaa.jpg", f"{person}/bbbb.png"]
     assert await backend.list_keys(bucket="photos", prefix="nope/") == []
+
+
+# --- Round 2 finding 1: the Garage listing an erasure relies on is COMPLETE or
+# it raises. It never turns a failed or unreadable answer into "no objects". ---
+
+
+def _listing(keys: list[str], *, next_token: str | None = None) -> str:
+    contents = "".join(f"<Contents><Key>{k}</Key><Size>1</Size></Contents>" for k in keys)
+    tail = (
+        f"<IsTruncated>true</IsTruncated><NextContinuationToken>{next_token}"
+        "</NextContinuationToken>"
+        if next_token
+        else "<IsTruncated>false</IsTruncated>"
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        f"<Name>photos</Name><KeyCount>{len(keys)}</KeyCount>{contents}{tail}"
+        "</ListBucketResult>"
+    )
+
+
+def _queue_store_answers(
+    monkeypatch: pytest.MonkeyPatch, answers: list[tuple[int, str]]
+) -> list[httpx.URL]:
+    """Make the backend's httpx.AsyncClient answer from a queue; return the URLs asked."""
+    asked: list[httpx.URL] = []
+    queue = list(answers)
+
+    class _Client:
+        def __init__(self, timeout: int) -> None:
+            self.timeout = timeout
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str) -> httpx.Response:
+            asked.append(httpx.URL(url))
+            status_code, body = queue.pop(0)
+            return httpx.Response(status_code, text=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(storage_module.httpx, "AsyncClient", _Client)
+    return asked
+
+
+_PERSON = "11111111-1111-1111-1111-111111111111"
+
+
+@pytest.mark.asyncio
+async def test_garage_list_keys_asks_for_the_prefix_and_reads_one_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = [f"{_PERSON}/aaaa.jpg", f"{_PERSON}/bbbb.png"]
+    asked = _queue_store_answers(monkeypatch, [(200, _listing(keys))])
+
+    found = await _garage_backend().list_keys(bucket="photos", prefix=f"{_PERSON}/")
+
+    assert found == keys
+    assert len(asked) == 1
+    assert asked[0].path == "/photos/"
+    assert asked[0].params["list-type"] == "2"
+    assert asked[0].params["prefix"] == f"{_PERSON}/"
+    assert "continuation-token" not in asked[0].params
+    assert asked[0].params["X-Amz-Signature"]
+
+
+@pytest.mark.asyncio
+async def test_garage_list_keys_follows_every_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A truncated first page must not end the listing: the objects on the
+    later pages would survive the erasure while the receipt read clean."""
+    page1 = [f"{_PERSON}/{n:04d}.jpg" for n in range(3)]
+    page2 = [f"{_PERSON}/{n:04d}.jpg" for n in range(3, 5)]
+    page3 = [f"{_PERSON}/last.jpg"]
+    asked = _queue_store_answers(
+        monkeypatch,
+        [
+            (200, _listing(page1, next_token="tok/1+a=")),
+            (200, _listing(page2, next_token="tok2")),
+            (200, _listing(page3)),
+        ],
+    )
+
+    found = await _garage_backend().list_keys(bucket="photos", prefix=f"{_PERSON}/")
+
+    assert found == page1 + page2 + page3
+    assert [u.params.get("continuation-token") for u in asked] == [None, "tok/1+a=", "tok2"]
+    # Every page is its own signed request for the same prefix.
+    assert all(u.params["prefix"] == f"{_PERSON}/" for u in asked)
+    assert len({u.params["X-Amz-Signature"] for u in asked}) == 3
+
+
+@pytest.mark.asyncio
+async def test_garage_list_keys_unescapes_xml_entities(monkeypatch: pytest.MonkeyPatch) -> None:
+    _queue_store_answers(monkeypatch, [(200, _listing([f"{_PERSON}/a&amp;b.jpg"]))])
+    found = await _garage_backend().list_keys(bucket="photos", prefix=f"{_PERSON}/")
+    assert found == [f"{_PERSON}/a&b.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_garage_list_keys_missing_bucket_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = "<Error><Code>NoSuchBucket</Code><Message>Bucket not found</Message></Error>"
+    _queue_store_answers(monkeypatch, [(404, body)])
+    assert await _garage_backend().list_keys(bucket="photos", prefix=f"{_PERSON}/") == []
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [
+        (403, "<Error><Code>SignatureDoesNotMatch</Code></Error>"),
+        (403, "<Error><Code>AccessDenied</Code></Error>"),
+        (404, "<html>not found</html>"),  # a proxy 404, not the store's NoSuchBucket
+        (500, "<Error><Code>InternalError</Code></Error>"),
+        (503, ""),
+    ],
+)
+@pytest.mark.asyncio
+async def test_garage_list_keys_raises_on_a_refused_listing(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, body: str
+) -> None:
+    _queue_store_answers(monkeypatch, [(status_code, body)])
+    with pytest.raises(httpx.HTTPStatusError):
+        await _garage_backend().list_keys(bucket="photos", prefix=f"{_PERSON}/")
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        # 200 that is not a listing at all (a login page, an empty body).
+        [(200, "<html>sign in</html>")],
+        [(200, "")],
+        # Truncated, but no token to continue with.
+        [(200, _listing([f"{_PERSON}/a.jpg"]).replace("false", "true"))],
+        # A later page fails: the keys of page one alone are not the answer.
+        [(200, _listing([f"{_PERSON}/a.jpg"], next_token="t")), (200, "<html>oops</html>")],
+    ],
+)
+@pytest.mark.asyncio
+async def test_garage_list_keys_raises_on_an_unreadable_or_partial_listing(
+    monkeypatch: pytest.MonkeyPatch, answers: list[tuple[int, str]]
+) -> None:
+    _queue_store_answers(monkeypatch, answers)
+    with pytest.raises(ValueError):
+        await _garage_backend().list_keys(bucket="photos", prefix=f"{_PERSON}/")
+
+
+@pytest.mark.asyncio
+async def test_garage_list_keys_stops_at_the_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(storage_module, "_LIST_MAX_PAGES", 3)
+    page = _listing([f"{_PERSON}/a.jpg"], next_token="again")
+    asked = _queue_store_answers(monkeypatch, [(200, page)] * 5)
+    with pytest.raises(ValueError):
+        await _garage_backend().list_keys(bucket="photos", prefix=f"{_PERSON}/")
+    assert len(asked) == 3

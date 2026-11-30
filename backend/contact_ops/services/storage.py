@@ -34,6 +34,7 @@ import asyncio
 import datetime as _dt
 import hashlib
 import hmac
+import html
 import os
 import re
 import shutil
@@ -46,6 +47,17 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from contact_ops.core.config import Settings, get_settings
+
+
+# ListObjectsV2 answer parsing (GarageS3Backend.list_keys). 1000 pages of up to
+# 1000 keys is far beyond one person's prefix; the limit only stops a store that
+# keeps answering "truncated" from looping for ever.
+_LIST_MAX_PAGES = 1000
+_LIST_KEY_RE = re.compile(r"<Key>(.*?)</Key>", re.DOTALL)
+_LIST_TRUNCATED_RE = re.compile(r"<IsTruncated>\s*true\s*</IsTruncated>")
+_LIST_NEXT_TOKEN_RE = re.compile(
+    r"<NextContinuationToken>(.*?)</NextContinuationToken>", re.DOTALL
+)
 
 
 class StorageBackend(Protocol):
@@ -311,21 +323,44 @@ class GarageS3Backend:
             response.raise_for_status()
 
     async def list_keys(self, *, bucket: str, prefix: str) -> list[str]:
-        # S3 ListObjectsV2 over the same SigV4 presign path. Keys are UUID-based
-        # (no XML metacharacters), so a flat <Key> scan is sufficient; the
-        # response is paginated by Garage at 1000 keys and a person's photo
-        # prefix never approaches that, so a single page is returned.
-        url = self._presign(
-            method="GET",
-            bucket=bucket,
-            key="",
-            expires_seconds=60,
-            extra_query={"list-type": "2", "prefix": prefix},
-        )
+        """Every key under ``prefix``, over S3 ListObjectsV2 (same SigV4 presign).
+
+        The caller is an Art.17 erasure, so this either returns the COMPLETE
+        list or raises: every page is followed (the store truncates a page at
+        1000 keys), and any answer it cannot read as a listing is an error,
+        never an empty list. The one "nothing there" answer is a bucket that
+        does not exist (404 with the S3 code NoSuchBucket).
+        """
+        keys: list[str] = []
+        token: str | None = None
         async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get(url)
-        response.raise_for_status()
-        return re.findall(r"<Key>(.*?)</Key>", response.text)
+            for _page in range(_LIST_MAX_PAGES):
+                extra_query = {"list-type": "2", "prefix": prefix}
+                if token is not None:
+                    extra_query["continuation-token"] = token
+                url = self._presign(
+                    method="GET",
+                    bucket=bucket,
+                    key="",
+                    expires_seconds=60,
+                    extra_query=extra_query,
+                )
+                response = await client.get(url)
+                if response.status_code == 404 and "<Code>NoSuchBucket</Code>" in response.text:
+                    return []
+                response.raise_for_status()
+                body = response.text
+                if "<ListBucketResult" not in body:
+                    raise ValueError("object listing: the answer is not a ListBucketResult")
+                # Keys are XML text: undo the entity escaping (&amp; and so on).
+                keys.extend(html.unescape(k) for k in _LIST_KEY_RE.findall(body))
+                if not _LIST_TRUNCATED_RE.search(body):
+                    return keys
+                next_token = _LIST_NEXT_TOKEN_RE.search(body)
+                if next_token is None:
+                    raise ValueError("object listing: truncated page without a continuation token")
+                token = html.unescape(next_token.group(1))
+        raise ValueError("object listing: more pages than the page limit")
 
     async def put_bytes(
         self, *, bucket: str, key: str, body: bytes, content_type: str
