@@ -42,7 +42,7 @@ from contact_ops.mcp.registry import MCPContext, get_tool, list_tools
 from contact_ops.mcp.tools import register_all_tools
 from contact_ops.mcp.tools.common import enforce_tool_rbac
 from contact_ops.oauth_discovery import bearer_token_present, mcp_unauthorized_response
-from contact_ops.observability.error_text import describe_exception
+from contact_ops.observability.error_text import describe_exception, describe_stack
 
 logger = structlog.get_logger(__name__)
 register_all_tools()
@@ -400,12 +400,14 @@ async def _dispatch_one(server: MCPServerInstance, raw: Any) -> dict[str, Any] |
         # Log the class + a redacted message only. str(exc) of an arbitrary
         # exception can carry a BYOK key / OAuth token, and an httpx error
         # stringifies to include the full request URL (query string included);
-        # exc_info would also print the unredacted exception repr.
+        # exc_info would also print the unredacted exception repr. ``stack``
+        # keeps the traceback (frames only: no message, no locals).
         logger.error(
             "mcp_internal_error",
             method=req.method,
             error_class=type(exc).__name__,
             error=describe_exception(exc),
+            stack=describe_stack(exc),
         )
         if is_notification:
             return None
