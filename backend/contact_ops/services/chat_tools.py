@@ -25,6 +25,9 @@ from contact_ops.mcp.tools.common import enforce_tool_rbac
 register_all_tools()
 
 CURATED_MCP_TOOLS: tuple[str, ...] = (
+    # Name search: list_people and list_organizations take filters, not names.
+    "search_people",
+    "search_organizations",
     "find_person_by_identifier",
     "list_people",
     "list_organizations",
@@ -187,7 +190,32 @@ class ChatToolExecutor:
         result = output.model_dump(mode="json")
         if name == "list_pending_proposals" and isinstance(result, dict):
             result = _compact_pending_proposals(result)
+        elif name in _ROW_LIST_TOOLS and isinstance(result, dict):
+            result = _compact_rows(result)
         return result
+
+
+_ROW_LIST_TOOLS = frozenset(
+    {"search_people", "search_organizations", "list_people", "list_organizations"}
+)
+
+
+def _compact_rows(result: dict[str, Any]) -> dict[str, Any]:
+    """Drop empty fields from list rows so more rows fit the model's context."""
+    items = result.get("items")
+    if not isinstance(items, list):
+        return result
+    compact = [
+        {
+            key: value
+            for key, value in row.items()
+            if key != "etag" and value is not None and value != "" and value != [] and value != {}
+        }
+        if isinstance(row, dict)
+        else row
+        for row in items
+    ]
+    return {**result, "items": compact}
 
 
 def _compact_pending_proposals(result: dict[str, Any]) -> dict[str, Any]:

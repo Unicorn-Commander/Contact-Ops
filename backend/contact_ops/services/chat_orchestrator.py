@@ -31,6 +31,10 @@ SYSTEM_PROMPT = (
     "and only ever PROPOSE changes (merges, edits, tags) via the propose-* tools — "
     "propositions land in the Review Queue for the user to approve. Never fabricate "
     "data; if a tool returns nothing, say so. "
+    "To find someone or a company by name, call search_people or "
+    "search_organizations with `query`; find_person_by_identifier only matches "
+    "emails, phones and other exact identifiers. Never say a record does not "
+    "exist until a name search has come back empty. "
     # Qwen honours this to skip its <think> phase — load-bearing on the local
     # 8 k-context model, whose limited output budget otherwise gets spent
     # thinking instead of answering. Other models treat it as inert text.
