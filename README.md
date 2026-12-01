@@ -47,7 +47,7 @@ Contact-Ops is the shared contact and identity graph for teams and the agents th
 - **Human-controlled change management** — route agent suggestions, imports, and connector pulls into a review queue with evidence, confidence, and approve, reject, or snooze actions. The confidence approver can auto-apply a proposal at confidence 0.95 or higher when it is `reversible` or `reversible_24h`, not HIPAA, not cross-tenant, has no parent proposal, and has no open conflict, unless the tenant sets `auto_approve_disabled`. `revert_auto_applied` undoes that within five minutes.
 - **Source-aware imports** — bring in vCards and contact CSVs, or pull from iCloud, Microsoft 365, and Google People. Proposals stay in the review queue unless the import sets `auto_approve`.
 - **Agent-native operations** — expose the contact graph through an authenticated MCP server, a discovery document, scoped tools, and optional Brigade registration/federation.
-- **AI Contacts Analyst** — stream an optional chat analyst through `POST /chat` and an OpenAI-compatible chat endpoint. The curated tools include proposal creators and direct writes such as `append_note`.
+- **AI Contacts Analyst** — stream an optional chat analyst through `POST /chat` and an OpenAI-compatible chat endpoint. The curated tools are reads plus `propose_merge`, which lands in the Review Queue; the analyst has no direct writes.
 - **Tenant and access boundaries** — use Keycloak/OIDC, personal access tokens, role and scope checks, Postgres row-level security, and audit events.
 - **Familiar contact access** — serve CardDAV with per-device app passwords so contact clients can read and write through a controlled interface.
 

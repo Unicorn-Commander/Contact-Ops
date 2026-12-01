@@ -24,6 +24,12 @@ from contact_ops.mcp.tools.common import enforce_tool_rbac
 
 register_all_tools()
 
+# Reads, plus proposals a person approves. Contact fields, notes and connector
+# data reach the model as text, so a tool that writes or starts work on the
+# model's word alone must not be listed here: append_note, pull_connector_now,
+# the run_*_now agents (run_confidence_approver_now applies proposals) and
+# propose_vcard_records (its auto_approve flag applies rows). Token metadata
+# (list_personal_access_tokens) is left out too. Each has a control in the app.
 CURATED_MCP_TOOLS: tuple[str, ...] = (
     # Name search: list_people and list_organizations take filters, not names.
     "search_people",
@@ -35,17 +41,11 @@ CURATED_MCP_TOOLS: tuple[str, ...] = (
     "get_organization",
     "list_pending_proposals",
     "suggest_relationships",
+    # The only write: it lands in the Review Queue, with a score the app computes.
     "propose_merge",
     "list_notes",
-    "append_note",
-    "propose_vcard_records",
     "list_connectors",
-    "pull_connector_now",
     "list_connector_runs",
-    "list_personal_access_tokens",
-    "run_dedup_agent_now",
-    "run_quality_filter_now",
-    "run_confidence_approver_now",
     "get_brigade_registration_status",
     # Graph reasoning — let the analyst answer questions about the relationship
     # network. These return small, answer-shaped rows (not the whole graph), so
@@ -120,20 +120,9 @@ class ChatToolExecutor:
         except Exception as exc:
             return {"error": f"invalid arguments: {exc}"}
 
-        claims = ctx.claims
-        if name == "append_note":
-            claims = {
-                **ctx.claims,
-                "_contact_ops_note_author": {
-                    "author_type": "agent",
-                    "author_id": AI_CONTACTS_ANALYST_AGENT_SLUG,
-                },
-            }
-
         settings = get_settings()
         # uc_uid source: ctx.claims["uc_uid"] (normalized at JWT validation),
-        # falling back to ctx.user_id. Use the original ctx.claims, not the
-        # note-author-augmented local `claims`.
+        # falling back to ctx.user_id.
         uc_uid = str(ctx.claims.get("uc_uid") or ctx.user_id)
         async with async_session_maker() as db, audit_session_maker() as audit_db:
             await bind_session_context(db, str(ctx.tenant_id), uc_uid, settings)
@@ -146,7 +135,7 @@ class ChatToolExecutor:
                 db=db,
                 audit_db=audit_db,
                 request_id=ctx.request_id,
-                claims=claims,
+                claims=ctx.claims,
             )
             try:
                 enforce_tool_rbac(mcp_ctx, tool)

@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from typing import Any, cast
 
 import pytest
 from sqlalchemy import func, select, text
@@ -21,7 +18,6 @@ from contact_ops.mcp.tools.notes import (
     list_notes,
 )
 from contact_ops.models.note import Note
-from contact_ops.services import chat_tools
 from contact_ops.services.chat_tools import ChatRequestContext, ChatToolExecutor
 
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
@@ -158,45 +154,23 @@ def test_notes_tools_registered_and_chat_whitelist() -> None:
         for definition in ChatToolExecutor().definitions()
         if definition.get("type") == "function"
     }
-    assert {"list_notes", "append_note"} <= tool_names
-    assert "delete_note" not in tool_names
+    assert "list_notes" in tool_names
+    assert not {"append_note", "delete_note"} & tool_names
 
 
 @pytest.mark.asyncio
-async def test_chat_append_note_uses_agent_author(
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    await _seed_tenants(db_session)
-    monkeypatch.setattr(chat_tools, "async_session_maker", _session_factory(db_session))
-    monkeypatch.setattr(chat_tools, "audit_session_maker", _session_factory(db_session))
-
+async def test_chat_refuses_append_note() -> None:
+    """The analyst cannot write a note, even if the model asks for the tool."""
     result = await ChatToolExecutor().execute(
         "append_note",
-        {"text": "Logged from chat.", "source": {"action": "test"}},
+        {"text": "Logged from chat."},
         ChatRequestContext(
             tenant_id=TENANT_ID,
             user_id=USER_ID,
             actor_chain={"sub": USER_ID},
             human_authority=USER_ID,
-            claims={
-                "sub": USER_ID,
-                "uc_uid": USER_ID,
-                "realm_access": {"roles": ["CLIENT"]},
-                "scope": "notes:read notes:write",
-            },
+            claims={"sub": USER_ID, "uc_uid": USER_ID, "scope": "notes:read notes:write"},
             request_id="chat-test",
         ),
     )
-
-    assert result["author_type"] == "agent"
-    assert result["author_id"] == "ai-contacts-analyst"
-    assert result["target_id"] == USER_ID
-
-
-def _session_factory(session: AsyncSession) -> Any:
-    @asynccontextmanager
-    async def _context() -> AsyncGenerator[AsyncSession, None]:
-        yield session
-
-    return cast(Any, _context)
+    assert result == {"error": "tool 'append_note' is not available to chat"}
