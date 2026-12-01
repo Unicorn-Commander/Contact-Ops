@@ -6,8 +6,14 @@ the org's TENANT id as ``workspace_id``:
   * the tenant is found or created by ``provision_org_workspace`` (migrations
     0054/0056/0057: by ``ops_center_org_id`` only, under a per-org advisory
     lock), never by name;
-  * the owner Ops-Center names (``owner.subject``, their sign-in subject) is an
-    ACTIVE ADMIN member, dated by the service token's ``iat`` (authority_at);
+  * on the CREATE branch the owner Ops-Center names (``owner.subject``, their
+    sign-in subject) is an ACTIVE ADMIN member, dated by the service token's
+    ``iat`` (authority_at);
+  * CO-OWNER-REPLAY-1: on the EXISTING-tenant branch the owner's membership is
+    CREATE-ONLY: a row in ANY status (removed, demoted, suspended) stands
+    untouched, because Ops-Center re-sends this POST with a fresh token on
+    every plan change and a fresh ``iat`` must not undo a removal or demotion;
+    only an owner with no row at all (an adopted tenant) is admitted;
   * the resumable storage and billing setup (0055 stamps) runs exactly as org
     onboarding runs it; while a step is unfinished the answer is 503
     SETUP_PENDING and a replay finishes it;
@@ -251,13 +257,88 @@ async def test_adoption_with_a_new_owner_adds_only_that_owner(prov):
     assert after == {**before, OWNER: ("admin", "active")}
 
 
-async def test_the_owner_named_by_ops_center_is_admin_even_if_member_here(prov):
+async def test_an_existing_member_owner_is_not_repromoted_by_a_resend(prov):
+    """CO-OWNER-REPLAY-1: the existing-tenant path is create-only."""
     await _prestamp(prov.db)
     resp = await prov.request("POST", json=body(owner=UC_B))
     assert resp.status_code == 200, resp.text
     after = await _members(prov.db, PRESTAMPED)
-    assert after[UC_B] == ("admin", "active")
+    assert after[UC_B] == ("member", "active")
     assert after[UC_A] == ("admin", "active") and after[UC_C] == ("viewer", "active")
+
+
+async def test_a_removed_owner_stays_removed_on_a_repeat_post(prov):
+    """CO-OWNER-REPLAY-1 (a): a re-send with a later iat does not resurrect."""
+    await _prestamp(prov.db)
+    await prov.db.execute(
+        text(
+            "UPDATE user_tenant_membership "
+            "SET status = 'removed', authority_at = now() - interval '1 hour' "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": UC_A, "t": PRESTAMPED},
+    )
+    await prov.db.commit()
+    events_before = await _events(prov.db, PRESTAMPED)
+
+    resp = await prov.request("POST", json=body(owner=UC_A), token=service_token())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["workspace_id"] == PRESTAMPED
+    assert (await _members(prov.db, PRESTAMPED))[UC_A] == ("admin", "removed")
+    assert await _events(prov.db, PRESTAMPED) == events_before
+
+
+async def test_a_demoted_owner_stays_a_member_on_a_repeat_post(prov):
+    """CO-OWNER-REPLAY-1 (b): a re-send with a later iat does not re-promote."""
+    await _prestamp(prov.db)
+    await prov.db.execute(
+        text(
+            "UPDATE user_tenant_membership "
+            "SET role = 'member', authority_at = now() - interval '1 hour' "
+            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid)"
+        ),
+        {"u": UC_A, "t": PRESTAMPED},
+    )
+    await prov.db.commit()
+    events_before = await _events(prov.db, PRESTAMPED)
+
+    resp = await prov.request("POST", json=body(owner=UC_A), token=service_token())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["workspace_id"] == PRESTAMPED
+    assert (await _members(prov.db, PRESTAMPED))[UC_A] == ("member", "active")
+    assert await _events(prov.db, PRESTAMPED) == events_before
+
+
+async def test_a_repeat_post_for_an_untouched_owner_changes_nothing(prov):
+    """CO-OWNER-REPLAY-1 (c): the plain replay stays a 200 no-op."""
+    first = await prov.request(
+        "POST", json=body(), token=service_token(iat=int(time.time()) - 60)
+    )
+    assert first.status_code == 200, first.text
+    tenant = first.json()["workspace_id"]
+    members_before = await _members(prov.db, tenant)
+    events_before = await _events(prov.db, tenant)
+
+    second = await prov.request("POST", json=body())
+    assert second.status_code == 200, second.text
+    assert second.json()["workspace_id"] == tenant
+    assert second.json()["created"] is False
+    assert await _members(prov.db, tenant) == members_before
+    assert await _events(prov.db, tenant) == events_before
+
+
+async def test_an_adopted_tenant_admits_an_owner_with_no_row(prov):
+    """CO-OWNER-REPLAY-1 (d): no row at all still admits the owner as admin."""
+    await _prestamp(prov.db)
+    resp = await prov.request("POST", json=body(owner=OWNER), token=service_token())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["workspace_id"] == PRESTAMPED
+    assert (await _members(prov.db, PRESTAMPED))[OWNER] == ("admin", "active")
+    added = [
+        e for e in await _events(prov.db, PRESTAMPED)
+        if e["event_type"] == "tenant.membership_added"
+    ]
+    assert len(added) == 1
 
 
 @pytest.mark.parametrize("admin_status", ["suspended", "revoked"])
