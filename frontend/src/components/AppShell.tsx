@@ -29,6 +29,7 @@ import { TenantSwitcher } from "@/components/domain/TenantSwitcher";
 import { AskAnalystDock } from "@/components/AskAnalystDock";
 import { UserAvatar } from "@/components/UserAvatar";
 import { cn } from "@/lib/utils";
+import { useAnalystEnabled } from "@/hooks/useAnalystEnabled";
 import { useActiveTenantId, useTenants } from "@/hooks/useMcp";
 import { UserMenu } from "@/components/UserMenu";
 import { AppShellProvider } from "@/components/app-shell-context";
@@ -200,6 +201,8 @@ export function AppShell() {
   // its SSE / chat machinery stays out of the eager shell bundle.
   const [analystOpen, setAnalystOpen] = useState(false);
   const [analystMounted, setAnalystMounted] = useState(false);
+  // No model configured here → no pill, dock, hero button or ⌘J.
+  const analystEnabled = useAnalystEnabled();
 
   useEffect(() => {
     applyThemePreference(theme);
@@ -241,7 +244,12 @@ export function AppShell() {
       setAnalystMounted(true);
       setAnalystOpen((prev) => !prev);
     },
-    { scopes: "global", enableOnFormTags: true, enableOnContentEditable: true },
+    {
+      scopes: "global",
+      enabled: analystEnabled,
+      enableOnFormTags: true,
+      enableOnContentEditable: true
+    },
     []
   );
 
@@ -257,9 +265,10 @@ export function AppShell() {
 
   // Published to descendant routes (e.g. the Dashboard's "Ask the Analyst" CTA)
   // so they open the *same* shell-owned overlays instead of duplicating them.
-  // State setters are stable, so the value only needs to be created once.
+  // State setters are stable, so the value only changes with analystEnabled.
   const shellActions = useMemo(
     () => ({
+      analystEnabled,
       openAnalyst: () => {
         setAnalystMounted(true);
         setAnalystOpen(true);
@@ -269,7 +278,7 @@ export function AppShell() {
         setPaletteOpen(true);
       }
     }),
-    []
+    [analystEnabled]
   );
 
   return (
@@ -341,21 +350,23 @@ export function AppShell() {
                 as before — only the trigger's appearance changed.
                 On narrow screens it collapses to the gradient glyph alone (the
                 ⌘J label needs room), and the global ⌘J hotkey still applies. */}
-            <button
-              type="button"
-              onClick={openAnalyst}
-              title="Ask AI — open the AI Contacts Analyst (⌘J)"
-              aria-label="Ask AI. Open the AI Contacts Analyst."
-              aria-keyshortcuts="Meta+J Control+J"
-              aria-expanded={analystOpen}
-              className="co-v2-hover-bloom co-v2-glow-strong focus-ring bg-gradient-brand inline-flex h-9 items-center gap-2 rounded-full px-2.5 text-sm font-semibold text-primary-foreground sm:px-3.5"
-            >
-              <Sparkles className="h-4 w-4 shrink-0" strokeWidth={2} />
-              <span className="hidden sm:inline">Ask AI</span>
-              <kbd className="ml-0.5 hidden items-center gap-0.5 rounded bg-black/20 px-1.5 py-0.5 font-mono text-[11px] font-medium text-primary-foreground/90 sm:inline-flex">
-                <Command className="h-3 w-3" strokeWidth={2} />J
-              </kbd>
-            </button>
+            {analystEnabled ? (
+              <button
+                type="button"
+                onClick={openAnalyst}
+                title="Ask AI — open the AI Contacts Analyst (⌘J)"
+                aria-label="Ask AI. Open the AI Contacts Analyst."
+                aria-keyshortcuts="Meta+J Control+J"
+                aria-expanded={analystOpen}
+                className="co-v2-hover-bloom co-v2-glow-strong focus-ring bg-gradient-brand inline-flex h-9 items-center gap-2 rounded-full px-2.5 text-sm font-semibold text-primary-foreground sm:px-3.5"
+              >
+                <Sparkles className="h-4 w-4 shrink-0" strokeWidth={2} />
+                <span className="hidden sm:inline">Ask AI</span>
+                <kbd className="ml-0.5 hidden items-center gap-0.5 rounded bg-black/20 px-1.5 py-0.5 font-mono text-[11px] font-medium text-primary-foreground/90 sm:inline-flex">
+                  <Command className="h-3 w-3" strokeWidth={2} />J
+                </kbd>
+              </button>
+            ) : null}
             <Button variant="ghost" size="icon" title="Notifications" aria-label="Notifications">
               <Bell className="h-4 w-4" strokeWidth={1.8} />
             </Button>
@@ -387,14 +398,14 @@ export function AppShell() {
       {/* Docked floating launcher — a second, more discoverable entry into the
           SAME shell-owned Analyst panel (openAnalyst). Hidden while the panel is
           open so it never sits under the rail; dismissible + reduced-motion safe. */}
-      <AskAnalystDock onOpen={openAnalyst} hidden={analystOpen} />
+      {analystEnabled ? <AskAnalystDock onOpen={openAnalyst} hidden={analystOpen} /> : null}
 
       {paletteMounted ? (
         <Suspense fallback={null}>
           <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
         </Suspense>
       ) : null}
-      {analystMounted ? (
+      {analystEnabled && analystMounted ? (
         <Suspense fallback={null}>
           <AIAnalystPanel open={analystOpen} onOpenChange={setAnalystOpen} />
         </Suspense>

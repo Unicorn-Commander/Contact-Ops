@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -26,6 +27,16 @@ router = APIRouter(tags=["Chat"])
 class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     conversation_id: uuid.UUID | None = None
+
+
+@router.get("/chat/status")
+async def chat_status() -> dict[str, bool]:
+    """Whether the analyst can answer here; the app hides its buttons when not.
+
+    Sign-in is enforced by the auth middleware, like every other route.
+    """
+    # The two settings OpenAICompatibleClient refuses to run without.
+    return {"enabled": bool(os.environ.get("LLM_BASE_URL") and os.environ.get("LLM_API_KEY"))}
 
 
 @router.post("/chat")
