@@ -937,11 +937,41 @@ async def bulk_approve(
                 reasons[str(pid)] = "hipaa_requires_t4"
                 continue
 
+            # Claim the proposal atomically BEFORE any effect, exactly like
+            # approve_proposal: the UPDATE only matches while the row is still
+            # 'proposed', so exactly one racing bulk_approve (a human vs the
+            # confidence_approver pipeline, or two concurrent bulk calls) wins the
+            # proposed -> applied transition. The loser sees zero rows and applies
+            # nothing. Without the status guard a concurrent pair could each pass
+            # the read check above and apply the proposal twice (e.g. person.create
+            # twice), then each write its own inbox_decisions row.
+            claim = await db.execute(
+                text(
+                    """
+                    UPDATE action_event
+                    SET status = 'applied', applied_at = now(),
+                        approved_by = CAST(:reviewer AS uuid),
+                        decided_by_user_id = CAST(:reviewer AS uuid),
+                        snoozed_until = NULL
+                    WHERE event_id = CAST(:id AS uuid)
+                      AND status = 'proposed'
+                    RETURNING event_id
+                    """
+                ),
+                {"id": str(pid), "reviewer": str(reviewer_id)},
+            )
+            if claim.first() is None:
+                # Lost the race between the read above and now: apply nothing,
+                # report the item as already handled.
+                skipped.append(pid)
+                reasons[str(pid)] = "already_resolved"
+                continue
+
             # P0: actually EFFECT person.create proposals (create the person + its
             # children + graph node), exactly as single approve_proposal does. Bulk
             # previously only flipped status='applied' without creating anything, so
             # bulk-approving imported contacts marked them done but never produced a
-            # Person — the owner's main workflow for a large import was a silent no-op.
+            # Person -- the owner's main workflow for a large import was a silent no-op.
             if row["event_type"] == "person.create":
                 if graph_client is None:
                     from contact_ops.agents.graph_sync.falkordb_client import (
@@ -985,20 +1015,6 @@ async def bulk_approve(
                     reasons[str(pid)] = "merge_failed"
                     continue
 
-            # apply
-            await db.execute(
-                text(
-                    """
-                    UPDATE action_event
-                    SET status = 'applied', applied_at = now(),
-                        approved_by = CAST(:reviewer AS uuid),
-                        decided_by_user_id = CAST(:reviewer AS uuid),
-                        snoozed_until = NULL
-                    WHERE event_id = CAST(:id AS uuid)
-                    """
-                ),
-                {"id": str(pid), "reviewer": str(reviewer_id)},
-            )
             decision_id = await _write_inbox_decision(
                 db=db,
                 tenant_id=tenant_id,

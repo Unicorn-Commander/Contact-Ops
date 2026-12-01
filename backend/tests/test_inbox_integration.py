@@ -618,6 +618,64 @@ async def test_bulk_approve_partial_failure(db_session: AsyncSession) -> None:
     assert result["reasons"][str(pids[3])] == "already_resolved"
 
 
+async def test_bulk_approve_concurrent_claim_applies_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TWICE-A: a bulk_approve racing the first applies the effect ONCE.
+
+    Two concurrent bulk_approve calls over the same proposal both read
+    status='proposed'. The race is forced deterministically: the first call
+    completes (the row is 'applied' in the DB), then ``get_proposal_for_decision``
+    is made to return a stale 'proposed' row so the second call's read check
+    passes. The per-item claim UPDATE carries ``WHERE status = 'proposed'``, so
+    it matches no row, the item is skipped as already handled, and exactly one
+    inbox_decisions row exists. Without the status guard the UPDATE would match,
+    the item would count as applied a second time, and a second inbox_decisions
+    row would appear.
+    """
+    import contact_ops.services.inbox_mutations as im
+
+    tenant = await _make_tenant(db_session)
+    person = await _make_person(db_session, tenant_id=tenant, display_name="Bulk Race")
+    eid = await _make_proposal(
+        db_session, tenant_id=tenant, aggregate_id=person,
+        confidence=0.92, reversibility="reversible", tier=2,
+    )
+
+    first = await bulk_approve(
+        db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+        proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+        time_to_decide_sec=None, keyboard_path=True,
+    )
+    assert first["applied"] == 1
+    assert first["skipped"] == []
+
+    real = await im.get_proposal_for_decision(db=db_session, proposal_id=eid, tenant_id=tenant)
+    assert real is not None and real["status"] == "applied"
+    stale = dict(real)
+    stale["status"] = "proposed"
+
+    async def _stale_read(**_: object) -> dict:
+        return stale
+
+    monkeypatch.setattr(im, "get_proposal_for_decision", _stale_read)
+
+    second = await bulk_approve(
+        db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+        proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+        time_to_decide_sec=None, keyboard_path=True,
+    )
+    assert second["applied"] == 0
+    assert second["skipped"] == [eid]
+    assert second["reasons"][str(eid)] == "already_resolved"
+
+    count = await db_session.scalar(
+        text("SELECT count(*) FROM inbox_decisions WHERE proposal_id = CAST(:id AS uuid)"),
+        {"id": str(eid)},
+    )
+    assert count == 1
+
+
 async def test_bulk_approve_over_ten_requires_typed_phrase(db_session: AsyncSession) -> None:
     tenant = await _make_tenant(db_session)
     person = await _make_person(db_session, tenant_id=tenant, display_name="Bulk Over Ten")
