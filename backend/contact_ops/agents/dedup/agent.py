@@ -13,6 +13,7 @@ Pipeline steps
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 from uuid import UUID
@@ -137,9 +138,29 @@ class DedupAgent(BaseAgent):
 
     async def _run(self, ctx: AgentContext) -> AgentResult:
         """Orchestrate the full dedup pipeline for *ctx.tenant_id*."""
-        proposals_emitted = 0
         tenant_id = ctx.tenant_id
         db = ctx.db
+
+        # At most one dedup run per tenant at a time: a transaction-scoped
+        # advisory lock keyed by the tenant id is taken before any pipeline step.
+        # A scheduled re-trigger (or a manual run) that overlaps a running one sees
+        # the lock held and returns early with a "already running" summary instead
+        # of double-scoring the tenant and double-emitting proposals. The lock is
+        # released with the transaction, the same pattern as the calibration pass.
+        lock_row = await db.execute(
+            text("SELECT pg_try_advisory_xact_lock(:k)"),
+            {"k": _dedup_lock_key(tenant_id)},
+        )
+        if not lock_row.scalar_one():
+            logger.info(
+                "dedup_run_skipped_already_running", tenant_id=str(tenant_id)
+            )
+            return AgentResult(
+                proposals_emitted=0,
+                decision_summary="Dedup run already in progress for this tenant",
+            )
+
+        proposals_emitted = 0
 
         # Step 1 -- blocking
         blocking_result = await run_blocking_pipeline(
@@ -688,6 +709,20 @@ def _bits_to_probability(bits: float) -> float:
         return 0.0
     odds = pow(2.0, bits)
     return odds / (1.0 + odds)
+
+
+def _dedup_lock_key(tenant_id: UUID) -> int:
+    """Derive a stable 63-bit advisory-lock key from a tenant id.
+
+    The key is deterministic (blake2b of the tenant UUID, truncated to 8 bytes
+    so the high bit stays clear for PostgreSQL's signed 64-bit lock keys) so
+    every process and every re-trigger of the same tenant maps to the same key,
+    while distinct tenants map to distinct keys with negligible collision
+    probability.
+    """
+    return int.from_bytes(
+        hashlib.blake2b(tenant_id.bytes, digest_size=8).digest(), "big"
+    ) & 0x7FFFFFFFFFFFFFFF
 
 
 async def _load_person_summary(
