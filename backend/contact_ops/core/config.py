@@ -626,6 +626,19 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _reject_wildcard_cors_with_credentials(self) -> Settings:
+        # CO-CONFIG-F2: browsers reject credentialed wildcard CORS, and
+        # main.py's CORS comment promises this exact refusal at startup.
+        if self.CORS_ALLOW_CREDENTIALS and "*" in self.CORS_ORIGINS:
+            raise ValueError(
+                "CORS_ORIGINS must not contain '*' while "
+                "CORS_ALLOW_CREDENTIALS=true. Browsers reject credentialed "
+                "wildcard CORS. List explicit origins instead, or set "
+                "CORS_ALLOW_CREDENTIALS=false."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _require_keycloak_in_non_standalone(self) -> Settings:
         if not self.STANDALONE_MODE and not self.KEYCLOAK_ISSUER:
             raise ValueError(
