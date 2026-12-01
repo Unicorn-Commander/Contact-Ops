@@ -101,6 +101,7 @@ export function DashboardHeroPreview() {
             AppShell (which owns the Analyst panel) isn't mounted in the preview. */}
         <AppShellProvider
           value={{
+            analystEnabled: true,
             openAnalyst: () => console.info("[preview] Ask the Analyst → opens the AI Analyst panel in the live app"),
             openPalette: () => console.info("[preview] open command palette")
           }}

@@ -112,7 +112,8 @@ export function CommandCenterHero({
   greeting: string;
   name: string;
   tiles: React.ReactNode;
-  onAskAnalyst: () => void;
+  /** Omitted when this deployment has no AI Analyst: the button is not shown. */
+  onAskAnalyst?: () => void;
 }) {
   return (
     <div className="co-v2-ambient relative overflow-hidden rounded-[var(--radius-lg)] border border-[oklch(var(--co-v2-glass-hairline))] shadow-[var(--shadow-3)]">
@@ -128,10 +129,12 @@ export function CommandCenterHero({
             </h1>
           </div>
           <div className="flex items-center gap-2">
-            <Button variant="gradient" size="sm" className="co-v2-hover-bloom" onClick={onAskAnalyst}>
-              <Wand2 className="h-3.5 w-3.5" strokeWidth={2} />
-              Ask the Analyst
-            </Button>
+            {onAskAnalyst ? (
+              <Button variant="gradient" size="sm" className="co-v2-hover-bloom" onClick={onAskAnalyst}>
+                <Wand2 className="h-3.5 w-3.5" strokeWidth={2} />
+                Ask the Analyst
+              </Button>
+            ) : null}
             <Button
               asChild
               variant="outline"
@@ -221,7 +224,7 @@ export function DashboardRoute() {
   const reject = useRejectMutation(PROPOSAL_FILTERS);
   // "Ask the Analyst" opens the SAME shell-owned panel as the top-bar Sparkles
   // button / ⌘J — never a duplicate instance.
-  const { openAnalyst } = useAppShell();
+  const { openAnalyst, analystEnabled } = useAppShell();
 
   const getTimeOfDayGreeting = () => {
     const hour = new Date().getHours();
@@ -383,7 +386,7 @@ export function DashboardRoute() {
         greeting={getTimeOfDayGreeting()}
         name={displayName}
         tiles={heroTiles}
-        onAskAnalyst={openAnalyst}
+        onAskAnalyst={analystEnabled ? openAnalyst : undefined}
       />
 
       {/* Calm status + primary-add line beneath the cinematic hero. */}

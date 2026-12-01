@@ -18,6 +18,8 @@ import { createContext, useContext } from "react";
 export interface AppShellContextValue {
   /** Open the AI Contacts Analyst right-rail (same panel as ⌘J / the Sparkles button). */
   openAnalyst: () => void;
+  /** False when this deployment has no model configured: hide every Analyst entry point. */
+  analystEnabled: boolean;
   /** Open the ⌘K command palette. */
   openPalette: () => void;
 }
@@ -26,6 +28,7 @@ const noop = () => {};
 
 const AppShellContext = createContext<AppShellContextValue>({
   openAnalyst: noop,
+  analystEnabled: false,
   openPalette: noop
 });
 
