@@ -6,8 +6,7 @@ import json
 import uuid
 from typing import Any
 
-import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from contact_ops.core.config import get_settings
 from contact_ops.core.database import (
@@ -24,7 +23,18 @@ from contact_ops.mcp.tools.common import enforce_tool_rbac
 
 register_all_tools()
 
+# Reads, plus proposals a person approves. Contact fields, notes and connector
+# data reach the model as text, so a tool that writes or starts work on the
+# model's word alone must not be listed here: append_note, pull_connector_now,
+# the run_*_now agents (run_confidence_approver_now applies proposals) and
+# propose_vcard_records (its auto_approve flag applies rows). Token metadata
+# (list_personal_access_tokens) is left out too. Each has a control in the app.
 CURATED_MCP_TOOLS: tuple[str, ...] = (
+    # Name search: list_people and list_organizations take filters, not names.
+    "search_people",
+    # Name or email, and it lists duplicates; find_person_by_identifier errors on them.
+    "search_people_for_identity_link",
+    "search_organizations",
     "find_person_by_identifier",
     "list_people",
     "list_organizations",
@@ -32,17 +42,11 @@ CURATED_MCP_TOOLS: tuple[str, ...] = (
     "get_organization",
     "list_pending_proposals",
     "suggest_relationships",
+    # The only write: it lands in the Review Queue, with a score the app computes.
     "propose_merge",
     "list_notes",
-    "append_note",
-    "propose_vcard_records",
     "list_connectors",
-    "pull_connector_now",
     "list_connector_runs",
-    "list_personal_access_tokens",
-    "run_dedup_agent_now",
-    "run_quality_filter_now",
-    "run_confidence_approver_now",
     "get_brigade_registration_status",
     # Graph reasoning — let the analyst answer questions about the relationship
     # network. These return small, answer-shaped rows (not the whole graph), so
@@ -68,10 +72,6 @@ class ChatRequestContext(BaseModel):
     request_id: str
 
 
-class AskBrigadeInput(BaseModel):
-    query: str = Field(min_length=1, max_length=4000)
-
-
 class ChatToolExecutor:
     """Expose safe MCP tools as OpenAI function tools and execute them."""
 
@@ -82,19 +82,6 @@ class ChatToolExecutor:
             if tool is None:
                 continue
             definitions.append(_to_openai_tool(tool))
-        definitions.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": "ask_brigade",
-                    "description": (
-                        "Route a question to Brigade for cross-system research. "
-                        "TODO: phase 2 will wire real Brigade chat integration."
-                    ),
-                    "parameters": AskBrigadeInput.model_json_schema(),
-                },
-            }
-        )
         return definitions
 
     async def execute(
@@ -103,8 +90,6 @@ class ChatToolExecutor:
         args: dict[str, Any],
         ctx: ChatRequestContext,
     ) -> dict[str, Any]:
-        if name == "ask_brigade":
-            return await _ask_brigade(args)
         if name not in CURATED_MCP_TOOLS or name.startswith("apply_"):
             return {"error": f"tool '{name}' is not available to chat"}
 
@@ -117,20 +102,9 @@ class ChatToolExecutor:
         except Exception as exc:
             return {"error": f"invalid arguments: {exc}"}
 
-        claims = ctx.claims
-        if name == "append_note":
-            claims = {
-                **ctx.claims,
-                "_contact_ops_note_author": {
-                    "author_type": "agent",
-                    "author_id": AI_CONTACTS_ANALYST_AGENT_SLUG,
-                },
-            }
-
         settings = get_settings()
         # uc_uid source: ctx.claims["uc_uid"] (normalized at JWT validation),
-        # falling back to ctx.user_id. Use the original ctx.claims, not the
-        # note-author-augmented local `claims`.
+        # falling back to ctx.user_id.
         uc_uid = str(ctx.claims.get("uc_uid") or ctx.user_id)
         async with async_session_maker() as db, audit_session_maker() as audit_db:
             await bind_session_context(db, str(ctx.tenant_id), uc_uid, settings)
@@ -143,7 +117,7 @@ class ChatToolExecutor:
                 db=db,
                 audit_db=audit_db,
                 request_id=ctx.request_id,
-                claims=claims,
+                claims=ctx.claims,
             )
             try:
                 enforce_tool_rbac(mcp_ctx, tool)
@@ -187,7 +161,32 @@ class ChatToolExecutor:
         result = output.model_dump(mode="json")
         if name == "list_pending_proposals" and isinstance(result, dict):
             result = _compact_pending_proposals(result)
+        elif name in _ROW_LIST_TOOLS and isinstance(result, dict):
+            result = _compact_rows(result)
         return result
+
+
+_ROW_LIST_TOOLS = frozenset(
+    {"search_people", "search_organizations", "list_people", "list_organizations"}
+)
+
+
+def _compact_rows(result: dict[str, Any]) -> dict[str, Any]:
+    """Drop empty fields from list rows so more rows fit the model's context."""
+    items = result.get("items")
+    if not isinstance(items, list):
+        return result
+    compact = [
+        {
+            key: value
+            for key, value in row.items()
+            if key != "etag" and value is not None and value != "" and value != [] and value != {}
+        }
+        if isinstance(row, dict)
+        else row
+        for row in items
+    ]
+    return {**result, "items": compact}
 
 
 def _compact_pending_proposals(result: dict[str, Any]) -> dict[str, Any]:
@@ -251,22 +250,6 @@ def _to_openai_tool(tool: ToolDef) -> dict[str, Any]:
             "parameters": _lean_schema(tool.input_model.model_json_schema()),
         },
     }
-
-
-async def _ask_brigade(args: dict[str, Any]) -> dict[str, Any]:
-    payload = AskBrigadeInput.model_validate(args)
-    # TODO(chat phase 2): send authenticated Contact-Ops context and stream or
-    # reconcile the Brigade answer. This placeholder keeps the tool contract
-    # visible to the model without making Brigade authoritative yet.
-    try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            await client.post(
-                "https://brigade.example.com/v1/chat",
-                json={"query": payload.query, "source": "contact-ops-chat-placeholder"},
-            )
-    except httpx.HTTPError:
-        pass
-    return {"todo": "brigade integration phase 2"}
 
 
 def parse_tool_arguments(raw: str) -> dict[str, Any]:
