@@ -90,6 +90,84 @@ async def _seed_agent_outcome(
 
 
 @pytest.mark.asyncio
+async def test_second_concurrent_pass_skips_on_advisory_lock(db_engine, db_session, _tenant):
+    """TWICE-B: two overlapping passes never interleave on the same watermark.
+
+    run_calibration_pass takes a transaction-scoped advisory lock (fixed key)
+    on its session connection before reading or writing anything. While a
+    first pass holds the lock, a second pass (a cron re-trigger, or a manual
+    run overlapping the scheduled one) cannot acquire it and returns early
+    with zero work: no posteriors updated, no calibration_run_log row, and
+    no agent_trust movement. The second pass's early return is exactly what
+    keeps two passes from both walking the same watermark window and writing
+    the same log row twice.
+
+    The race is forced deterministically with a separate connection standing in
+    for the first, still-in-flight pass: that connection acquires the same
+    fixed advisory lock inside its own transaction and holds it while the
+    second pass runs on db_session. A transaction-scoped lock is per-connection,
+    so the second pass's pg_try_advisory_xact_lock returns false and it must
+    skip. Without the lock check the second pass would proceed, update
+    posteriors, and write a log row -- the assertions below fail.
+    """
+    from contact_ops.agents.calibration.daemon import _CALIBRATION_LOCK_KEY
+
+    # Seed an outcome a real (first) pass would have picked up.
+    await _seed_agent_outcome(
+        db_session, tenant_id=_tenant, agent_slug="dedup", status="applied"
+    )
+    await db_session.commit()
+
+    # A separate connection plays the first, still-in-flight pass: it takes the
+    # fixed lock in its own transaction and keeps it held for the duration of
+    # the second pass below.
+    holder = await db_engine.connect()
+    await holder.begin()
+    acquired = await holder.execute(
+        text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _CALIBRATION_LOCK_KEY}
+    )
+    assert acquired.scalar_one() is True
+
+    try:
+        result = await run_calibration_pass(db=db_session, audit_db=db_session)
+    finally:
+        await holder.commit()
+        await holder.close()
+
+    assert result.posteriors_updated == 0
+    assert result.drifts_evaluated == 0
+    assert result.tier_promotes_proposed == 0
+    assert result.tier_demotes_applied == 0
+    assert result.fleet_revert_rate_pct is None
+
+    # The skipped pass wrote no calibration_run_log row.
+    log_count = (
+        await db_session.execute(
+            text(
+                "SELECT count(*) FROM calibration_run_log "
+                "WHERE id = CAST(:id AS uuid)"
+            ),
+            {"id": str(result.daemon_run_id)},
+        )
+    ).scalar_one()
+    assert log_count == 0
+
+    # ...and it left agent_trust untouched: no row was created for the
+    # seeded agent by this pass.
+    trust_rows = (
+        await db_session.execute(
+            text(
+                "SELECT count(*) FROM agent_trust "
+                "WHERE agent_slug = 'dedup' "
+                "AND tenant_id = CAST(:t AS uuid)"
+            ),
+            {"t": str(_tenant)},
+        )
+    ).scalar_one()
+    assert trust_rows == 0
+
+
+@pytest.mark.asyncio
 async def test_first_pass_creates_agent_trust_rows(db_session, _tenant):
     """Day-1 calibration: posteriors UPSERT creates rows for each agent seen."""
     # Seed 10 approvals + 2 rejections for "dedup" agent
