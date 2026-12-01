@@ -323,7 +323,12 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
     tenant that carries it, created by sign-in onboarding or stamped by hand,
     is ADOPTED with its people and roles. The whole decision runs under the
     same per-org advisory lock ``provision_org_workspace`` takes, so concurrent
-    POSTs for one org see one tenant. Membership writes follow
+    POSTs for one org see one tenant. On the CREATE branch the owner is made an
+    ACTIVE ADMIN dated by the token's ``iat``. On the EXISTING-tenant branch
+    the owner's membership is CREATE-ONLY (CO-OWNER-REPLAY-1): a row for the
+    owner in ANY status is left exactly as it is (a later re-send with a fresh
+    token must not undo a removal or a demotion), and only a person with no
+    row at all is admitted, via
     :func:`contact_ops.services.org_membership.admit_member`, dated by the
     token's ``iat``. The storage and billing setup then runs exactly as org
     onboarding runs it, stamped only once each step succeeded; an unfinished
@@ -406,19 +411,40 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
             else:
                 tenant_id = str(existing)
                 await bind_session_context(session, tenant_id, owner, settings)
-                change = await admit_member(
-                    session,
-                    tenant_id=tenant_id,
-                    uc_uid=owner,
-                    role="admin",
-                    at=caller.issued_at,
-                    added_by=_ADDED_BY,
-                    actor=OPS_CENTER_ACTOR,
-                    actor_type="external_system",
-                    source=_SOURCE,
-                    evidence=evidence,
-                )
-                if change is None:
+                # CO-OWNER-REPLAY-1: on the existing-tenant path this POST is
+                # CREATE-ONLY for the owner's membership. Ops-Center re-sends
+                # it on every plan change with a fresh token, and a fresh
+                # ``iat`` is later than any removal or demotion since; running
+                # admit_member here would resurrect a removed owner or
+                # re-promote a demoted one. A row in ANY status stands; only
+                # a person with no row at all (an adopted tenant) is admitted.
+                owner_row = (
+                    await session.execute(
+                        text(
+                            "SELECT 1 FROM user_tenant_membership "
+                            "WHERE user_uc_uid = :u AND tenant_id = CAST(:t AS uuid) "
+                            "FOR UPDATE"
+                        ),
+                        {"u": owner, "t": tenant_id},
+                    )
+                ).first()
+                if owner_row is None:
+                    change = await admit_member(
+                        session,
+                        tenant_id=tenant_id,
+                        uc_uid=owner,
+                        role="admin",
+                        at=caller.issued_at,
+                        added_by=_ADDED_BY,
+                        actor=OPS_CENTER_ACTOR,
+                        actor_type="external_system",
+                        source=_SOURCE,
+                        evidence=evidence,
+                    )
+                    unchanged = change is None
+                else:
+                    unchanged = True
+                if unchanged:
                     logger.info(
                         "provisioning_owner_unchanged",
                         tenant_id=tenant_id,
