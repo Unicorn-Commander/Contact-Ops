@@ -56,3 +56,4 @@ htmlcov/
 
 # secret backups (.env.bak.pre-*) — never commit
 .env.bak*
+/REPORT.md
