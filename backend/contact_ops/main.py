@@ -317,6 +317,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     prime_brigade_jwks_cache(settings)
     asyncio.create_task(register_with_brigade(settings))
 
+    # CO-SILENT-P2: fail import jobs orphaned by a previous process death
+    # (rows stuck "running" past IMPORT_JOB_REAPER_MAX_AGE_HOURS) before
+    # serving traffic; the Celery beat reaper covers the steady state.
+    # Best-effort: a reaper error must never block boot.
+    try:
+        from contact_ops.agents.import_job_reaper import reap_all_tenants
+
+        startup_reaped = await reap_all_tenants(settings)
+        if startup_reaped["reaped"]:
+            logger.info("import_job_reaper_startup", **startup_reaped)
+    except Exception as exc:  # noqa: BLE001 -- reaper must never block boot
+        logger.warning(
+            "import_job_reaper_startup_failed", error_type=type(exc).__name__
+        )
+
     yield
 
     from contact_ops.core.database import close_db

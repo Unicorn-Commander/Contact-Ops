@@ -164,6 +164,21 @@ def make_celery_app() -> Celery:
         },
     )
 
+    # Stale import-job reaper (CO-SILENT-P2) -- an import_contacts job runs as
+    # an in-process task; if the API process dies mid-import the row stays
+    # "running" forever. Every 15 minutes this fails jobs still running past
+    # IMPORT_JOB_REAPER_MAX_AGE_HOURS (default 6h) with reason "worker
+    # stopped". Enabled by default: non-destructive (only touches jobs no
+    # live worker can still be updating) and a cheap no-op when none qualify.
+    app.conf.beat_schedule.setdefault(
+        "import-job-reaper",
+        {
+            "task": "contact_ops.agents.tasks.run_import_job_reaper",
+            "schedule": crontab(minute="*/15"),
+            "kwargs": {"agent_slug": "import-job-reaper"},
+        },
+    )
+
     # Force-import infra tasks so the worker registers them at startup.
     # The import has the side-effect of binding the @shared_task to
     # this Celery app via Celery's task registry. agent_tasks is the
@@ -172,6 +187,7 @@ def make_celery_app() -> Celery:
     from contact_ops.agents import (
         agent_tasks,  # noqa: F401
         graph_sync_drain,  # noqa: F401
+        import_job_reaper,  # noqa: F401
         inbox_snooze_flipper,  # noqa: F401
         retention_sweep,  # noqa: F401
     )
