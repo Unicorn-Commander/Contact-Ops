@@ -24,12 +24,14 @@ def _definitions() -> dict[str, dict[str, Any]]:
 
 def test_name_search_tools_are_offered_with_a_query_parameter() -> None:
     definitions = _definitions()
-    for name in ("search_people", "search_organizations"):
+    for name in ("search_people", "search_people_for_identity_link", "search_organizations"):
         assert "query" in definitions[name]["parameters"]["properties"]
 
 
 def test_prompt_requires_a_name_search_before_saying_a_record_is_missing() -> None:
-    assert "search_people" in SYSTEM_PROMPT
+    assert "search_people_for_identity_link" in SYSTEM_PROMPT
+    assert "AMBIGUOUS_MATCH" in SYSTEM_PROMPT
+    assert "Look records up before you answer" in SYSTEM_PROMPT
     assert "search_organizations" in SYSTEM_PROMPT
     assert "Never say a record does not exist until a name search" in SYSTEM_PROMPT
 

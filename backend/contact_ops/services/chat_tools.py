@@ -32,6 +32,8 @@ register_all_tools()
 CURATED_MCP_TOOLS: tuple[str, ...] = (
     # Name search: list_people and list_organizations take filters, not names.
     "search_people",
+    # Name or email, and it lists duplicates; find_person_by_identifier errors on them.
+    "search_people_for_identity_link",
     "search_organizations",
     "find_person_by_identifier",
     "list_people",
