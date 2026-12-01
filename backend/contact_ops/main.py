@@ -12,6 +12,7 @@ request). Routers run after all three.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -68,24 +69,67 @@ from contact_ops.services.brigade_jwt_verifier import prime_brigade_jwks_cache
 from contact_ops.services.brigade_registration import register_with_brigade
 from contact_ops.services.control_plane_admission import entitlements_url_refused
 
-# Configure structured logging (JSON for prod-ready ingestion via Loki/Promtail)
-structlog.configure(
-    processors=[
-        structlog.stdlib.filter_by_level,
-        structlog.stdlib.add_logger_name,
-        structlog.stdlib.add_log_level,
-        structlog.stdlib.PositionalArgumentsFormatter(),
-        structlog.processors.TimeStamper(fmt="iso", utc=True),
-        structlog.processors.StackInfoRenderer(),
-        structlog.processors.format_exc_info,
-        structlog.processors.UnicodeDecoder(),
-        structlog.processors.JSONRenderer(),
-    ],
-    wrapper_class=structlog.stdlib.BoundLogger,
-    context_class=dict,
-    logger_factory=structlog.stdlib.LoggerFactory(),
-    cache_logger_on_first_use=True,
-)
+# CO-LOG-LEVEL-1: structured logging (JSON for prod-ready ingestion via
+# Loki/Promtail). The stdlib root level AND the structlog filter are both
+# driven by the LOG_LEVEL setting (default INFO). Before this, the root logger
+# kept its stdlib default (WARNING) and `filter_by_level` dropped every INFO
+# line, including contact_ops_starting and the contact_ops_controls boot line.
+_LOG_LEVEL_NAMES: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+def resolve_log_level(raw: str | None) -> str:
+    """Canonical LOG_LEVEL name. Case-insensitive; unknown words -> INFO."""
+    name = (raw or "").strip().upper()
+    return name if name in _LOG_LEVEL_NAMES else "INFO"
+
+
+def configure_logging(log_level: str | None = None) -> str:
+    """Wire stdlib root level + structlog to LOG_LEVEL. Returns the name used.
+
+    Accepts DEBUG/INFO/WARNING/ERROR/CRITICAL case-insensitively. An unknown
+    word falls back to INFO with exactly one WARN line (``log_level_unknown``).
+    """
+    raw = get_settings().LOG_LEVEL if log_level is None else log_level
+    name = resolve_log_level(raw)
+    level = logging.getLevelName(name)
+    assert isinstance(level, int)
+    root = logging.getLogger()
+    root.setLevel(level)
+    if not root.handlers:
+        # Guarantee a real handler on root: without one, logging's lastResort
+        # handler prints WARNING+ only and INFO lines vanish silently.
+        # format="%(message)s" keeps each line the pure JSON object that
+        # structlog's JSONRenderer wrote; the stdlib default format would
+        # prefix "INFO:name:" and break JSON log ingestion (Loki/Promtail).
+        logging.basicConfig(level=level, format="%(message)s")
+    structlog.configure(
+        processors=[
+            structlog.stdlib.filter_by_level,
+            structlog.stdlib.add_logger_name,
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.PositionalArgumentsFormatter(),
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.StackInfoRenderer(),
+            structlog.processors.format_exc_info,
+            structlog.processors.UnicodeDecoder(),
+            structlog.processors.JSONRenderer(),
+        ],
+        wrapper_class=structlog.stdlib.BoundLogger,
+        context_class=dict,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
+    if name != (raw or "").strip().upper():
+        structlog.get_logger(__name__).warning(
+            "log_level_unknown",
+            requested=raw,
+            fallback=name,
+            allowed=list(_LOG_LEVEL_NAMES),
+        )
+    return name
+
+
+configure_logging()
 
 # Mask OAuth one-time secrets (code/state/...) in the uvicorn access log. The
 # access log stays ON; only the sensitive query values are rewritten. Installed
@@ -516,5 +560,5 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=8501,
         reload=settings.is_development,
-        log_level=settings.LOG_LEVEL.lower(),
+        log_level=resolve_log_level(settings.LOG_LEVEL).lower(),
     )
