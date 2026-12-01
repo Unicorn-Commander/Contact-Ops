@@ -437,6 +437,13 @@ class Settings(BaseSettings):
     # through the REST import API instead. When set, file_uri must be a relative
     # name that resolves (symlinks followed) to a file inside this directory.
     IMPORT_STAGING_DIR: str | None = None
+    # Stale import-job reaper (CO-SILENT-P2). An import_contacts job runs as an
+    # in-process asyncio task; if the API process dies mid-import the row stays
+    # "running" forever. The reaper (run at startup + on the Celery beat) fails
+    # jobs still "running" with no live worker for longer than this age, with
+    # reason "worker stopped". Generous by design: a legitimately long import
+    # must never be reaped, so the window must exceed the worst-case import.
+    IMPORT_JOB_REAPER_MAX_AGE_HOURS: float = 6.0
     # Billing / metering (P-00075). Suite-credits + Pro-allowance model: CO's
     # metered GPU ops (the entitlement _PRO_TOOLS) emit usage to the shared suite
     # Lago and check a per-plan quota. DORMANT by default: BILLING_PROVIDER

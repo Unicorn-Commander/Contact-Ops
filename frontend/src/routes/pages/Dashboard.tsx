@@ -500,6 +500,14 @@ export function DashboardRoute() {
                         <Skeleton key={i} className="h-10 w-full rounded-md" />
                       ))}
                     </div>
+                  ) : isRenderableQueryError(events) ? (
+                    <QueryErrorState
+                      compact
+                      title="Couldn't load recent activity"
+                      error={events.error}
+                      onRetry={() => void events.refetch()}
+                      retrying={events.isRefetching}
+                    />
                   ) : eventItems.length ? (
                     <AuditList events={eventItems} />
                   ) : (

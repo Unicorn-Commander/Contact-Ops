@@ -366,7 +366,7 @@ async def _finish_run(
         },
     )
     if status == "succeeded" and result.proposed_count > 0:
-        asyncio.create_task(_run_post_pull_agent_pipeline(ctx.tenant_id))
+        _start_post_pull_agent_pipeline(ctx.tenant_id)
 
 
 async def _persist_connector_payload(
@@ -518,6 +518,44 @@ async def _run_post_pull_agent_pipeline(tenant_id: uuid.UUID) -> None:
         except Exception:
             await db.rollback()
             raise
+
+
+# CO-SILENT-5: asyncio keeps only a weak reference to a bare create_task, so
+# an untracked fire-and-forget task can be garbage-collected mid-flight and a
+# pipeline failure surfaces only as an unretrieved-exception line on stderr.
+# Keep strong references to in-flight tasks and log failures at ERROR level.
+_POST_PULL_PIPELINE_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _start_post_pull_agent_pipeline(tenant_id: uuid.UUID) -> asyncio.Task[None]:
+    """Spawn the post-pull agent pipeline with a failure-aware done-callback.
+
+    The done-callback logs ``post_pull_pipeline_failed`` with the tenant id
+    and the exception TYPE only (never the message body, which can carry
+    contact or provider detail). Connector run status logic is untouched:
+    the pipeline has always been best-effort after a succeeded pull.
+    """
+    task = asyncio.create_task(_run_post_pull_agent_pipeline(tenant_id))
+    _POST_PULL_PIPELINE_TASKS.add(task)
+    task.add_done_callback(
+        lambda finished: _on_post_pull_pipeline_done(finished, tenant_id=tenant_id)
+    )
+    return task
+
+
+def _on_post_pull_pipeline_done(
+    task: asyncio.Task[None], *, tenant_id: uuid.UUID
+) -> None:
+    _POST_PULL_PIPELINE_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(
+            "post_pull_pipeline_failed",
+            tenant_id=str(tenant_id),
+            exception_type=type(exc).__name__,
+        )
 
 
 def _connector_cipher() -> ConnectorCipher:

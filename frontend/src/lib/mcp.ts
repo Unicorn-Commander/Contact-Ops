@@ -271,11 +271,11 @@ export const tools = {
     ]);
     return { people, orgs, tenants };
   },
+  // CO-SILENT-4: failures must NOT collapse into an empty list here. A
+  // swallowed error rendered the "No activity yet" empty state during a
+  // backend outage; the Dashboard now branches on the query error instead.
   recentEvents: (token: string) =>
-    callTool<ListResult<ActionEvent>>("list_action_events", { limit: 50 }, token).catch(() => ({
-      items: [],
-      count: 0
-    })),
+    callTool<ListResult<ActionEvent>>("list_action_events", { limit: 50 }, token),
   listPeople: (args: Record<string, unknown>, token: string) => callTool<ListResult<PersonSummary>>("list_people", args, token).then(withOrganizationLabels),
   searchPeople: (args: Record<string, unknown>, token: string) =>
     callTool<ListResult<PersonSummary>>("search_people", args, token).then(withOrganizationLabels),

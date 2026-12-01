@@ -6,13 +6,21 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import sqlalchemy as sa
+import sqlalchemy.dialects.postgresql  # noqa: F401  (registers sa.dialects.postgresql)
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from contact_ops.importers.base import SourceKind, utcnow
-from contact_ops.mcp.registry import MCPContext
+
+if TYPE_CHECKING:
+    # Annotation-only: importing the MCP registry at runtime creates an import
+    # cycle (registry -> tools -> tools.imports -> job_runner) whenever
+    # job_runner is imported first (e.g. the Celery worker importing the
+    # import-job reaper task).
+    from contact_ops.mcp.registry import MCPContext
 
 metadata = sa.MetaData()
 import_jobs_table = sa.Table(
@@ -116,6 +124,37 @@ async def cancel_job(ctx: MCPContext, job_id: uuid.UUID) -> bool:
     if task is not None:
         task.cancel()
     return True
+
+
+async def reap_stale_import_jobs(
+    db: AsyncSession,
+    *,
+    max_age_hours: float,
+    reason: str = "worker stopped",
+) -> int:
+    """Fail import jobs still ``running`` past the age limit (CO-SILENT-P2).
+
+    An import runs as an in-process task; if the process dies mid-import the
+    row stays ``running`` forever. This marks such jobs ``failed`` with the
+    given reason (default ``worker stopped``) and returns the number reaped.
+    Runs under the session's tenant binding (RLS), so callers iterate tenants.
+    Age is measured from ``started_at``; jobs in any other status are never
+    touched. Idempotent.
+    """
+    result = await db.execute(
+        sa.text(
+            """
+            UPDATE import_jobs
+            SET status = 'failed',
+                completed_at = now(),
+                error_log = error_log || jsonb_build_array(CAST(:reason AS text))
+            WHERE status = 'running'
+              AND started_at < now() - CAST(:max_age_hours AS double precision) * interval '1 hour'
+            """
+        ),
+        {"reason": reason, "max_age_hours": max_age_hours},
+    )
+    return int(result.rowcount or 0)
 
 
 def cast_dict(value: Any) -> dict[str, Any]:

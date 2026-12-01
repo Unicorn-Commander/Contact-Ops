@@ -18,6 +18,7 @@ from uuid import UUID
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from contact_ops.agents import (
     AgentClass,
@@ -120,6 +121,27 @@ VOICE_MATCH_AGENT_DEF = AgentDef(
         "voice_match.consent_required",
     ),
 )
+
+
+# ---------------------------------------------------------------------------
+# Shared outbox engine (CO-SILENT-P3)
+# ---------------------------------------------------------------------------
+
+_EDGE_OUTBOX_ENGINE: AsyncEngine | None = None
+
+
+def _get_edge_outbox_engine(database_url: str) -> AsyncEngine:
+    """One lazily-created engine for edge-event outbox publishes.
+
+    ``_enqueue_graph_sync`` used to call ``create_async_engine`` per enqueued
+    edge event and never dispose the result: every auto-link edge leaked a
+    connection pool. The engine is created once and reused for the process
+    lifetime, like the app's core engine.
+    """
+    global _EDGE_OUTBOX_ENGINE
+    if _EDGE_OUTBOX_ENGINE is None:
+        _EDGE_OUTBOX_ENGINE = create_async_engine(database_url, echo=False)
+    return _EDGE_OUTBOX_ENGINE
 
 
 # ---------------------------------------------------------------------------
@@ -586,13 +608,11 @@ class VoiceMatchAgent(BaseAgent):
         Uses Foundation's EventOutbox to enqueue the operation. The Graph
         Sync Worker picks it up asynchronously.
         """
-        from sqlalchemy.ext.asyncio import create_async_engine
-
         from contact_ops.agents.outbox import EventOutbox
         from contact_ops.core.config import get_settings
 
         settings = get_settings()
-        engine = create_async_engine(settings.DATABASE_URL, echo=False)
+        engine = _get_edge_outbox_engine(settings.DATABASE_URL)
         outbox = EventOutbox(engine=engine)
         await outbox.publish(
             db=ctx.audit_db,
