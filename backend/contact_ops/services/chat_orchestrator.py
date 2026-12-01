@@ -66,6 +66,17 @@ _TOOL_RESULT_CHAR_CAP = 12000
 # the no-CostGuard path (tests, self-host without a budget-bearing session).
 _MAX_TOOL_CALL_TURNS = 50
 
+# Per-LLM-call limits. The local servers default to temperature 1.0 and no length
+# limit, so the chat must send its own. The length cap bounds one turn; the read
+# timeout is the longest silence allowed, and dropping the connection is also what
+# frees the slot on a shared server.
+_MAX_OUTPUT_TOKENS = 1200
+_READ_TIMEOUT_SECONDS = 90.0
+_QWEN_TEMPERATURE = 0.2
+_CUT_OFF_NOTE = (
+    "\n\n(This answer was cut off at the length limit. Ask about fewer records at a time.)"
+)
+
 
 class _ThinkStripper:
     """Strip ``<think>…</think>`` reasoning spans from a streamed text.
@@ -176,6 +187,7 @@ class OpenAICompatibleClient:
             "tools": list(tools),
             "tool_choice": "auto",
             "stream": True,
+            "max_tokens": _MAX_OUTPUT_TOKENS,
         }
         # Reasoning models (Qwen3) spend their (here only 8 k) budget on a
         # <think> phase and run out before answering. Disable it at the template
@@ -184,7 +196,21 @@ class OpenAICompatibleClient:
         # reject the unknown param) are untouched.
         if "qwen" in self.model.lower():
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+            payload["temperature"] = _QWEN_TEMPERATURE
+        try:
+            async for parsed in self._post_stream(url, headers, payload):
+                yield parsed
+        except httpx.TimeoutException as exc:
+            # str() of an httpx timeout is empty, which would show a blank error.
+            raise RuntimeError("The model did not answer in time. Please try again.") from exc
+
+    @staticmethod
+    async def _post_stream(
+        url: str, headers: dict[str, str], payload: dict[str, Any]
+    ) -> AsyncIterator[dict[str, Any]]:
+        timeout = httpx.Timeout(
+            connect=10.0, read=_READ_TIMEOUT_SECONDS, write=30.0, pool=10.0
+        )
         async with httpx.AsyncClient(timeout=timeout) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 response.raise_for_status()
@@ -313,6 +339,13 @@ class ChatOrchestrator:
 
             if cost_guard is not None:
                 cost_guard.record_call(cents=0)
+
+            if turn.finish_reason == "length":
+                # A cut-off turn may hold half a tool call, so nothing is executed.
+                logger.warning("chat_answer_cut_off", tenant_id=str(ctx.tenant_id))
+                yield {"event": "delta", "content": _CUT_OFF_NOTE}
+                yield {"event": "done", "conversation_id": str(resolved_conversation_id)}
+                return
 
             if not turn.tool_calls:
                 if turn.content:
