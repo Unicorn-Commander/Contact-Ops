@@ -58,6 +58,12 @@ class InboxMutationError(ValueError):
         self.message = message
 
 
+class _ItemAlreadyResolvedError(Exception):
+    """Internal sentinel: the per-item claim UPDATE matched no row (lost the
+    race, or the row was resolved between read and claim). Used to skip the item
+    as already handled; the enclosing per-item savepoint rolls it back."""
+
+
 # ---- typed-phrase derivation + validation ----
 
 
@@ -937,29 +943,68 @@ async def bulk_approve(
                 reasons[str(pid)] = "hipaa_requires_t4"
                 continue
 
-            # P0: actually EFFECT person.create proposals (create the person + its
-            # children + graph node), exactly as single approve_proposal does. Bulk
-            # previously only flipped status='applied' without creating anything, so
-            # bulk-approving imported contacts marked them done but never produced a
-            # Person — the owner's main workflow for a large import was a silent no-op.
-            if row["event_type"] == "person.create":
-                if graph_client is None:
-                    from contact_ops.agents.graph_sync.falkordb_client import (
-                        FalkorDBGraphClient,
+            # Claim + effects in ONE per-item SAVEPOINT. The claim UPDATE only
+            # matches while the row is still 'proposed', so exactly one racing
+            # bulk_approve (a human vs the confidence_approver pipeline, or two
+            # concurrent bulk calls) wins the proposed -> applied transition; the
+            # loser sees zero rows and applies nothing. Wrapping the claim AND the
+            # effects in the same savepoint means a dedup-merge failure rolls the
+            # item back to 'proposed' with its original snoozed_until, instead of
+            # leaving it 'applied' with no effect done and no inbox_decisions row
+            # (a silent wrong state that could not be approved again). person.create
+            # keeps its current error behaviour: it is a different event type from
+            # dedup.propose_merge (only one of the two blocks runs for a given
+            # item), and a failure there is NOT swallowed -- it propagates and
+            # rolls the whole batch transaction, exactly as before this change.
+            try:
+                async with db.begin_nested():
+                    claim = await db.execute(
+                        text(
+                            """
+                            UPDATE action_event
+                            SET status = 'applied', applied_at = now(),
+                                approved_by = CAST(:reviewer AS uuid),
+                                decided_by_user_id = CAST(:reviewer AS uuid),
+                                snoozed_until = NULL
+                            WHERE event_id = CAST(:id AS uuid)
+                              AND status = 'proposed'
+                            RETURNING event_id
+                            """
+                        ),
+                        {"id": str(pid), "reviewer": str(reviewer_id)},
                     )
+                    if claim.first() is None:
+                        # Lost the race between the read above and now: the
+                        # savepoint rolls the item back and we report it as
+                        # already handled.
+                        raise _ItemAlreadyResolvedError()
 
-                    graph_client = FalkorDBGraphClient()
-                await _apply_person_create_proposal(
-                    db=db, tenant_id=tenant_id, proposal_id=pid, graph_client=graph_client
-                )
+                    # P0: actually EFFECT person.create proposals (create the person
+                    # + its children + graph node), exactly as single
+                    # approve_proposal does. Bulk previously only flipped
+                    # status='applied' without creating anything, so bulk-approving
+                    # imported contacts marked them done but never produced a
+                    # Person -- the owner's main workflow for a large import was a
+                    # silent no-op.
+                    if row["event_type"] == "person.create":
+                        if graph_client is None:
+                            from contact_ops.agents.graph_sync.falkordb_client import (
+                                FalkorDBGraphClient,
+                            )
 
-            # Realize a dedup merge (or any future non-trivial effect) before the
-            # status flip, in a per-item SAVEPOINT so one failure skips just that
-            # item instead of poisoning the whole batch transaction. Cluster edges
-            # whose persons are already unified return without error (no-op).
-            if row["event_type"] == "dedup.propose_merge":
-                try:
-                    async with db.begin_nested():
+                            graph_client = FalkorDBGraphClient()
+                        await _apply_person_create_proposal(
+                            db=db, tenant_id=tenant_id, proposal_id=pid,
+                            graph_client=graph_client,
+                        )
+
+                    # Realize a dedup merge (or any future non-trivial effect) in
+                    # the same savepoint as the claim, so a merge failure undoes the
+                    # claim too (the row is back to 'proposed' with its original
+                    # snoozed_until) and the item is skipped, not left falsely
+                    # applied. Cluster edges whose persons are already unified return
+                    # without error (no-op).
+                    if row["event_type"] == "dedup.propose_merge":
                         await apply_downstream_effect(
                             event_type=row["event_type"],
                             app_db=db,
@@ -975,30 +1020,30 @@ async def bulk_approve(
                             human_authority=str(reviewer_id),
                             request_id="inbox-bulk-approve",
                         )
-                except Exception:
-                    logger.warning(
-                        "bulk_approve_merge_failed",
-                        proposal_id=str(pid),
-                        exc_info=True,
-                    )
-                    skipped.append(pid)
-                    reasons[str(pid)] = "merge_failed"
-                    continue
+            except _ItemAlreadyResolvedError:
+                skipped.append(pid)
+                reasons[str(pid)] = "already_resolved"
+                continue
+            except Exception:
+                # The claim UPDATE and the dedup merge effect both run in the
+                # savepoint above, but person.create failures (and a database
+                # error on the claim UPDATE itself) must NOT be swallowed here:
+                # the brief keeps person.create's current error behaviour, where
+                # the failure propagates and rolls the whole batch transaction.
+                # Only a dedup.propose_merge item reaching this handler means the
+                # merge blew up; the savepoint above has already rolled its claim
+                # back to 'proposed', so this item can still be approved later.
+                if row["event_type"] != "dedup.propose_merge":
+                    raise
+                logger.warning(
+                    "bulk_approve_item_failed",
+                    proposal_id=str(pid),
+                    exc_info=True,
+                )
+                skipped.append(pid)
+                reasons[str(pid)] = "merge_failed"
+                continue
 
-            # apply
-            await db.execute(
-                text(
-                    """
-                    UPDATE action_event
-                    SET status = 'applied', applied_at = now(),
-                        approved_by = CAST(:reviewer AS uuid),
-                        decided_by_user_id = CAST(:reviewer AS uuid),
-                        snoozed_until = NULL
-                    WHERE event_id = CAST(:id AS uuid)
-                    """
-                ),
-                {"id": str(pid), "reviewer": str(reviewer_id)},
-            )
             decision_id = await _write_inbox_decision(
                 db=db,
                 tenant_id=tenant_id,

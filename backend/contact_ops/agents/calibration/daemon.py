@@ -48,6 +48,11 @@ from contact_ops.agents.registry import register_agent
 
 logger = structlog.get_logger(__name__)
 
+# Fixed key for the transaction-scoped advisory lock that serializes
+# run_calibration_pass. Must be stable across processes and restarts; it
+# only needs to be unique within this deployment of Contact-Ops.
+_CALIBRATION_LOCK_KEY = 868614017
+
 
 CALIBRATION_DAEMON_DEF = AgentDef(
     slug="calibration-daemon",
@@ -123,6 +128,28 @@ async def run_calibration_pass(
     """
     daemon_run_id = uuid4()
     started_at = now or datetime.now(UTC)
+
+    # Exactly one pass at a time: a transaction-scoped advisory lock (fixed key)
+    # is taken on this session's connection before anything is read or written.
+    # A second pass (or a manual run) that starts while the first is still in its
+    # transaction sees the lock held and returns early, so the two passes can
+    # never interleave on the same watermark. The lock releases with the
+    # transaction, same pattern as the graph-sync projection lock.
+    lock_row = await db.execute(
+        text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _CALIBRATION_LOCK_KEY}
+    )
+    if not lock_row.scalar_one():
+        logger.info("calibration_pass_skipped_lock_held")
+        return CalibrationPassResult(
+            daemon_run_id=daemon_run_id,
+            started_at=started_at,
+            ended_at=datetime.now(UTC),
+            posteriors_updated=0,
+            drifts_evaluated=0,
+            tier_promotes_proposed=0,
+            tier_demotes_applied=0,
+            fleet_revert_rate_pct=None,
+        )
 
     since = await _last_run_at(db=db) or (started_at - timedelta(days=7))
 

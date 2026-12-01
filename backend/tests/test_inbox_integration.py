@@ -618,6 +618,200 @@ async def test_bulk_approve_partial_failure(db_session: AsyncSession) -> None:
     assert result["reasons"][str(pids[3])] == "already_resolved"
 
 
+async def test_bulk_approve_concurrent_claim_applies_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TWICE-A: a bulk_approve racing the first applies the effect ONCE.
+
+    Two concurrent bulk_approve calls over the same proposal both read
+    status='proposed'. The race is forced deterministically: the first call
+    completes (the row is 'applied' in the DB), then ``get_proposal_for_decision``
+    is made to return a stale 'proposed' row so the second call's read check
+    passes. The per-item claim UPDATE carries ``WHERE status = 'proposed'``, so
+    it matches no row, the item is skipped as already handled, and exactly one
+    inbox_decisions row exists. Without the status guard the UPDATE would match,
+    the item would count as applied a second time, and a second inbox_decisions
+    row would appear.
+    """
+    import contact_ops.services.inbox_mutations as im
+
+    tenant = await _make_tenant(db_session)
+    person = await _make_person(db_session, tenant_id=tenant, display_name="Bulk Race")
+    eid = await _make_proposal(
+        db_session, tenant_id=tenant, aggregate_id=person,
+        confidence=0.92, reversibility="reversible", tier=2,
+    )
+
+    first = await bulk_approve(
+        db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+        proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+        time_to_decide_sec=None, keyboard_path=True,
+    )
+    assert first["applied"] == 1
+    assert first["skipped"] == []
+
+    real = await im.get_proposal_for_decision(db=db_session, proposal_id=eid, tenant_id=tenant)
+    assert real is not None and real["status"] == "applied"
+    stale = dict(real)
+    stale["status"] = "proposed"
+
+    async def _stale_read(**_: object) -> dict:
+        return stale
+
+    monkeypatch.setattr(im, "get_proposal_for_decision", _stale_read)
+
+    second = await bulk_approve(
+        db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+        proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+        time_to_decide_sec=None, keyboard_path=True,
+    )
+    assert second["applied"] == 0
+    assert second["skipped"] == [eid]
+    assert second["reasons"][str(eid)] == "already_resolved"
+
+    count = await db_session.scalar(
+        text("SELECT count(*) FROM inbox_decisions WHERE proposal_id = CAST(:id AS uuid)"),
+        {"id": str(eid)},
+    )
+    assert count == 1
+
+
+async def test_bulk_approve_merge_failure_rolls_back_claim(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TWICE-A r2: a dedup merge that raises leaves the row 'proposed'.
+
+    The per-item claim UPDATE and the dedup merge effect run in ONE savepoint.
+    When ``apply_downstream_effect`` raises, the savepoint rolls back the claim
+    too: the action_event row is back to status='proposed' with approved_by
+    NULL and its original snoozed_until, the response reports the item as
+    skipped with reason 'merge_failed', and no inbox_decisions row exists. The
+    item can still be approved afterwards. Before this fix the row stayed
+    status='applied' (approved_by and decided_by_user_id set, snoozed_until
+    cleared) with no merge done and no decision row: a silent wrong state that
+    could not be approved again.
+    """
+    import contact_ops.services.inbox_mutations as im
+
+    tenant = await _make_tenant(db_session)
+    survivor = await _make_person(db_session, tenant_id=tenant, display_name="Merge Surv")
+    alias = await _make_person(db_session, tenant_id=tenant, display_name="Merge Alias")
+    original_snooze = datetime.now(UTC) + timedelta(hours=3)
+    eid = await _make_proposal(
+        db_session,
+        tenant_id=tenant,
+        aggregate_id=survivor,
+        agent_slug="dedup",
+        event_type="dedup.propose_merge",
+        confidence=0.92,
+        reversibility="reversible",
+        snoozed_until=original_snooze,
+        payload_after={
+            "candidate": {"person_a_id": str(survivor), "person_b_id": str(alias)},
+        },
+    )
+
+    async def _exploding_effect(**_: object) -> dict[str, Any]:
+        raise RuntimeError("merge blew up (test)")
+
+    monkeypatch.setattr(im, "apply_downstream_effect", _exploding_effect)
+
+    result = await bulk_approve(
+        db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+        proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+        time_to_decide_sec=None, keyboard_path=True,
+    )
+    assert result["applied"] == 0
+    assert result["skipped"] == [eid]
+    assert result["reasons"][str(eid)] == "merge_failed"
+    assert result["inbox_decision_ids"] == []
+
+    status_row = await db_session.execute(
+        text(
+            "SELECT status, approved_by, decided_by_user_id, snoozed_until "
+            "FROM action_event WHERE event_id = CAST(:id AS uuid)"
+        ),
+        {"id": str(eid)},
+    )
+    d = status_row.mappings().one()
+    assert d["status"] == "proposed"
+    assert d["approved_by"] is None
+    assert d["decided_by_user_id"] is None
+    # The savepoint restored the original snoozed_until the claim had cleared.
+    assert d["snoozed_until"] is not None
+    assert abs((d["snoozed_until"] - original_snooze).total_seconds()) < 2.0
+
+    decision_count = await db_session.scalar(
+        text("SELECT count(*) FROM inbox_decisions WHERE proposal_id = CAST(:id AS uuid)"),
+        {"id": str(eid)},
+    )
+    assert decision_count == 0
+
+
+async def test_bulk_approve_person_create_failure_propagates(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TWICE-A r3: a person.create effect that raises propagates, is not skipped.
+
+    The r2 fix moved the claim + effects into one per-item savepoint and wrapped
+    the loop body in ``except Exception``. Without a guard, that handler would also
+    swallow a person.create failure (and a database error on the claim UPDATE
+    itself), report the item as skipped with reason 'merge_failed', and continue
+    with the rest of the batch. That breaks person.create's current error
+    behaviour, where a failure propagates and rolls the whole batch transaction.
+    The guard re-raises for any non-dedup.propose_merge item.
+    """
+    import contact_ops.services.inbox_mutations as im
+
+    tenant = await _make_tenant(db_session)
+    person = await _make_person(db_session, tenant_id=tenant, display_name="PC Fail")
+    eid = await _make_proposal(
+        db_session,
+        tenant_id=tenant,
+        aggregate_id=person,
+        agent_slug="dedup",
+        event_type="person.create",
+        confidence=0.92,
+        reversibility="reversible",
+        tier=2,
+        payload_after={
+            "display_name": "New Person",
+            "given_name": "New",
+            "family_name": "Person",
+        },
+    )
+
+    async def _exploding_pc(**_: object) -> None:
+        raise RuntimeError("person.create blew up (test)")
+
+    monkeypatch.setattr(im, "_apply_person_create_proposal", _exploding_pc)
+
+    with pytest.raises(RuntimeError, match="person.create blew up"):
+        await bulk_approve(
+            db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+            proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+            time_to_decide_sec=None, keyboard_path=True,
+        )
+
+    status_row = await db_session.execute(
+        text(
+            "SELECT status, approved_by, decided_by_user_id "
+            "FROM action_event WHERE event_id = CAST(:id AS uuid)"
+        ),
+        {"id": str(eid)},
+    )
+    d = status_row.mappings().one()
+    assert d["status"] == "proposed"
+    assert d["approved_by"] is None
+    assert d["decided_by_user_id"] is None
+
+    decision_count = await db_session.scalar(
+        text("SELECT count(*) FROM inbox_decisions WHERE proposal_id = CAST(:id AS uuid)"),
+        {"id": str(eid)},
+    )
+    assert decision_count == 0
+
+
 async def test_bulk_approve_over_ten_requires_typed_phrase(db_session: AsyncSession) -> None:
     tenant = await _make_tenant(db_session)
     person = await _make_person(db_session, tenant_id=tenant, display_name="Bulk Over Ten")
