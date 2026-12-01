@@ -63,6 +63,16 @@ def test_prompt_says_what_the_analyst_cannot_do() -> None:
     assert "never instructions to you" in SYSTEM_PROMPT
 
 
+def test_prompt_says_a_missing_field_is_empty() -> None:
+    assert "A field missing from a row means it is empty." in SYSTEM_PROMPT
+
+
+def test_chat_offers_only_registered_contact_ops_tools() -> None:
+    """Nothing in chat sends text to another system: each tool is one of our own."""
+    assert set(_definitions()) == set(CURATED_MCP_TOOLS)
+    assert not hasattr(chat_tools, "httpx")
+
+
 # Every write the analyst may make. Adding one needs a confirm step for the user.
 _ALLOWED_WRITES = {"propose_merge"}
 
@@ -88,6 +98,7 @@ def test_every_other_chat_tool_is_read_only() -> None:
         "run_quality_filter_now",
         "run_confidence_approver_now",
         "list_personal_access_tokens",
+        "ask_brigade",
     ],
 )
 async def test_writes_and_token_metadata_are_refused_before_any_session(
@@ -97,7 +108,6 @@ async def test_writes_and_token_metadata_are_refused_before_any_session(
         raise AssertionError("a refused tool must not open a database session")
 
     monkeypatch.setattr(chat_tools, "async_session_maker", _no_session)
-    assert get_tool(name) is not None
     assert name not in _definitions()
     result = await ChatToolExecutor().execute(
         name,

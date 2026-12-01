@@ -38,6 +38,7 @@ SYSTEM_PROMPT = (
     "search_organizations with `query`; find_person_by_identifier only matches "
     "emails, phones and other exact identifiers. Never say a record does not "
     "exist until a name search has come back empty. "
+    "A field missing from a row means it is empty. "
     # Qwen honours this to skip its <think> phase — load-bearing on the local
     # 8 k-context model, whose limited output budget otherwise gets spent
     # thinking instead of answering. Other models treat it as inert text.

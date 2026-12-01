@@ -6,8 +6,7 @@ import json
 import uuid
 from typing import Any
 
-import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from contact_ops.core.config import get_settings
 from contact_ops.core.database import (
@@ -71,10 +70,6 @@ class ChatRequestContext(BaseModel):
     request_id: str
 
 
-class AskBrigadeInput(BaseModel):
-    query: str = Field(min_length=1, max_length=4000)
-
-
 class ChatToolExecutor:
     """Expose safe MCP tools as OpenAI function tools and execute them."""
 
@@ -85,19 +80,6 @@ class ChatToolExecutor:
             if tool is None:
                 continue
             definitions.append(_to_openai_tool(tool))
-        definitions.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": "ask_brigade",
-                    "description": (
-                        "Route a question to Brigade for cross-system research. "
-                        "TODO: phase 2 will wire real Brigade chat integration."
-                    ),
-                    "parameters": AskBrigadeInput.model_json_schema(),
-                },
-            }
-        )
         return definitions
 
     async def execute(
@@ -106,8 +88,6 @@ class ChatToolExecutor:
         args: dict[str, Any],
         ctx: ChatRequestContext,
     ) -> dict[str, Any]:
-        if name == "ask_brigade":
-            return await _ask_brigade(args)
         if name not in CURATED_MCP_TOOLS or name.startswith("apply_"):
             return {"error": f"tool '{name}' is not available to chat"}
 
@@ -268,22 +248,6 @@ def _to_openai_tool(tool: ToolDef) -> dict[str, Any]:
             "parameters": _lean_schema(tool.input_model.model_json_schema()),
         },
     }
-
-
-async def _ask_brigade(args: dict[str, Any]) -> dict[str, Any]:
-    payload = AskBrigadeInput.model_validate(args)
-    # TODO(chat phase 2): send authenticated Contact-Ops context and stream or
-    # reconcile the Brigade answer. This placeholder keeps the tool contract
-    # visible to the model without making Brigade authoritative yet.
-    try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            await client.post(
-                "https://brigade.example.com/v1/chat",
-                json={"query": payload.query, "source": "contact-ops-chat-placeholder"},
-            )
-    except httpx.HTTPError:
-        pass
-    return {"todo": "brigade integration phase 2"}
 
 
 def parse_tool_arguments(raw: str) -> dict[str, Any]:
