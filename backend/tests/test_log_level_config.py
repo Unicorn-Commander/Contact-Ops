@@ -9,6 +9,8 @@ filter) to the LOG_LEVEL setting, default INFO.
 
 from __future__ import annotations
 
+import io
+import json
 import logging
 
 import pytest
@@ -47,6 +49,29 @@ def test_contact_ops_controls_line_emitted_at_default_level(caplog) -> None:
     ]
     assert matches, "contact_ops_controls INFO line was not emitted"
     assert matches[0].levelno == logging.INFO
+
+
+def test_handler_emits_pure_json_lines() -> None:
+    """SB1: must FAIL on the pre-fix head: basicConfig's default format
+    prefixed every line with 'INFO:name:', breaking JSON log ingestion."""
+    root = logging.getLogger()
+    root.handlers.clear()
+    configure_logging()
+    assert root.handlers, "configure_logging must install a root handler"
+    handler = root.handlers[0]
+    assert handler.formatter is not None
+    assert handler.formatter._fmt == "%(message)s"
+    stream = io.StringIO()
+    saved_stream = handler.stream
+    handler.setStream(stream)
+    try:
+        structlog.get_logger("contact_ops.main").info("sb1_pure_json_probe")
+        handler.flush()
+    finally:
+        handler.setStream(saved_stream)
+    line = stream.getvalue().strip()
+    payload = json.loads(line)
+    assert payload["event"] == "sb1_pure_json_probe"
 
 
 def test_default_root_level_is_info() -> None:

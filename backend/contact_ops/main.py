@@ -98,7 +98,10 @@ def configure_logging(log_level: str | None = None) -> str:
     if not root.handlers:
         # Guarantee a real handler on root: without one, logging's lastResort
         # handler prints WARNING+ only and INFO lines vanish silently.
-        logging.basicConfig(level=level)
+        # format="%(message)s" keeps each line the pure JSON object that
+        # structlog's JSONRenderer wrote; the stdlib default format would
+        # prefix "INFO:name:" and break JSON log ingestion (Loki/Promtail).
+        logging.basicConfig(level=level, format="%(message)s")
     structlog.configure(
         processors=[
             structlog.stdlib.filter_by_level,
