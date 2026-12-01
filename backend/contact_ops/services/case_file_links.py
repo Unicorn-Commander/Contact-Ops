@@ -30,6 +30,11 @@ _REDIS_KEY_PREFIX = "contactops:case_files:"
 _TTL_SECONDS = 300  # 5 minutes per C1
 _HTTP_TIMEOUT = 2.0  # don't block the inbox response on a slow federation peer
 
+# CO-CONFIG-F5: warn once per process when PROJECT_OPS_BASE_URL is unset, so
+# "Related work" does not silently read as "no case files" on a misconfigured
+# deploy. The return shape stays [] (callers only understand lists).
+_missing_base_url_warned = False
+
 
 def _cache_key(tenant_id: uuid.UUID, aggregate_id: uuid.UUID) -> str:
     return f"{_REDIS_KEY_PREFIX}{tenant_id}:{aggregate_id}"
@@ -50,6 +55,17 @@ async def link_case_files(
     """
     base_url = os.environ.get("PROJECT_OPS_BASE_URL", "").rstrip("/")
     if not base_url:
+        global _missing_base_url_warned
+        if not _missing_base_url_warned:
+            _missing_base_url_warned = True
+            logger.warning(
+                "case_file_links.not_configured",
+                setting="PROJECT_OPS_BASE_URL",
+                note=(
+                    "Project-Ops peer unset; Related work will stay empty "
+                    "until PROJECT_OPS_BASE_URL is configured."
+                ),
+            )
         return []
 
     cached = await redis.get(_cache_key(tenant_id, aggregate_id))
