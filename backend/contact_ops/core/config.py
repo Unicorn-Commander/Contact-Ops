@@ -730,6 +730,30 @@ class Settings(BaseSettings):
         return keys
 
 
+def controls_summary(settings: Settings) -> dict[str, bool]:
+    """CO-CONFIG-F3: on/off state of the optional protections, for boot log.
+
+    Names and booleans only. Never include a secret, URL, or origin value;
+    the caller logs the result directly (event ``contact_ops_controls``).
+    """
+    return {
+        "rate_limit_enabled": settings.RATE_LIMIT_ENABLED,
+        "rate_limit_shadow": settings.RATE_LIMIT_SHADOW,
+        "security_headers_enabled": settings.SECURITY_HEADERS_ENABLED,
+        "security_headers_shadow": settings.SECURITY_HEADERS_SHADOW_MODE,
+        "ssrf_guard_enabled": settings.SSRF_GUARD_ENABLED,
+        "ssrf_shadow": settings.SSRF_SHADOW,
+        "body_size_limit_enabled": settings.BODY_SIZE_LIMIT_ENABLED,
+        "body_size_shadow": settings.BODY_SIZE_SHADOW_MODE,
+        "entitlement_enforced": settings.ENTITLEMENT_ENFORCED,
+        "billing_quota_enforced": settings.BILLING_QUOTA_ENFORCED,
+        "membership_gate_enforced": settings.MEMBERSHIP_GATE_ENFORCED,
+        "retention_sweep_enabled": settings.RETENTION_SWEEP_ENABLED,
+        "retention_sweep_shadow": settings.RETENTION_SWEEP_SHADOW,
+        "cors_origins_empty": not bool(settings.CORS_ORIGINS),
+    }
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     settings = Settings()

@@ -38,7 +38,7 @@ from contact_ops.api.test_brigade_jwt import router as test_brigade_jwt_router
 from contact_ops.api.webhooks import router as webhooks_router
 from contact_ops.api.well_known import router as well_known_router
 from contact_ops.carddav.router import carddav_router
-from contact_ops.core.config import get_settings
+from contact_ops.core.config import controls_summary, get_settings
 from contact_ops.core.redis import close_redis, init_redis
 from contact_ops.mcp import router as mcp_router
 from contact_ops.middleware import (
@@ -260,6 +260,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         env=settings.ENV,
         standalone_mode=settings.STANDALONE_MODE,
     )
+    # CO-CONFIG-F3: say at boot, once, which optional protections are ON
+    # and which are OFF. Names and booleans only, never a secret or URL.
+    logger.info("contact_ops_controls", **controls_summary(settings))
     if settings.STANDALONE_MODE:
         logger.warning(
             "standalone_mode_active",
