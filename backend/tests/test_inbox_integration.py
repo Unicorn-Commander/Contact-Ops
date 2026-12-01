@@ -676,6 +676,78 @@ async def test_bulk_approve_concurrent_claim_applies_once(
     assert count == 1
 
 
+async def test_bulk_approve_merge_failure_rolls_back_claim(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TWICE-A r2: a dedup merge that raises leaves the row 'proposed'.
+
+    The per-item claim UPDATE and the dedup merge effect run in ONE savepoint.
+    When ``apply_downstream_effect`` raises, the savepoint rolls back the claim
+    too: the action_event row is back to status='proposed' with approved_by
+    NULL and its original snoozed_until, the response reports the item as
+    skipped with reason 'merge_failed', and no inbox_decisions row exists. The
+    item can still be approved afterwards. Before this fix the row stayed
+    status='applied' (approved_by and decided_by_user_id set, snoozed_until
+    cleared) with no merge done and no decision row: a silent wrong state that
+    could not be approved again.
+    """
+    import contact_ops.services.inbox_mutations as im
+
+    tenant = await _make_tenant(db_session)
+    survivor = await _make_person(db_session, tenant_id=tenant, display_name="Merge Surv")
+    alias = await _make_person(db_session, tenant_id=tenant, display_name="Merge Alias")
+    original_snooze = datetime.now(UTC) + timedelta(hours=3)
+    eid = await _make_proposal(
+        db_session,
+        tenant_id=tenant,
+        aggregate_id=survivor,
+        agent_slug="dedup",
+        event_type="dedup.propose_merge",
+        confidence=0.92,
+        reversibility="reversible",
+        snoozed_until=original_snooze,
+        payload_after={
+            "candidate": {"person_a_id": str(survivor), "person_b_id": str(alias)},
+        },
+    )
+
+    async def _exploding_effect(**_: object) -> dict[str, Any]:
+        raise RuntimeError("merge blew up (test)")
+
+    monkeypatch.setattr(im, "apply_downstream_effect", _exploding_effect)
+
+    result = await bulk_approve(
+        db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+        proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+        time_to_decide_sec=None, keyboard_path=True,
+    )
+    assert result["applied"] == 0
+    assert result["skipped"] == [eid]
+    assert result["reasons"][str(eid)] == "merge_failed"
+    assert result["inbox_decision_ids"] == []
+
+    status_row = await db_session.execute(
+        text(
+            "SELECT status, approved_by, decided_by_user_id, snoozed_until "
+            "FROM action_event WHERE event_id = CAST(:id AS uuid)"
+        ),
+        {"id": str(eid)},
+    )
+    d = status_row.mappings().one()
+    assert d["status"] == "proposed"
+    assert d["approved_by"] is None
+    assert d["decided_by_user_id"] is None
+    # The savepoint restored the original snoozed_until the claim had cleared.
+    assert d["snoozed_until"] is not None
+    assert abs((d["snoozed_until"] - original_snooze).total_seconds()) < 2.0
+
+    decision_count = await db_session.scalar(
+        text("SELECT count(*) FROM inbox_decisions WHERE proposal_id = CAST(:id AS uuid)"),
+        {"id": str(eid)},
+    )
+    assert decision_count == 0
+
+
 async def test_bulk_approve_over_ten_requires_typed_phrase(db_session: AsyncSession) -> None:
     tenant = await _make_tenant(db_session)
     person = await _make_person(db_session, tenant_id=tenant, display_name="Bulk Over Ten")
