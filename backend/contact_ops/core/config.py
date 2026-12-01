@@ -40,7 +40,17 @@ class Settings(BaseSettings):
     APP_VERSION: str = "2.7.4"
     ENV: Literal["dev", "test", "staging", "prod"] = "dev"
     DEBUG: bool = False
-    LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    # CO-LOG-LEVEL-1: plain str (not Literal) so an unknown word cannot crash
+    # settings load; main.configure_logging falls back to INFO with one WARN.
+    # Case-insensitive: normalized to upper case here.
+    LOG_LEVEL: str = "INFO"
+
+    @field_validator("LOG_LEVEL", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: object) -> str:
+        if value is None or not str(value).strip():
+            return "INFO"
+        return str(value).strip().upper()
 
     # Database — required. No default password. Connects as `contact_ops_app` role.
     DATABASE_URL: str = Field(
