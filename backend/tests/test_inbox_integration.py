@@ -748,6 +748,70 @@ async def test_bulk_approve_merge_failure_rolls_back_claim(
     assert decision_count == 0
 
 
+async def test_bulk_approve_person_create_failure_propagates(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TWICE-A r3: a person.create effect that raises propagates, is not skipped.
+
+    The r2 fix moved the claim + effects into one per-item savepoint and wrapped
+    the loop body in ``except Exception``. Without a guard, that handler would also
+    swallow a person.create failure (and a database error on the claim UPDATE
+    itself), report the item as skipped with reason 'merge_failed', and continue
+    with the rest of the batch. That breaks person.create's current error
+    behaviour, where a failure propagates and rolls the whole batch transaction.
+    The guard re-raises for any non-dedup.propose_merge item.
+    """
+    import contact_ops.services.inbox_mutations as im
+
+    tenant = await _make_tenant(db_session)
+    person = await _make_person(db_session, tenant_id=tenant, display_name="PC Fail")
+    eid = await _make_proposal(
+        db_session,
+        tenant_id=tenant,
+        aggregate_id=person,
+        agent_slug="dedup",
+        event_type="person.create",
+        confidence=0.92,
+        reversibility="reversible",
+        tier=2,
+        payload_after={
+            "display_name": "New Person",
+            "given_name": "New",
+            "family_name": "Person",
+        },
+    )
+
+    async def _exploding_pc(**_: object) -> None:
+        raise RuntimeError("person.create blew up (test)")
+
+    monkeypatch.setattr(im, "_apply_person_create_proposal", _exploding_pc)
+
+    with pytest.raises(RuntimeError, match="person.create blew up"):
+        await bulk_approve(
+            db=db_session, tenant_id=tenant, reviewer_id=uuid.uuid4(),
+            proposal_ids=[eid], typed_phrase=None, tier_assigned=1,
+            time_to_decide_sec=None, keyboard_path=True,
+        )
+
+    status_row = await db_session.execute(
+        text(
+            "SELECT status, approved_by, decided_by_user_id "
+            "FROM action_event WHERE event_id = CAST(:id AS uuid)"
+        ),
+        {"id": str(eid)},
+    )
+    d = status_row.mappings().one()
+    assert d["status"] == "proposed"
+    assert d["approved_by"] is None
+    assert d["decided_by_user_id"] is None
+
+    decision_count = await db_session.scalar(
+        text("SELECT count(*) FROM inbox_decisions WHERE proposal_id = CAST(:id AS uuid)"),
+        {"id": str(eid)},
+    )
+    assert decision_count == 0
+
+
 async def test_bulk_approve_over_ten_requires_typed_phrase(db_session: AsyncSession) -> None:
     tenant = await _make_tenant(db_session)
     person = await _make_person(db_session, tenant_id=tenant, display_name="Bulk Over Ten")

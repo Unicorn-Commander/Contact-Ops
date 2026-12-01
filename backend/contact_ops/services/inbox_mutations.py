@@ -1025,11 +1025,16 @@ async def bulk_approve(
                 reasons[str(pid)] = "already_resolved"
                 continue
             except Exception:
-                # Only reachable for dedup.propose_merge items (person.create
-                # failures are a different event type and, per the reviewer's
-                # note, must propagate and roll the batch rather than be skipped).
-                # The savepoint above has already rolled the claim back to
-                # 'proposed', so this item can still be approved later.
+                # The claim UPDATE and the dedup merge effect both run in the
+                # savepoint above, but person.create failures (and a database
+                # error on the claim UPDATE itself) must NOT be swallowed here:
+                # the brief keeps person.create's current error behaviour, where
+                # the failure propagates and rolls the whole batch transaction.
+                # Only a dedup.propose_merge item reaching this handler means the
+                # merge blew up; the savepoint above has already rolled its claim
+                # back to 'proposed', so this item can still be approved later.
+                if row["event_type"] != "dedup.propose_merge":
+                    raise
                 logger.warning(
                     "bulk_approve_item_failed",
                     proposal_id=str(pid),
