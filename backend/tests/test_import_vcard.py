@@ -170,7 +170,7 @@ def test_rest_and_mcp_return_identical_shape(
     assert rest_payload == mcp_payload
 
 
-def test_mcp_tool_registered_and_chat_whitelisted() -> None:
+def test_mcp_tool_registered_and_not_offered_to_chat() -> None:
     register_all_tools()
     assert get_tool("propose_vcard_records") is not None
 
@@ -181,7 +181,7 @@ def test_mcp_tool_registered_and_chat_whitelisted() -> None:
         for definition in ChatToolExecutor().definitions()
         if definition.get("type") == "function"
     }
-    assert "propose_vcard_records" in names
+    assert "propose_vcard_records" not in names
 
 
 def _capture_emit(
