@@ -31,12 +31,24 @@ if TYPE_CHECKING:
     from contact_ops.mcp.registry import MCPContext
 
 MAX_CSV_SIZE_BYTES = 50 * 1024 * 1024
+# CNT-SC-4: a single import may not carry more contact rows than this. The cap
+# is enforced while parsing (the loop stops at cap + 1), before any record is
+# written, so an oversized file is refused without being parsed to completion.
+MAX_CSV_RECORDS = 10_000
 
 logger = structlog.get_logger(__name__)
 
 
 class CSVImportError(ValueError):
     """Raised for invalid or unrecognized CSV uploads."""
+
+
+class CSVImportTooManyRecordsError(CSVImportError):
+    """Raised when a CSV holds more than MAX_CSV_RECORDS data rows.
+
+    The REST endpoints map this to 413 (payload too large); the MCP tool maps
+    it to the structured TOOL_LIMIT error.
+    """
 
 
 # Header markers distinctive enough to tell the supported exports apart.
@@ -78,9 +90,16 @@ def _parse_rows(
     records: list[CanonicalImportRecord] = []
     errors: list[ImportRowError] = []
     reader = csv.DictReader(io.StringIO(csv_text))
+    data_row_count = 0
     for index, row in enumerate(reader, start=2):  # row 1 is the header
         if not any((value or "").strip() for value in row.values()):
             continue
+        data_row_count += 1
+        if data_row_count > MAX_CSV_RECORDS:
+            raise CSVImportTooManyRecordsError(
+                f"CSV has more than {MAX_CSV_RECORDS} contact rows; "
+                f"refusing before any row is imported"
+            )
         try:
             if source_kind == "linkedin_csv":
                 record = linkedin_csv.record_from_row(row, row_number=index)

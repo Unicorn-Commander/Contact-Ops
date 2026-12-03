@@ -20,6 +20,7 @@ from contact_ops.services.vcard_import import (
     MAX_VCARD_SIZE_BYTES,
     VCardImportError,
     VCardImportResult,
+    VCardImportTooManyRecordsError,
     decode_vcard_bytes,
     propose_vcard_import,
 )
@@ -69,6 +70,13 @@ async def import_vcard_endpoint(
             )
             await db.commit()
             await audit_db.commit()
+        except VCardImportTooManyRecordsError as exc:
+            # CNT-SC-4: over the 10 000-card cap is a size limit, not bad input.
+            await db.rollback()
+            await audit_db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)
+            ) from exc
         except VCardImportError as exc:
             await db.rollback()
             await audit_db.rollback()

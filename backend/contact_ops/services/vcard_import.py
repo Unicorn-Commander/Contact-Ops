@@ -32,6 +32,10 @@ if TYPE_CHECKING:
     from contact_ops.mcp.registry import MCPContext
 
 MAX_VCARD_SIZE_BYTES = 50 * 1024 * 1024
+# CNT-SC-4: a single import may not carry more vCards than this. The count is
+# taken from the split (not a second full parse) and the import stops at cap + 1,
+# before any record is written.
+MAX_VCARD_RECORDS = 10_000
 VCARD_IMPORT_PROPOSAL_TOOL = PERSON_CREATE_PROPOSAL_PATH
 
 logger = structlog.get_logger(__name__)
@@ -44,6 +48,14 @@ VCardImportResult = ImportSummary
 
 class VCardImportError(ValueError):
     """Raised for invalid vCard uploads."""
+
+
+class VCardImportTooManyRecordsError(VCardImportError):
+    """Raised when a vCard file holds more than MAX_VCARD_RECORDS cards.
+
+    The REST endpoint maps this to 413 (payload too large); the MCP tool maps
+    it to the structured TOOL_LIMIT error.
+    """
 
 
 async def propose_vcard_import(
@@ -65,6 +77,11 @@ async def propose_vcard_import(
     blocks = split_vcards(vcard_text)
     if not blocks:
         raise VCardImportError("no complete vCard records found")
+    if len(blocks) > MAX_VCARD_RECORDS:
+        raise VCardImportTooManyRecordsError(
+            f"vCard file has more than {MAX_VCARD_RECORDS} cards; "
+            f"refusing before any card is imported"
+        )
 
     records = []
     parse_errors: list[ImportRowError] = []

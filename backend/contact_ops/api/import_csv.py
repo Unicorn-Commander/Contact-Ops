@@ -19,6 +19,7 @@ from contact_ops.mcp.registry import MCPContext
 from contact_ops.services.csv_import import (
     MAX_CSV_SIZE_BYTES,
     CSVImportError,
+    CSVImportTooManyRecordsError,
     decode_csv_bytes,
     propose_csv_import,
 )
@@ -69,6 +70,13 @@ async def import_csv_endpoint(
             )
             await db.commit()
             await audit_db.commit()
+        except CSVImportTooManyRecordsError as exc:
+            # CNT-SC-4: over the 10 000-row cap is a size limit, not bad input.
+            await db.rollback()
+            await audit_db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)
+            ) from exc
         except CSVImportError as exc:
             await db.rollback()
             await audit_db.rollback()
