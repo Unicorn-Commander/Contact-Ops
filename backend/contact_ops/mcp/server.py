@@ -53,6 +53,11 @@ SERVER_NAME = "contact-ops-mcp"
 SERVER_VERSION = "0.1.0"
 PROTOCOL_VERSION = "2025-11-25"
 
+# CNT-SC-3: a JSON-RPC batch larger than this is rejected whole (nothing in it
+# runs) so a single client cannot fan out an unbounded number of tool calls in
+# one HTTP request.
+MAX_JSONRPC_BATCH_SIZE = 25
+
 
 # ---------------------------------------------------------------------------
 # JSON-RPC + MCP types
@@ -355,6 +360,16 @@ async def mcp_endpoint(request: Request) -> Response:
         if not body:
             # Per JSON-RPC 2.0 spec, empty array → InvalidRequest
             return _ok(_jsonrpc_error(None, -32600, "Invalid Request: empty batch"))
+        if len(body) > MAX_JSONRPC_BATCH_SIZE:
+            # CNT-SC-3: one error for the whole batch, nothing in it runs.
+            return _ok(
+                _jsonrpc_error(
+                    None,
+                    -32600,
+                    f"Invalid Request: batch has {len(body)} entries, "
+                    f"maximum is {MAX_JSONRPC_BATCH_SIZE}",
+                )
+            )
         responses = [await _dispatch_one(server, item) for item in body]
         # Filter out notification responses (None)
         responses = [r for r in responses if r is not None]
