@@ -99,9 +99,21 @@ class LocalFilesystemBackend:
 
     def _path(self, bucket: str, key: str) -> Path:
         # Defence in depth: refuse keys that try to escape the bucket dir.
-        if ".." in Path(key).parts:
+        # Three layers: (1) refuse absolute keys (e.g. "/etc/passwd") which
+        # are their own path and would bypass the root entirely; (2) refuse
+        # any ".." component, which can climb above the bucket; (3) after
+        # joining, verify the resolved path is inside the resolved bucket
+        # root (catches symlinks and other platform quirks).
+        if Path(key).is_absolute():
             raise ValueError(f"invalid object key: {key!r}")
-        return self.root / bucket / key
+        if ".." in key.split("/"):
+            raise ValueError(f"invalid object key: {key!r}")
+        path = self.root / bucket / key
+        root = self.root.resolve()
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"invalid object key: {key!r}")
+        return path
 
     async def presigned_put_url(
         self, *, bucket: str, key: str, content_type: str, expires_seconds: int

@@ -57,6 +57,23 @@ async def test_local_backend_rejects_path_escape(tmp_root: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_local_backend_rejects_absolute_and_traversal_keys(tmp_root: Path) -> None:
+    """F87a: an absolute key (e.g. "/etc/passwd") and a relative key that
+    contains ".." components must be refused before any write."""
+    backend = LocalFilesystemBackend(root=tmp_root)
+    with pytest.raises(ValueError):
+        await backend.put_bytes(
+            bucket="b", key="/etc/passwd", body=b"x", content_type="x"
+        )
+    with pytest.raises(ValueError):
+        await backend.put_bytes(
+            bucket="b", key="a/../../escape", body=b"x", content_type="x"
+        )
+    # Nothing was written outside the root.
+    assert not (tmp_root.parent / "escape").exists()
+
+
+@pytest.mark.asyncio
 async def test_local_backend_presigned_urls_are_file_urls(tmp_root: Path) -> None:
     backend = LocalFilesystemBackend(root=tmp_root)
     put_url = await backend.presigned_put_url(
