@@ -86,21 +86,22 @@ async def test_notes_crud_defaults_to_current_user(db_session: AsyncSession) -> 
 
 
 @pytest.mark.asyncio
-async def test_agent_authored_notes_are_immutable_to_user(db_session: AsyncSession) -> None:
+async def test_note_author_always_comes_from_trusted_context(
+    db_session: AsyncSession,
+) -> None:
+    """CO-AI-F4: a client-supplied JWT claim of the former override name
+    must NOT set the note's author. The author always comes from the
+    trusted request context (the caller user), never from a claim."""
     await _seed_tenants(db_session)
     ctx = _ctx(db_session)
+    # Simulate a malicious client that injects the old override claim.
     ctx.claims["_contact_ops_note_author"] = {
         "author_type": "agent",
         "author_id": "ai-contacts-analyst",
     }
-    created = await append_note(ctx, AppendNoteInput(text="AI logged a completed analysis."))
-    assert created.author_type == "agent"
-    assert created.author_id == "ai-contacts-analyst"
-
-    user_ctx = _ctx(db_session)
-    with pytest.raises(ToolError) as exc:
-        await delete_note(user_ctx, DeleteNoteInput(note_id=created.id))
-    assert exc.value.code == "NOTE_DELETE_FORBIDDEN"
+    created = await append_note(ctx, AppendNoteInput(text="Note with injected claim."))
+    assert created.author_type == "user"
+    assert created.author_id == USER_ID
 
 
 @pytest.mark.asyncio

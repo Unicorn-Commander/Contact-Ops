@@ -18,7 +18,6 @@ from contact_ops.models.note import Note
 
 NOTE_NOT_FOUND = "NOTE_NOT_FOUND"
 NOTE_DELETE_FORBIDDEN = "NOTE_DELETE_FORBIDDEN"
-NOTE_AUTHOR_OVERRIDE_CLAIM = "_contact_ops_note_author"
 
 TargetType = Literal["user", "person", "org"]
 AuthorType = Literal["user", "agent"]
@@ -104,13 +103,12 @@ async def append_note(ctx: MCPContext, req: AppendNoteInput) -> AppendNoteOutput
     if cached is not None:
         return AppendNoteOutput.model_validate(cached)
 
-    author_type, author_id = _resolve_author(ctx)
     note = Note(
         tenant_id=ctx.tenant_id,
         target_type=req.target_type,
         target_id=target_id,
-        author_type=author_type,
-        author_id=author_id,
+        author_type="user",
+        author_id=_caller_user_id(ctx),
         text=req.text,
         source=req.source,
     )
@@ -163,16 +161,6 @@ def _resolve_target_id(ctx: MCPContext, target_type: TargetType, target_id: str 
         f"target_id is required for target_type='{target_type}'",
         retryable=False,
     )
-
-
-def _resolve_author(ctx: MCPContext) -> tuple[AuthorType, str]:
-    override = ctx.claims.get(NOTE_AUTHOR_OVERRIDE_CLAIM)
-    if isinstance(override, dict):
-        author_type = override.get("author_type")
-        author_id = override.get("author_id")
-        if author_type == "agent" and isinstance(author_id, str) and author_id:
-            return "agent", author_id
-    return "user", _caller_user_id(ctx)
 
 
 def _caller_user_id(ctx: MCPContext) -> str:
