@@ -28,6 +28,11 @@ ENV VITE_PROJECTS_BASE_URL=$VITE_PROJECTS_BASE_URL
 # it on the suite home (https://unicorncommander.ai).
 ARG VITE_SUITE_PLANS_URL=
 ENV VITE_SUITE_PLANS_URL=$VITE_SUITE_PLANS_URL
+# The Inbox header's "Desktop" hand-off button. Empty default = feature off
+# (the button never renders). UC cells set this to the desktop app's deep-link
+# handler; a self-host cell leaves it empty.
+ARG VITE_DESKTOP_HANDOFF_URL=
+ENV VITE_DESKTOP_HANDOFF_URL=$VITE_DESKTOP_HANDOFF_URL
 # Analytics (Umami + PostHog) — empty defaults so the bundle is byte-identical
 # until these are set; the SPA loaders stay dormant on empty values.
 ARG VITE_UMAMI_SRC=
