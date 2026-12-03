@@ -11,7 +11,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from contact_ops.agents.cost_guard import CostBudget, CostGuard
 from contact_ops.core.config import get_settings
@@ -23,10 +23,28 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter(tags=["Chat"])
 
+# CNT-SC-2: request-size caps so one POST /chat cannot carry an unbounded
+# prompt into the LLM. Both are enforced by pydantic before the endpoint body
+# is built, so an oversized request is a 422 and the orchestrator (and the
+# CostGuard estimate) never see it. CostGuard itself is untouched.
+MAX_CHAT_MESSAGES = 100
+MAX_CHAT_MESSAGE_CHARS = 32_000
+
 
 class ChatRequest(BaseModel):
-    messages: list[ChatMessage] = Field(min_length=1)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=MAX_CHAT_MESSAGES)
     conversation_id: uuid.UUID | None = None
+
+    @field_validator("messages")
+    @classmethod
+    def _cap_message_length(cls, messages: list[ChatMessage]) -> list[ChatMessage]:
+        for index, message in enumerate(messages):
+            if len(message.content) > MAX_CHAT_MESSAGE_CHARS:
+                raise ValueError(
+                    f"message {index} has {len(message.content)} characters, "
+                    f"maximum is {MAX_CHAT_MESSAGE_CHARS}"
+                )
+        return messages
 
 
 @router.get("/chat/status")
