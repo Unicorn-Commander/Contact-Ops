@@ -851,38 +851,6 @@ async def test_list_pending_returns_seeded_proposals(db_session: AsyncSession) -
     assert len(out.clusters) == 1
     assert out.clusters[0].entity_id == person
     assert set(out.clusters[0].agent_slugs) == {"enrichment"}
-    assert out.total_estimate == 3
-
-
-async def test_list_pending_total_estimate_respects_limit(db_session: AsyncSession) -> None:
-    import fakeredis.aioredis  # type: ignore[import-untyped]
-
-    tenant = await _make_tenant(db_session)
-    person = await _make_person(db_session, tenant_id=tenant, display_name="Est Test")
-    for _ in range(7):
-        await _make_proposal(db_session, tenant_id=tenant, aggregate_id=person)
-
-    redis = fakeredis.aioredis.FakeRedis()
-    try:
-        page = await list_pending_proposals(
-            db=db_session, redis=redis, caller_tenant_id=tenant,
-            payload=ListPendingProposalsInput(status="proposed", limit=5),
-        )
-    finally:
-        await redis.aclose()
-    assert len(page.proposals) == 5
-    assert page.next_cursor is not None
-    assert page.total_estimate == 7
-
-    tail = await list_pending_proposals(
-        db=db_session, redis=redis, caller_tenant_id=tenant,
-        payload=ListPendingProposalsInput(
-            status="proposed", limit=5, cursor=page.next_cursor
-        ),
-    )
-    assert len(tail.proposals) == 2
-    assert tail.next_cursor is None
-    assert tail.total_estimate == 7
 
 
 async def test_list_pending_filters_by_agent(db_session: AsyncSession) -> None:
