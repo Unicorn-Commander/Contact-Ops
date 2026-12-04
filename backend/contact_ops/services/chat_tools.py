@@ -163,7 +163,38 @@ class ChatToolExecutor:
             result = _compact_pending_proposals(result)
         elif name in _ROW_LIST_TOOLS and isinstance(result, dict):
             result = _compact_rows(result)
+        if _is_empty_result(result):
+            # An empty list would otherwise be fed to the model as ``"items": []``,
+            # which a small-context local model reads as "the tool is broken" or
+            # silently drops in favour of an answer from memory. A plain
+            # ``found: false`` plus a retry hint keeps the model honest and
+            # gives it one concrete next step (try a different search) instead
+            # of guessing. The full result is still available to the app layer
+            # via the structured events; this only changes what the model sees.
+            result = {
+                "found": False,
+                "note": (
+                    "no results for this query; try a different name or a shorter "
+                    "substring"
+                ),
+            }
         return result
+
+
+def _is_empty_result(result: dict[str, Any]) -> bool:
+    """True when a list-shaped tool came back with zero rows.
+
+    Only list tools (``items`` / ``proposals``) are treated as empty; a
+    single-entity tool returning an empty dict is a valid "not found" that
+    the model already knows how to handle.
+    """
+    if "items" in result:
+        items = result["items"]
+        return isinstance(items, list) and not items
+    if "proposals" in result:
+        proposals = result["proposals"]
+        return isinstance(proposals, list) and not proposals
+    return False
 
 
 _ROW_LIST_TOOLS = frozenset(

@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import text
 
+from contact_ops.mcp.errors import ToolError
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, register
 
@@ -30,6 +31,26 @@ class RegisterWebhookOutput(ToolOutput):
     consumer_app: str
     event_kinds: list[str]
     secret_generated: bool
+
+
+class DisableWebhookInput(BaseModel):
+    consumer_app: Literal[
+        "listing-ops",
+        "crisis-ops",
+        "project-ops",
+        "meeting-ops",
+        "stable",
+        "brigade",
+    ]
+
+
+class DisableWebhookOutput(ToolOutput):
+    consumer_app: str
+    disabled: bool
+
+
+class WebhookNotRegisteredError(ToolError):
+    pass
 
 
 async def _handle_register_webhook(
@@ -66,6 +87,36 @@ async def _handle_register_webhook(
     )
 
 
+async def _handle_disable_webhook(
+    ctx: MCPContext,
+    payload: DisableWebhookInput,
+) -> DisableWebhookOutput:
+    result = await ctx.db.execute(
+        text(
+            """
+            UPDATE consumer_webhook_subscription
+            SET active = false
+            WHERE tenant_id = :tenant_id
+              AND consumer_app_id = :consumer_app_id
+            """
+        ),
+        {
+            "consumer_app_id": payload.consumer_app,
+            "tenant_id": ctx.tenant_id,
+        },
+    )
+    if result.rowcount == 0:
+        raise WebhookNotRegisteredError(
+            "WEBHOOK_NOT_REGISTERED",
+            "No consumer webhook subscription is registered for this consumer app.",
+            hint="Call register_webhook to create the subscription first.",
+        )
+    return DisableWebhookOutput(
+        consumer_app=payload.consumer_app,
+        disabled=True,
+    )
+
+
 def register_consumer_webhook_tools() -> None:
     register(
         name="register_webhook",
@@ -73,6 +124,22 @@ def register_consumer_webhook_tools() -> None:
         input_model=RegisterWebhookInput,
         output_model=RegisterWebhookOutput,
         handler=_handle_register_webhook,
+        required_role="ADMIN",
+        required_scopes=("contactops:webhooks.admin",),
+        annotations={
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        idempotency="idempotent",
+    )
+    register(
+        name="disable_webhook",
+        description="Disable an active Contact-Ops consumer webhook subscription for a consumer app in the current tenant.",
+        input_model=DisableWebhookInput,
+        output_model=DisableWebhookOutput,
+        handler=_handle_disable_webhook,
         required_role="ADMIN",
         required_scopes=("contactops:webhooks.admin",),
         annotations={
