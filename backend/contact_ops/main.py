@@ -495,7 +495,7 @@ def create_application() -> FastAPI:
     app.include_router(import_csv_router)
     app.include_router(well_known_router)
     app.include_router(oauth_discovery_router)
-    if settings.ENV != "prod":
+    if settings.ENABLE_TEST_ROUTES:
         app.include_router(test_brigade_jwt_router)
     app.include_router(mcp_router)
     # CardDAV runs its own HTTP Basic auth (per-device app passwords).

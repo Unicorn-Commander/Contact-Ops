@@ -344,6 +344,11 @@ class Settings(BaseSettings):
     # Service mode — TRUE means JWT validation is bypassed and a fake
     # standalone user is used. Refuses to enable in `prod`.
     STANDALONE_MODE: bool = False
+    # Mount the operator debug router (api/test/*) only when explicitly on.
+    # Default off in every environment; CI/dev opt in per env var. Refused
+    # in `prod` by the validator below (defense in depth, the mount is
+    # additionally gated by this flag).
+    ENABLE_TEST_ROUTES: bool = False
     STANDALONE_TENANT_ID: str = "00000000-0000-0000-0000-000000000001"
     STANDALONE_USER_ID: str = "standalone-user"
 
@@ -643,6 +648,16 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _fail_closed_test_routes(self) -> Settings:
+        if self.ENABLE_TEST_ROUTES and self.ENV == "prod":
+            raise ValueError(
+                "ENABLE_TEST_ROUTES=true is not permitted when ENV=prod. "
+                "The operator debug router (api/test/*) must stay off in "
+                "production; set ENABLE_TEST_ROUTES=false or change ENV."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _reject_wildcard_cors_with_credentials(self) -> Settings:
         # CO-CONFIG-F2: browsers reject credentialed wildcard CORS, and
         # main.py's CORS comment promises this exact refusal at startup.
@@ -768,6 +783,7 @@ def controls_summary(settings: Settings) -> dict[str, bool]:
         "retention_sweep_enabled": settings.RETENTION_SWEEP_ENABLED,
         "retention_sweep_shadow": settings.RETENTION_SWEEP_SHADOW,
         "cors_origins_empty": not bool(settings.CORS_ORIGINS),
+        "test_routes_enabled": settings.ENABLE_TEST_ROUTES,
     }
 
 
