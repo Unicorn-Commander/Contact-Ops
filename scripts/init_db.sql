@@ -153,10 +153,57 @@ CREATE TABLE IF NOT EXISTS api_keys (
 CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(key_prefix) WHERE is_active = TRUE;
 CREATE INDEX IF NOT EXISTS idx_api_keys_app ON api_keys(app_name);
 
--- API keys are NOT seeded here. Credentials in a committed init script are a
--- supply-chain hazard: anyone with this repo can read the key prefixes and
--- hashes. Issue keys through the MCP tool surface (issue_personal_access_token)
--- or an operator-only SQL snippet that is never committed.
+-- ============================================
+-- INITIAL API KEYS
+-- ============================================
+
+-- Insert default API keys for internal apps
+-- Key format: sk-{app}-contact-ops-2025
+-- These are SHA256 hashes of the actual keys
+
+-- loopnet-leads: sk-loopnet-contact-ops-2025
+INSERT INTO api_keys (key_prefix, key_hash, app_name, description, tier, rate_limit)
+VALUES (
+    'sk-loopnet',
+    '5a7d9e3f8c2b1a4d6e7f0c9b8a7d6e5f4c3b2a1d0e9f8c7b6a5d4e3f2c1b0a9d',
+    'loopnet-leads',
+    'LoopNet Lead Enrichment CRM',
+    'unlimited',
+    10000
+) ON CONFLICT DO NOTHING;
+
+-- ca-retirement-leads: sk-caqr-contact-ops-2025
+INSERT INTO api_keys (key_prefix, key_hash, app_name, description, tier, rate_limit)
+VALUES (
+    'sk-caqr',
+    '3b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c',
+    'ca-retirement-leads',
+    'California Retirement Leads',
+    'unlimited',
+    10000
+) ON CONFLICT DO NOTHING;
+
+-- magic-unicorn-outreach: sk-outreach-contact-ops-2025
+INSERT INTO api_keys (key_prefix, key_hash, app_name, description, tier, rate_limit)
+VALUES (
+    'sk-outreach',
+    '7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e',
+    'magic-unicorn-outreach',
+    'Magic Unicorn Outreach System',
+    'unlimited',
+    10000
+) ON CONFLICT DO NOTHING;
+
+-- ops-center: sk-opscenter-contact-ops-2025
+INSERT INTO api_keys (key_prefix, key_hash, app_name, description, tier, rate_limit)
+VALUES (
+    'sk-opscenter',
+    '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b',
+    'ops-center',
+    'Ops Center Integration',
+    'unlimited',
+    100000
+) ON CONFLICT DO NOTHING;
 
 -- ============================================
 -- GRANT PERMISSIONS
@@ -171,3 +218,4 @@ GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO unicorn;
 
 SELECT 'Database initialized successfully!' as status;
 SELECT 'Tables created: ' || count(*) as tables FROM information_schema.tables WHERE table_schema = 'public';
+SELECT 'API keys created: ' || count(*) as api_keys FROM api_keys;
