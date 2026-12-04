@@ -43,6 +43,10 @@ SYSTEM_PROMPT = (
     "search_people_for_identity_link. Never say a record does not exist until a name "
     "search has come back empty. "
     "A field missing from a row means it is empty. "
+    "If a tool returns `found: false`, the search was valid but matched "
+    "nothing: retry once with a different name or a shorter substring "
+    "(first name, last name, a distinctive word from an email), and only "
+    "after that second miss say the record is not in the system. "
     # Qwen honours this to skip its <think> phase — load-bearing on the local
     # 8 k-context model, whose limited output budget otherwise gets spent
     # thinking instead of answering. Other models treat it as inert text.

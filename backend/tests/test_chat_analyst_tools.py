@@ -18,6 +18,7 @@ from contact_ops.services.chat_tools import (
     ChatRequestContext,
     ChatToolExecutor,
     _compact_rows,
+    _is_empty_result,
 )
 
 
@@ -70,6 +71,22 @@ def test_prompt_says_what_the_analyst_cannot_do() -> None:
 
 def test_prompt_says_a_missing_field_is_empty() -> None:
     assert "A field missing from a row means it is empty." in SYSTEM_PROMPT
+
+
+def test_prompt_retries_on_found_false_before_declaring_a_miss() -> None:
+    assert "found: false" in SYSTEM_PROMPT
+    assert "retry once with a different name" in SYSTEM_PROMPT
+    assert "only after that second miss say the record is not in the system" in SYSTEM_PROMPT
+
+
+def test_is_empty_result_flags_list_tools_with_zero_rows() -> None:
+    assert _is_empty_result({"items": [], "count": 0, "total_count": 0}) is True
+    assert _is_empty_result({"proposals": [], "total_estimate": 0}) is True
+    assert _is_empty_result({"items": [{"person_id": "p1"}], "count": 1}) is False
+    assert _is_empty_result({"proposals": [{"id": "x"}]}) is False
+    # Non-list tools (single-entity lookups) keep their own not-found shape.
+    assert _is_empty_result({"error": "person not found"}) is False
+    assert _is_empty_result({}) is False
 
 
 def test_chat_offers_only_registered_contact_ops_tools() -> None:
