@@ -79,7 +79,6 @@ from contact_ops.core.database import (
     get_audit_db_context,
 )
 from contact_ops.core.ops_center import ops_center_membership_role, token_issued_at
-from contact_ops.observability.error_text import describe_exception
 
 logger = structlog.get_logger(__name__)
 
@@ -550,7 +549,7 @@ async def onboard(request: Request, setup_check: bool = False) -> OnboardRespons
             "onboard_garage_provision_failed",
             uc_uid=uc_uid,
             tenant_id=tenant_id_str,
-            error=describe_exception(exc),
+            error=str(exc),
         )
 
     # Register the new tenant with the billing substrate (Lago) so its later
@@ -847,7 +846,7 @@ async def _org_setup_storage(
             uc_uid=uc_uid,
             tenant_id=tenant_id,
             creator_uc_uid=creator,
-            error=describe_exception(exc),
+            error=str(exc),
         )
         return False
     if buckets:
@@ -1278,7 +1277,7 @@ async def _emit_switch_audit_event(
     except Exception as exc:  # noqa: BLE001 — audit must not break the response
         logger.error(
             "workspace_switch_audit_failed",
-            error=describe_exception(exc),
+            error=str(exc),
             from_tenant_id=from_tenant_id,
             to_tenant_id=to_tenant_id,
         )
@@ -1372,6 +1371,6 @@ async def _emit_onboard_audit_event(
     except Exception as exc:  # noqa: BLE001 — audit must not break the response
         logger.error(
             "onboard_audit_failed",
-            error=describe_exception(exc),
+            error=str(exc),
             tenant_id=tenant_id,
         )
