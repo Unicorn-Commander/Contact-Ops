@@ -183,6 +183,45 @@ def _cluster_kind_for(cluster_proposals: list[dict[str, Any]]) -> ClusterKind:
     return "entity"
 
 
+async def _count_total(
+    *,
+    db: AsyncSession,
+    where: str,
+    params: dict[str, Any],
+) -> int:
+    """Total row count matching the same WHERE clause as the page.
+
+    The page query already filters by tenant (RLS active on the session),
+    status, and any caller filters. The count runs against the same base
+    tables with the same WHERE, so the number is the total number of rows
+    the caller would see if they followed every cursor. The cursor clause is
+    deliberately NOT applied: a caller on page 3 of 10 still wants to know
+    the whole queue has 94 rows, not "54 rows left". The UI uses this as an
+    estimate for the spinner / "N more" badge; per the MCP convention, an
+    estimate that is too high is acceptable, an estimate that is too low
+    (e.g. the page length) is not.
+    """
+    count_query = f"""
+        SELECT count(*) AS n
+        FROM action_event ae
+        LEFT JOIN tenants t ON t.id = ae.tenant_id
+        LEFT JOIN persons p
+               ON p.id = ae.aggregate_id AND ae.aggregate_type = 'person'
+        LEFT JOIN organizations o
+               ON o.id = ae.aggregate_id AND ae.aggregate_type = 'organization'
+        WHERE {where}
+    """
+    try:
+        result = await db.execute(text(count_query), params)
+        value = result.scalar_one()
+        return int(value)
+    except Exception:
+        # The count is a best-effort affordance; a failure here (missing
+        # index, permission, whatever) must not take the inbox list down.
+        # The page already returned; degrade to the page length.
+        return -1
+
+
 async def list_pending_proposals(
     *,
     db: AsyncSession,
@@ -196,8 +235,10 @@ async def list_pending_proposals(
     is always scoped to it (no cross-tenant filter exists on the input).
     """
     where, params, target_status = _build_where(payload, caller_tenant_id)
+    where_params = dict(params)  # snapshot before the cursor params are added
 
     cursor_clause = ""
+    cursor_params: dict[str, Any] = {}
     if payload.cursor:
         try:
             cursor_t, cursor_e = _decode_cursor(payload.cursor)
@@ -207,10 +248,12 @@ async def list_pending_proposals(
             " AND (ae.proposed_at, ae.event_id) < "
             "(:cursor_proposed_at, CAST(:cursor_event_id AS uuid))"
         )
-        params["cursor_proposed_at"] = cursor_t
-        params["cursor_event_id"] = str(cursor_e)
+        cursor_params["cursor_proposed_at"] = cursor_t
+        cursor_params["cursor_event_id"] = str(cursor_e)
 
     base_query = f"""
+        SELECT *
+        FROM (
         SELECT
             ae.event_id,
             ae.event_type,
@@ -266,12 +309,20 @@ async def list_pending_proposals(
         WHERE {where}
         {cursor_clause}
         ORDER BY ae.proposed_at DESC, ae.event_id DESC
+        ) AS page
         LIMIT :limit
     """
-    params["limit"] = payload.limit + 1  # fetch one extra to compute next_cursor
+    # The page query needs the cursor clause (sits between WHERE and ORDER BY)
+    # plus its own :limit; the estimate query reuses the WHERE but without the
+    # cursor and without the limit. Keep the parameter dicts separate so the
+    # page's :limit does not leak into the estimate and vice versa.
+    page_params: dict[str, Any] = dict(params)
+    page_params.update(cursor_params)
+    page_params["limit"] = payload.limit + 1  # fetch one extra to compute next_cursor
 
-    result = await db.execute(text(base_query), params)
+    result = await db.execute(text(base_query), page_params)
     rows = list(result.mappings())
+    total_estimate = await _count_total(db=db, where=where, params=where_params)
 
     # Pagination boundary
     has_more = len(rows) > payload.limit
@@ -428,8 +479,13 @@ async def list_pending_proposals(
     # entities never collapse. The defensive enforcement happens at the
     # cluster-key level; nothing further required here.
 
-    # Best-effort total estimate — exact COUNT would force a second query.
-    total_estimate = len(proposals) + (1 if has_more else 0)
+    # The COUNT is the total number of rows the caller would see across every
+    # page (cursor not applied); an over-estimate is fine, an under-estimate
+    # (e.g. the page length) would mislead the UI. If the count query failed
+    # (see _count_total) fall back to the page length as a last-resort lower
+    # bound so the response still carries a sensible number.
+    if total_estimate < 0:
+        total_estimate = len(proposals) + (1 if has_more else 0)
 
     return ListPendingProposalsOutput(
         clusters=clusters,
