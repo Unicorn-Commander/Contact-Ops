@@ -53,6 +53,19 @@ def test_asyncpg_dsn_strips_driver_suffix() -> None:
     assert asyncpg_dsn("postgres://admin:REMOVED@db/contact_ops_db").startswith("postgresql://")
 
 
+def test_dsn_with_connect_timeout_appends_query_param() -> None:
+    plain = "${CONTACT_OPS_DATABASE_URL}"
+    assert (
+        prestart._dsn_with_connect_timeout(plain, timeout=30)
+        == "${CONTACT_OPS_DATABASE_URL}"
+    )
+    with_existing = "${CONTACT_OPS_DATABASE_URL}"
+    assert (
+        prestart._dsn_with_connect_timeout(with_existing, timeout=45)
+        == "${CONTACT_OPS_DATABASE_URL}"
+    )
+
+
 def test_privileged_runtime_allows_an_empty_probe_list() -> None:
     decision = decide_rls_probe_preflight(
         _facts(runtime_privileged=True, configured_ids=(), observations=())
@@ -330,3 +343,69 @@ def test_prestart_unreachable_exits_before_migrate(monkeypatch: pytest.MonkeyPat
         prestart._preflight_decision(fatal=True)
 
     assert caught.value.code == 1
+
+
+def test_acquire_migration_lock_waits_on_advisory_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeConn:
+        def __init__(self) -> None:
+            self.executed: list[str] = []
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            self.executed.append(sql)
+
+        async def close(self) -> None:
+            pass
+
+    conn = FakeConn()
+    seen: dict[str, str] = {}
+
+    async def fake_connect(dsn: str, *, timeout: float) -> FakeConn:
+        seen["dsn"] = dsn
+        seen["timeout"] = str(timeout)
+        return conn
+
+    monkeypatch.setattr(prestart.asyncpg, "connect", fake_connect)
+
+    got_conn = asyncio.run(
+        prestart._acquire_migration_lock(
+            "${CONTACT_OPS_DATABASE_URL}",
+            connect_timeout=30,
+            lock_wait_timeout=1800,
+        )
+    )
+    assert got_conn is conn
+    assert "connect_timeout=30" in seen["dsn"]
+    assert conn.executed[0].startswith("SET statement_timeout = 1800000")
+    assert conn.executed[1] == "SELECT pg_advisory_lock($1)"
+    assert conn.executed[2] == "RESET statement_timeout"
+
+
+def test_acquire_migration_lock_timeout_surfaces_safe_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeConn:
+        async def execute(self, sql: str, *args: Any) -> None:
+            if "pg_advisory_lock" in sql:
+                raise TimeoutError("lock wait exceeded")
+            return None
+
+        async def close(self) -> None:
+            pass
+
+    async def fake_connect(dsn: str, *, timeout: float) -> FakeConn:
+        return FakeConn()
+
+    monkeypatch.setattr(prestart.asyncpg, "connect", fake_connect)
+
+    with pytest.raises(RuntimeError) as caught:
+        asyncio.run(
+            prestart._acquire_migration_lock(
+                "${CONTACT_OPS_DATABASE_URL}",
+                connect_timeout=30,
+                lock_wait_timeout=1800,
+            )
+        )
+    assert "migration advisory lock wait exceeded budget" in str(caught.value)
+    assert "u:p" not in str(caught.value)
