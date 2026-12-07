@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import uuid
+from dataclasses import asdict
 from typing import NoReturn
 
 from contact_ops.importers.base import Importer, ProvenanceContext, SourceKind
@@ -89,7 +90,16 @@ async def _main() -> int:
         result = await writer.write_records(records)
         await db.commit()
         await audit_db.commit()
-    _out(json.dumps({"stats": result.stats.__dict__, "errors": result.errors}, indent=2))
+    _out(
+        json.dumps(
+            {
+                "stats": asdict(result.stats),
+                "errors": result.errors,
+                "skipped_fields": result.skipped_fields,
+            },
+            indent=2,
+        )
+    )
     return 0 if result.stats.errors == 0 else 1
 
 

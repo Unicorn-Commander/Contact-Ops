@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
 import sqlalchemy as sa
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
 from contact_ops.core.config import get_settings
 from contact_ops.core.database import bind_session_context
-from contact_ops.importers.base import CanonicalImportRecord, ImportStats, ProvenanceContext
-from contact_ops.mcp.errors import AMBIGUOUS_MATCH, DUPLICATE_RECORD, ToolError
+from contact_ops.importers.base import (
+    CanonicalImportRecord,
+    ImportEmployment,
+    ImportStats,
+    ProvenanceContext,
+)
+from contact_ops.mcp.errors import AMBIGUOUS_MATCH, VALIDATION_FAILED, ToolError
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.addresses import AddAddressInput, add_address
 from contact_ops.mcp.tools.emails import AddEmailInput, add_email
@@ -35,6 +42,7 @@ from contact_ops.mcp.tools.people import (
 from contact_ops.mcp.tools.phones import AddPhoneInput, add_phone
 from contact_ops.mcp.tools.tags import TagPersonInput, tag_person
 from contact_ops.models import Organization
+from contact_ops.services.contact_category import tag_marks_sourced_prospect
 
 metadata = sa.MetaData()
 
@@ -113,6 +121,7 @@ class WriteResult:
     stats: ImportStats = field(default_factory=ImportStats)
     dry_run_items: list[DryRunItem] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    skipped_fields: list[dict[str, str]] = field(default_factory=list)
 
 
 class MCPImporterWriter:
@@ -146,12 +155,23 @@ class MCPImporterWriter:
             try:
                 if not self.dry_run:
                     await _rebind()
-                await self._write_one(record, result)
+                row_result = WriteResult()
+                await self._write_one(record, row_result)
                 if not self.dry_run:
                     # Commit per record so one bad row can't abort the whole batch's
                     # shared (db + audit) transaction and roll back the good rows.
                     await self.ctx.db.commit()
                     await self.ctx.audit_db.commit()
+                # Publish success only after this record has committed.
+                for stat in fields(ImportStats):
+                    setattr(
+                        result.stats,
+                        stat.name,
+                        getattr(result.stats, stat.name) + getattr(row_result.stats, stat.name),
+                    )
+                result.errors.extend(row_result.errors)
+                result.skipped_fields.extend(row_result.skipped_fields)
+                result.dry_run_items.extend(row_result.dry_run_items)
             except Exception as exc:  # noqa: BLE001 - import should continue and report row-level failures.
                 if not self.dry_run:
                     await self.ctx.db.rollback()
@@ -163,20 +183,40 @@ class MCPImporterWriter:
         return result
 
     async def _try_child(
-        self, result: WriteResult, record: CanonicalImportRecord, label: str, coro: Any
+        self,
+        result: WriteResult,
+        record: CanonicalImportRecord,
+        label: str,
+        write: Callable[[], Awaitable[Any]],
     ) -> None:
-        """Run a single child-field write; skip (don't abort the contact) if it fails.
+        """Roll back only the optional field, including its audit writes.
 
-        Field-level validation failures (e.g. an unparseable phone number) raise
-        before any DB write, so the session stays usable and we keep the rest of
-        the contact. A genuine DB error would abort the shared transaction and be
-        caught by write_records' per-record rollback backstop.
+        Child tools flush but never commit. Construct their inputs inside the
+        savepoints too, so validation failures follow the same reporting path.
         """
         try:
-            await coro
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(self.ctx.db.begin_nested())
+                if self.ctx.audit_db is not self.ctx.db:
+                    await stack.enter_async_context(self.ctx.audit_db.begin_nested())
+                await write()
         except Exception as exc:  # noqa: BLE001 - one bad field must not lose the contact.
+            reason = (
+                exc.code
+                if isinstance(exc, ToolError)
+                else VALIDATION_FAILED
+                if isinstance(exc, ValidationError)
+                else "CHILD_WRITE_FAILED"
+            )
             result.stats.skipped += 1
-            result.errors.append(f"{record.source_record_id}: skipped {label}: {exc}")
+            result.skipped_fields.append(
+                {
+                    "source_record_id": record.source_record_id,
+                    "field": label,
+                    "reason_code": reason,
+                }
+            )
+            result.errors.append(f"{record.source_record_id}: skipped {label}: {reason}")
 
     async def _write_one(self, record: CanonicalImportRecord, result: WriteResult) -> None:
         identifiers = record.stable_identifiers()
@@ -236,10 +276,18 @@ class MCPImporterWriter:
             # imported contact over provenance metadata — isolate the facts writes in a
             # savepoint so their failure rolls back only the facts, not the person.
             async with self.ctx.db.begin_nested():
-                await self._record_person_facts(person_id, record, source_id, event_id)
-        except Exception as exc:  # noqa: BLE001
+                await self._record_person_facts(
+                    person_id,
+                    record,
+                    source_id,
+                    event_id,
+                    skipped_fields={item["field"] for item in result.skipped_fields},
+                )
+        except Exception:  # noqa: BLE001
             result.stats.skipped += 1
-            result.errors.append(f"{record.source_record_id}: skipped facts/provenance: {exc}")
+            result.errors.append(
+                f"{record.source_record_id}: skipped facts/provenance: PROVENANCE_WRITE_FAILED"
+            )
 
     def _create_input(self, record: CanonicalImportRecord) -> CreatePersonInput:
         return CreatePersonInput(
@@ -254,7 +302,8 @@ class MCPImporterWriter:
             headline=record.headline,
             occupation_title=record.occupation_title,
             tenant_membership_notes=record.notes,
-            initial_tags=record.tags,
+            # Preserve category inference without writing optional tags twice.
+            category="PROSPECT" if tag_marks_sourced_prospect(record.tags) else None,
             confidence=self.provenance.confidence(),
         )
 
@@ -262,8 +311,7 @@ class MCPImporterWriter:
         self, record: CanonicalImportRecord, identifiers: list[Any]
     ) -> UpsertPersonInput:
         match_by = [
-            IdentifierInput(namespace=item.namespace, value=item.value)
-            for item in identifiers[:5]
+            IdentifierInput(namespace=item.namespace, value=item.value) for item in identifiers[:5]
         ] or [IdentifierInput(namespace="import_record", value=record.source_record_id)]
         return UpsertPersonInput(
             **self._create_input(record).model_dump(),
@@ -275,12 +323,12 @@ class MCPImporterWriter:
         self, person_id: uuid.UUID, record: CanonicalImportRecord, result: WriteResult
     ) -> None:
         confidence = self.provenance.confidence()
-        for email in record.emails:
+        for index, email in enumerate(record.emails):
             await self._try_child(
                 result,
                 record,
-                f"email:{email.address}",
-                add_email(
+                f"emails[{index}]",
+                lambda email=email: add_email(
                     self.ctx,
                     AddEmailInput(
                         person_id=person_id,
@@ -292,12 +340,12 @@ class MCPImporterWriter:
                     ),
                 ),
             )
-        for phone in record.phones:
+        for index, phone in enumerate(record.phones):
             await self._try_child(
                 result,
                 record,
-                f"phone:{phone.e164}",
-                add_phone(
+                f"phones[{index}]",
+                lambda phone=phone: add_phone(
                     self.ctx,
                     AddPhoneInput(
                         person_id=person_id,
@@ -309,12 +357,12 @@ class MCPImporterWriter:
                     ),
                 ),
             )
-        for address in record.addresses:
+        for index, address in enumerate(record.addresses):
             await self._try_child(
                 result,
                 record,
-                "address",
-                add_address(
+                f"addresses[{index}]",
+                lambda address=address: add_address(
                     self.ctx,
                     AddAddressInput(
                         subject_kind="person",
@@ -324,9 +372,12 @@ class MCPImporterWriter:
                     ),
                 ),
             )
-        for identifier in record.identifiers:
-            try:
-                await add_identifier(
+        for index, identifier in enumerate(record.identifiers):
+            await self._try_child(
+                result,
+                record,
+                f"identifiers[{index}]",
+                lambda identifier=identifier: add_identifier(
                     self.ctx,
                     AddIdentifierInput(
                         subject_kind="person",
@@ -334,45 +385,41 @@ class MCPImporterWriter:
                         confidence=confidence,
                         **identifier.model_dump(),
                     ),
-                )
-            except ToolError as exc:
-                if exc.code == DUPLICATE_RECORD:
-                    continue  # already present — idempotent, not an error
-                result.stats.skipped += 1
-                result.errors.append(
-                    f"{record.source_record_id}: skipped identifier:{identifier.namespace}: {exc}"
-                )
+                ),
+            )
         if record.tags:
             await self._try_child(
                 result,
                 record,
                 "tags",
-                tag_person(
+                lambda: tag_person(
                     self.ctx,
                     TagPersonInput(person_id=person_id, tags=record.tags, confidence=confidence),
                 ),
             )
-        for employment in record.employments:
-            try:
-                org_id = await self._ensure_org(employment.company)
-                await set_employment(
-                    self.ctx,
-                    SetEmploymentInput(
-                        person_id=person_id,
-                        org_id=org_id,
-                        role_type="employee",
-                        title=employment.title,
-                        department=employment.department,
-                        started_at=_date(employment.started_at),
-                        is_primary=employment.is_primary,
-                        confidence=confidence,
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001 - skip a bad employer, keep the contact.
-                result.stats.skipped += 1
-                result.errors.append(
-                    f"{record.source_record_id}: skipped employment:{employment.company}: {exc}"
-                )
+        for index, employment in enumerate(record.employments):
+            await self._try_child(
+                result,
+                record,
+                f"employments[{index}]",
+                lambda employment=employment: self._write_employment(person_id, employment),
+            )
+
+    async def _write_employment(self, person_id: uuid.UUID, employment: ImportEmployment) -> None:
+        org_id = await self._ensure_org(employment.company)
+        await set_employment(
+            self.ctx,
+            SetEmploymentInput(
+                person_id=person_id,
+                org_id=org_id,
+                role_type="employee",
+                title=employment.title,
+                department=employment.department,
+                started_at=_date(employment.started_at),
+                is_primary=employment.is_primary,
+                confidence=self.provenance.confidence(),
+            ),
+        )
 
     async def _ensure_org(self, name: str) -> uuid.UUID:
         existing = await self.ctx.db.scalar(
@@ -424,8 +471,12 @@ class MCPImporterWriter:
         record: CanonicalImportRecord,
         source_id: uuid.UUID,
         event_id: uuid.UUID | None,
+        *,
+        skipped_fields: set[str],
     ) -> None:
         for path, value in _facts(record):
+            if any(path == field or path.startswith(field + ".") for field in skipped_fields):
+                continue
             await record_fact(
                 self.ctx,
                 RecordFactInput(

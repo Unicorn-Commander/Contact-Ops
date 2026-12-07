@@ -330,6 +330,7 @@ async def _run_import_job(
                 "merged": result.stats.merged,
                 "candidates": result.stats.candidates_logged,
                 "errors": result.stats.errors,
+                "skipped": result.stats.skipped,
             }
             await db.execute(
                 import_jobs_table.update()
