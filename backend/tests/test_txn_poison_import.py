@@ -518,3 +518,92 @@ async def test_import_job_exposes_pending_audit(committed_db, monkeypatch):
         )
     assert status.stats["created"] == 1 and status.stats["errors"] == 0
     assert status.error_log == [f"{item.source_record_id}: AUDIT_PENDING"]
+
+
+async def test_completed_job_does_not_commit_audit_again(committed_db, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+
+    from contact_ops.core import database
+    from contact_ops.importers.job_runner import create_import_job
+    from contact_ops.mcp.tools import imports
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    ctx = context(db, tid)
+    handle = await create_import_job(ctx, source="google_csv", source_uri="https://example.com")
+    await db.commit()
+    audit_commits = []
+
+    @asynccontextmanager
+    async def app_session():
+        yield db
+
+    @asynccontextmanager
+    async def audit_session():
+        async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+            commit = audit.commit
+
+            async def commit_with_deferred_fault():
+                audit_commits.append(True)
+                if len(audit_commits) == 2:
+                    # Only the redundant final commit fails; the writer's audit
+                    # and contact have already committed in separate sessions.
+                    await audit.execute(
+                        text(
+                            "CREATE TEMP TABLE final_audit_guard "
+                            "(value int UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+                        )
+                    )
+                    await audit.execute(text("INSERT INTO final_audit_guard VALUES (1), (1)"))
+                    with pytest.raises(IntegrityError) as caught:
+                        await commit()
+                    assert caught.value.orig.sqlstate == "23505"
+                    raise caught.value
+                await commit()
+
+            monkeypatch.setattr(audit, "commit", commit_with_deferred_fault)
+            yield audit
+
+    async def no_facts(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(database, "async_session_maker", app_session)
+    monkeypatch.setattr(database, "audit_session_maker", audit_session)
+    monkeypatch.setattr(MCPImporterWriter, "_record_person_facts", no_facts)
+    item = CanonicalImportRecord(source_record_id=uuid.uuid4().hex, display_name="Fictional Job")
+    await imports._run_import_job(
+        req=imports.ImportContactsInput(
+            source="google_csv", file_uri="fictional.csv", tenant_id=tid, dry_run=False
+        ),
+        importer=SimpleNamespace(source_uri="https://example.com"),
+        records=[item],
+        job_id=handle.job_id,
+        user_id=ctx.user_id,
+        actor_chain=ctx.actor_chain,
+        human_authority=ctx.human_authority,
+        request_id=ctx.request_id,
+        claims=ctx.claims,
+    )
+    async with AsyncSession(db.bind) as reader:
+        status = await imports.get_import_job_status(
+            context(reader, tid), imports.ImportJobStatusInput(job_id=handle.job_id)
+        )
+    assert (
+        await read_scalar(
+            db, "SELECT count(*) FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
+        )
+        == 1
+    )
+    assert (
+        await read_scalar(db, "SELECT count(*) FROM action_event WHERE tenant_id=:t", t=tid)
+        == 1
+    )
+    assert status.status == "completed"
+    assert status.stats == {"created": 1, "merged": 0, "candidates": 0, "errors": 0, "skipped": 0}
+    assert status.progress == 1 and status.completed_at is not None
+    # All audits landed: neither AUDIT_PENDING nor raw SQL exception text belongs here.
+    assert status.error_log == []
+    assert len(audit_commits) == 1
