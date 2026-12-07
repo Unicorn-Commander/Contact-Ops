@@ -250,3 +250,271 @@ async def test_import_job_persists_skips_for_mcp_callers(committed_db, monkeypat
     assert status.stats["created"] == 1 and status.stats["errors"] == 0
     assert status.stats["skipped"] == 1
     assert status.error_log == [f"{item.source_record_id}: skipped emails[0]: CHILD_WRITE_FAILED"]
+
+
+async def test_audit_commit_failure_reports_created_and_retries(committed_db, monkeypatch):
+    db = committed_db
+    tid = await seed_tenant(db)
+    async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+        # Fail only the audit COMMIT, after its inserts and the app COMMIT succeed.
+        await audit.execute(
+            text(
+                "CREATE TEMP TABLE audit_commit_guard "
+                "(value int UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+            )
+        )
+        await audit.execute(text("INSERT INTO audit_commit_guard VALUES (1), (1)"))
+        writer = MCPImporterWriter(
+            ctx=context(db, tid, audit),
+            dry_run=False,
+            provenance=ProvenanceContext("google_csv", "https://example.com"),
+        )
+
+        async def no_facts(*args, **kwargs):
+            pass
+
+        monkeypatch.setattr(writer, "_record_person_facts", no_facts)
+        item = record().model_copy(update={"employments": [], "identifiers": [], "addresses": []})
+        result = await writer.write_records([item])
+        assert result.stats.created == 1 and result.stats.errors == 0
+        pid = await read_scalar(
+            db, "SELECT id FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
+        )
+        assert pid is not None
+        assert result.audit_pending == [
+            {
+                "source_record_id": item.source_record_id,
+                "person_id": str(pid),
+                "reason_code": "AUDIT_PENDING",
+            }
+        ]
+        assert result.errors == [f"{item.source_record_id}: AUDIT_PENDING"]
+        assert (
+            await read_scalar(db, "SELECT count(*) FROM action_event WHERE tenant_id=:t", t=tid)
+            == 0
+        )
+        assert (
+            await read_scalar(
+                db,
+                "SELECT count(*) FROM event_outbox WHERE tenant_id=:t AND channel='import.audit'",
+                t=tid,
+            )
+            == 3
+        )
+        await db.rollback()
+
+    # A fresh process/session can drain the durable app outbox into the audit store.
+    from contact_ops.importers.audit_outbox import drain_audit_outbox
+
+    async with AsyncSession(db.bind) as retry_db, AsyncSession(db.bind) as retry_audit:
+        assert await drain_audit_outbox(retry_db, retry_audit, tid) == 3
+        assert await drain_audit_outbox(retry_db, retry_audit, tid) == 0
+    assert await read_scalar(db, "SELECT count(*) FROM action_event WHERE tenant_id=:t", t=tid) == 3
+    assert (
+        await read_scalar(
+            db,
+            "SELECT count(*) FROM event_outbox WHERE tenant_id=:t AND channel='import.audit'",
+            t=tid,
+        )
+        == 0
+    )
+
+
+async def test_parent_error_uses_reason_code(committed_db):
+    db = committed_db
+    tid = await seed_tenant(db)
+    writer = MCPImporterWriter(
+        ctx=context(db, tid),
+        dry_run=False,
+        provenance=ProvenanceContext("google_csv", "https://example.com"),
+    )
+    item = record()
+    with fail_sql(db.bind, "INSERT INTO persons"):
+        result = await writer.write_records([item])
+    assert result.stats.created == 0 and result.stats.errors == 1
+    assert result.errors == [f"{item.source_record_id}: ROW_WRITE_FAILED"]
+
+
+async def test_audit_retry_after_lost_ack_is_idempotent(committed_db, monkeypatch):
+    from contact_ops.importers.audit_outbox import drain_audit_outbox
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+        writer = MCPImporterWriter(
+            ctx=context(db, tid, audit),
+            dry_run=False,
+            provenance=ProvenanceContext("google_csv", "https://example.com"),
+        )
+        item = CanonicalImportRecord(
+            source_record_id=uuid.uuid4().hex, display_name="Fictional Retry"
+        )
+
+        async def no_facts(*args, **kwargs):
+            pass
+
+        monkeypatch.setattr(writer, "_record_person_facts", no_facts)
+        result = await writer.write_records([item])
+        assert result.stats.created == 1 and result.audit_pending == []
+        await db.rollback()
+        # The audit has committed, but acknowledging the outbox fails in real SQL.
+        with fail_sql(db.bind, "DELETE FROM event_outbox"):
+            with pytest.raises(Exception, match="division by zero"):
+                await drain_audit_outbox(db, audit, tid)
+        assert (
+            await read_scalar(
+                db,
+                "SELECT count(*) FROM event_outbox WHERE tenant_id=:t AND channel='import.audit'",
+                t=tid,
+            )
+            == 1
+        )
+        assert await drain_audit_outbox(db, audit, tid) == 1
+    assert await read_scalar(db, "SELECT count(*) FROM action_event WHERE tenant_id=:t", t=tid) == 1
+
+
+async def test_pending_audit_is_redacted_before_erasure_and_retry(committed_db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from contact_ops.importers.audit_outbox import drain_audit_outbox
+    from contact_ops.services import compliance_erasure
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+        await audit.execute(
+            text(
+                "CREATE TEMP TABLE audit_commit_guard "
+                "(value int UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+            )
+        )
+        await audit.execute(text("INSERT INTO audit_commit_guard VALUES (1), (1)"))
+        writer = MCPImporterWriter(
+            ctx=context(db, tid, audit),
+            dry_run=False,
+            provenance=ProvenanceContext("google_csv", "https://example.com"),
+        )
+
+        async def no_facts(*args, **kwargs):
+            pass
+
+        monkeypatch.setattr(writer, "_record_person_facts", no_facts)
+        item = CanonicalImportRecord(
+            source_record_id=uuid.uuid4().hex,
+            display_name="Fictional Erased",
+            emails=[{"address": "REMOVED"}],
+        )
+        result = await writer.write_records([item])
+        pid = result.audit_pending[0]["person_id"]
+        monkeypatch.setattr(
+            compliance_erasure, "_purge_external_best_effort", AsyncMock(return_value={})
+        )
+        await compliance_erasure.purge_person(db, str(tid), pid)
+        await db.commit()
+        assert await drain_audit_outbox(db, audit, tid) == 2
+    events = await read_scalar(
+        db, "SELECT jsonb_agg(payload)::text FROM action_event WHERE tenant_id=:t", t=tid
+    )
+    assert "REMOVED" not in events
+    assert "Fictional Erased" not in events
+
+
+async def test_audit_retry_task_is_scheduled_and_delivers(committed_db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from contact_ops.agents import import_audit_drain
+    from contact_ops.agents.runtime import make_celery_app
+    from contact_ops.core.config import get_settings
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+        writer = MCPImporterWriter(
+            ctx=context(db, tid, audit),
+            dry_run=False,
+            provenance=ProvenanceContext("google_csv", "https://example.com"),
+        )
+
+        async def no_facts(*args, **kwargs):
+            pass
+
+        monkeypatch.setattr(writer, "_record_person_facts", no_facts)
+        result = await writer.write_records(
+            [
+                CanonicalImportRecord(
+                    source_record_id=uuid.uuid4().hex, display_name="Fictional Beat"
+                )
+            ]
+        )
+        assert result.stats.created == 1
+        await db.rollback()
+    monkeypatch.setattr(
+        import_audit_drain, "_enumerate_tenant_ids", AsyncMock(return_value=[str(tid)])
+    )
+    cfg = get_settings().model_copy(
+        update={
+            "DATABASE_URL": db.bind.url.render_as_string(hide_password=False),
+            "AUDIT_DATABASE_URL": db.bind.url.render_as_string(hide_password=False),
+        }
+    )
+    assert await import_audit_drain.drain_all_tenants(cfg) == {"delivered": 1}
+    app = make_celery_app()
+    assert app.conf.beat_schedule["import-audit-drain"]["task"] in app.tasks
+
+
+async def test_import_job_exposes_pending_audit(committed_db, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from contact_ops.core import database
+    from contact_ops.importers.job_runner import create_import_job
+    from contact_ops.mcp.tools import imports
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    ctx = context(db, tid)
+    handle = await create_import_job(ctx, source="google_csv", source_uri="https://example.com")
+    await db.commit()
+
+    @asynccontextmanager
+    async def app_session():
+        yield db
+
+    @asynccontextmanager
+    async def audit_session():
+        async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+            await audit.execute(
+                text(
+                    "CREATE TEMP TABLE audit_commit_guard "
+                    "(value int UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+                )
+            )
+            await audit.execute(text("INSERT INTO audit_commit_guard VALUES (1), (1)"))
+            yield audit
+
+    async def no_facts(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(database, "async_session_maker", app_session)
+    monkeypatch.setattr(database, "audit_session_maker", audit_session)
+    monkeypatch.setattr(MCPImporterWriter, "_record_person_facts", no_facts)
+    item = CanonicalImportRecord(source_record_id=uuid.uuid4().hex, display_name="Fictional Job")
+    await imports._run_import_job(
+        req=imports.ImportContactsInput(
+            source="google_csv", file_uri="fictional.csv", tenant_id=tid, dry_run=False
+        ),
+        importer=SimpleNamespace(source_uri="https://example.com"),
+        records=[item],
+        job_id=handle.job_id,
+        user_id=ctx.user_id,
+        actor_chain=ctx.actor_chain,
+        human_authority=ctx.human_authority,
+        request_id=ctx.request_id,
+        claims=ctx.claims,
+    )
+    async with AsyncSession(db.bind) as reader:
+        status = await imports.get_import_job_status(
+            context(reader, tid), imports.ImportJobStatusInput(job_id=handle.job_id)
+        )
+    assert status.stats["created"] == 1 and status.stats["errors"] == 0
+    assert status.error_log == [f"{item.source_record_id}: AUDIT_PENDING"]

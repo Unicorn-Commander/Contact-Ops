@@ -269,6 +269,29 @@ async def anonymize_subject_action_events(
     """
     pseudonym = _pseudonym(person_id)
 
+    # Lock pending import audit copies before reading the ledger. A concurrent
+    # drainer holds these locks through its audit commit, so erasure sees either
+    # the pending copy or the delivered event and cannot miss both.
+    pending = (
+        await db.execute(
+            text(
+                "SELECT id, payload FROM event_outbox "
+                "WHERE channel='import.audit' AND tenant_id=:tid "
+                "AND (payload->>'aggregate_id'=:pid "
+                "OR (payload->'affected_ids') @> CAST(:affected AS jsonb)) "
+                "ORDER BY id FOR UPDATE"
+            ),
+            {"tid": tenant_id, "pid": str(person_id), "affected": json.dumps([str(person_id)])},
+        )
+    ).all()
+    for outbox_id, event in pending:
+        event["actor"] = _redact_json(event["actor"], pseudonym)
+        event["payload"] = _redact_json(event["payload"], pseudonym)
+        await db.execute(
+            text("UPDATE event_outbox SET payload=CAST(:payload AS jsonb) WHERE id=:id"),
+            {"id": outbox_id, "payload": json.dumps(event)},
+        )
+
     rows = (
         await db.execute(
             text(
@@ -410,7 +433,7 @@ async def purge_person(
     # (4) Count CASCADE children BEFORE deleting the person row.
     for table, fk_col in _CASCADE_CHILD_TABLES:
         cnt = await db.scalar(
-            text(f"SELECT count(*) FROM {table} WHERE {fk_col} = :pid"),
+            text(f"SELECT count(*) FROM {table} WHERE {fk_col} = :pid"),  # noqa: S608 - constants
             {"pid": person_id},
         )
         cascade_summary[table] = int(cnt or 0)

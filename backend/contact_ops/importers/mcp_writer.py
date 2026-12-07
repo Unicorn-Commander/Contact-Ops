@@ -5,12 +5,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
 import sqlalchemy as sa
+import structlog
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
@@ -43,6 +44,8 @@ from contact_ops.mcp.tools.phones import AddPhoneInput, add_phone
 from contact_ops.mcp.tools.tags import TagPersonInput, tag_person
 from contact_ops.models import Organization
 from contact_ops.services.contact_category import tag_marks_sourced_prospect
+
+logger = structlog.get_logger(__name__)
 
 metadata = sa.MetaData()
 
@@ -122,6 +125,7 @@ class WriteResult:
     dry_run_items: list[DryRunItem] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     skipped_fields: list[dict[str, str]] = field(default_factory=list)
+    audit_pending: list[dict[str, str]] = field(default_factory=list)
 
 
 class MCPImporterWriter:
@@ -133,7 +137,7 @@ class MCPImporterWriter:
         dry_run: bool = True,
         dedup_threshold: float = 0.85,
     ) -> None:
-        self.ctx = ctx
+        self.ctx = replace(ctx, durable_import_audit=not dry_run)
         self.provenance = provenance
         self.dry_run = dry_run
         self.dedup_threshold = dedup_threshold
@@ -156,28 +160,45 @@ class MCPImporterWriter:
                 if not self.dry_run:
                     await _rebind()
                 row_result = WriteResult()
-                await self._write_one(record, row_result)
+                person_id = await self._write_one(record, row_result)
                 if not self.dry_run:
-                    # Commit per record so one bad row can't abort the whole batch's
-                    # shared (db + audit) transaction and roll back the good rows.
+                    # The durable audit outbox commits with the contact.
                     await self.ctx.db.commit()
-                    await self.ctx.audit_db.commit()
-                # Publish success only after this record has committed.
-                for stat in fields(ImportStats):
-                    setattr(
-                        result.stats,
-                        stat.name,
-                        getattr(result.stats, stat.name) + getattr(row_result.stats, stat.name),
-                    )
-                result.errors.extend(row_result.errors)
-                result.skipped_fields.extend(row_result.skipped_fields)
-                result.dry_run_items.extend(row_result.dry_run_items)
-            except Exception as exc:  # noqa: BLE001 - import should continue and report row-level failures.
+            except Exception:  # noqa: BLE001 - import should report row-level failures.
                 if not self.dry_run:
                     await self.ctx.db.rollback()
                     await self.ctx.audit_db.rollback()
                 result.stats.errors += 1
-                result.errors.append(f"{record.source_record_id}: {exc}")
+                logger.exception("import_row_failed", source_record_id=record.source_record_id)
+                result.errors.append(f"{record.source_record_id}: ROW_WRITE_FAILED")
+                continue
+
+            # App success is irreversible here. Audit failure cannot turn it
+            # into a row failure; the outbox retries on the next beat tick.
+            if not self.dry_run and self.ctx.audit_db is not self.ctx.db:
+                try:
+                    await self.ctx.audit_db.commit()
+                except Exception:  # noqa: BLE001 - app commit is already durable.
+                    logger.critical("import_audit_pending", person_id=str(person_id), exc_info=True)
+                    await self.ctx.audit_db.rollback()
+                    row_result.audit_pending.append(
+                        {
+                            "source_record_id": record.source_record_id,
+                            "person_id": str(person_id),
+                            "reason_code": "AUDIT_PENDING",
+                        }
+                    )
+                    row_result.errors.append(f"{record.source_record_id}: AUDIT_PENDING")
+            for stat in fields(ImportStats):
+                setattr(
+                    result.stats,
+                    stat.name,
+                    getattr(result.stats, stat.name) + getattr(row_result.stats, stat.name),
+                )
+            result.audit_pending.extend(row_result.audit_pending)
+            result.errors.extend(row_result.errors)
+            result.skipped_fields.extend(row_result.skipped_fields)
+            result.dry_run_items.extend(row_result.dry_run_items)
         if not self.dry_run:
             await _rebind()
         return result
@@ -218,7 +239,9 @@ class MCPImporterWriter:
             )
             result.errors.append(f"{record.source_record_id}: skipped {label}: {reason}")
 
-    async def _write_one(self, record: CanonicalImportRecord, result: WriteResult) -> None:
+    async def _write_one(
+        self, record: CanonicalImportRecord, result: WriteResult
+    ) -> uuid.UUID | None:
         identifiers = record.stable_identifiers()
         if self.dry_run:
             result.dry_run_items.append(
@@ -288,6 +311,8 @@ class MCPImporterWriter:
             result.errors.append(
                 f"{record.source_record_id}: skipped facts/provenance: PROVENANCE_WRITE_FAILED"
             )
+
+        return person_id
 
     def _create_input(self, record: CanonicalImportRecord) -> CreatePersonInput:
         return CreatePersonInput(

@@ -80,4 +80,8 @@ async def emit_action_event(
     ctx.audit_db.add(event)
     await ctx.audit_db.flush()
     await ctx.audit_db.execute(text("SELECT 1"))
+    if ctx.durable_import_audit and ctx.db is not ctx.audit_db:
+        from contact_ops.importers.audit_outbox import stage_audit_event
+
+        await stage_audit_event(ctx.db, ctx.audit_db, ctx.tenant_id, event.event_id)
     return event.event_id
