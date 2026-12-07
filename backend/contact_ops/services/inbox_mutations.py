@@ -29,8 +29,6 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-logger = structlog.get_logger(__name__)
-
 from contact_ops.schemas.inbox import (
     BulkSkipReason,
     RejectMode,
@@ -41,6 +39,8 @@ from contact_ops.services.downstream_apply import (
 )
 from contact_ops.services.inbox_query import get_proposal_for_decision
 from contact_ops.services.suppression_rules import create_suppression_rule
+
+logger = structlog.get_logger(__name__)
 
 # B4: server undo window = 30s. Longer than client's 4s to absorb network.
 UNDO_WINDOW = timedelta(seconds=30)
@@ -246,8 +246,9 @@ async def approve_proposal(
             "proposal already decided",
         )
 
+    graph_synced = None
     if row["event_type"] == "person.create":
-        await _apply_person_create_proposal(
+        graph_synced = await _apply_person_create_proposal(
             db=app_db or db,
             tenant_id=tenant_id,
             proposal_id=proposal_id,
@@ -300,6 +301,7 @@ async def approve_proposal(
         "applied": True,
         "action_event_id": proposal_id,
         "inbox_decision_id": decision_id,
+        "graph_synced": graph_synced,
     }
 
 
@@ -309,7 +311,7 @@ async def _apply_person_create_proposal(
     tenant_id: uuid.UUID,
     proposal_id: uuid.UUID,
     graph_client: Any = None,
-) -> None:
+) -> bool | None:
     row = await db.execute(
         text(
             """
@@ -401,7 +403,7 @@ async def _apply_person_create_proposal(
     # path wrote Postgres only — the FalkorDB node was never created, so approved
     # people were invisible in the graph view. Sync it now (best-effort). A
     # caller (bulk_approve) may pass a shared client to avoid per-contact setup.
-    await _sync_person_to_graph(db, tenant_id, person_id, payload, client=graph_client)
+    return await _sync_person_to_graph(db, tenant_id, person_id, payload, client=graph_client)
 
 
 async def _sync_person_to_graph(
@@ -411,7 +413,7 @@ async def _sync_person_to_graph(
     payload: dict[str, Any],
     *,
     client: Any = None,
-) -> None:
+) -> bool:
     """Best-effort upsert of an approved contact into the tenant's FalkorDB graph
     so it shows up in the relationship view immediately. Postgres is the source of
     truth; a graph-sync failure must NEVER fail the approval. This mirrors the
@@ -423,63 +425,68 @@ async def _sync_person_to_graph(
     client + one bootstrap instead of 100. When ``client`` is None we own a
     fresh client (and bootstrap it); a shared client is bootstrapped once by
     the caller, so we skip the 6 redundant CREATE INDEX round-trips here."""
+    # Required pending SQL must fail the approval, not the advisory sync.
+    await db.flush()
     try:
-        from contact_ops.agents.graph_sync.cypher_writes import build_write
-        from contact_ops.agents.graph_sync.falkordb_client import (
-            FalkorDBGraphClient,
-            TenantGraph,
-            graph_name_for_slug,
-        )
-        from contact_ops.models import Tenant
+        async with db.begin_nested():
+            from contact_ops.agents.graph_sync.cypher_writes import build_write
+            from contact_ops.agents.graph_sync.falkordb_client import (
+                FalkorDBGraphClient,
+                TenantGraph,
+                graph_name_for_slug,
+            )
+            from contact_ops.models import Tenant
 
-        tenant = await db.get(Tenant, tenant_id)
-        if tenant is None:
-            return
-        graph_name = tenant.graph_name or graph_name_for_slug(tenant.slug)
-        tg = TenantGraph(
-            tenant_id=tenant_id, graph_name=graph_name, graph_mode=tenant.graph_mode
-        )
-        # Pull the just-inserted primary email/phone for the node props (same
-        # shape graph_backfill.py writes), so the node matches the rest of the graph.
-        primary_email = await db.scalar(
-            text(
-                "SELECT address FROM emails WHERE person_id = CAST(:p AS uuid) "
-                "ORDER BY is_primary DESC, created_at LIMIT 1"
-            ),
-            {"p": str(person_id)},
-        )
-        primary_phone = await db.scalar(
-            text(
-                "SELECT e164 FROM phones WHERE person_id = CAST(:p AS uuid) "
-                "ORDER BY is_primary DESC, created_at LIMIT 1"
-            ),
-            {"p": str(person_id)},
-        )
-        node = {
-            "id": str(person_id),
-            "tenant_id": str(tenant_id),
-            "display_name": str(payload.get("display_name") or "Unnamed Contact"),
-            "given_name": payload.get("given_name"),
-            "family_name": payload.get("family_name"),
-            "primary_email": primary_email,
-            "primary_phone": primary_phone,
-            "linkedin_url": None,
-            "updated_at": datetime.now(UTC).isoformat(),
-            "confidence": 1.0,
-            "provenance_event_id": None,
-        }
-        own_client = client is None
-        gc = client if client is not None else FalkorDBGraphClient()
-        try:
-            if own_client:
-                await gc.bootstrap_graph(tg)
-            w = build_write("person", "upsert", node)
-            await gc.query(tg, w.cypher, w.params)
-        finally:
-            if own_client:
-                await gc.close()
+            tenant = await db.get(Tenant, tenant_id)
+            if tenant is None:
+                return False
+            graph_name = tenant.graph_name or graph_name_for_slug(tenant.slug)
+            tg = TenantGraph(
+                tenant_id=tenant_id, graph_name=graph_name, graph_mode=tenant.graph_mode
+            )
+            # Pull the just-inserted primary email/phone for the node props (same
+            # shape graph_backfill.py writes), so the node matches the rest of the graph.
+            primary_email = await db.scalar(
+                text(
+                    "SELECT address FROM emails WHERE person_id = CAST(:p AS uuid) "
+                    "ORDER BY is_primary DESC, created_at LIMIT 1"
+                ),
+                {"p": str(person_id)},
+            )
+            primary_phone = await db.scalar(
+                text(
+                    "SELECT e164 FROM phones WHERE person_id = CAST(:p AS uuid) "
+                    "ORDER BY is_primary DESC, created_at LIMIT 1"
+                ),
+                {"p": str(person_id)},
+            )
+            node = {
+                "id": str(person_id),
+                "tenant_id": str(tenant_id),
+                "display_name": str(payload.get("display_name") or "Unnamed Contact"),
+                "given_name": payload.get("given_name"),
+                "family_name": payload.get("family_name"),
+                "primary_email": primary_email,
+                "primary_phone": primary_phone,
+                "linkedin_url": None,
+                "updated_at": datetime.now(UTC).isoformat(),
+                "confidence": 1.0,
+                "provenance_event_id": None,
+            }
+            own_client = client is None
+            gc = client if client is not None else FalkorDBGraphClient()
+            try:
+                if own_client:
+                    await gc.bootstrap_graph(tg)
+                w = build_write("person", "upsert", node)
+                await gc.query(tg, w.cypher, w.params)
+            finally:
+                if own_client:
+                    await gc.close()
+        return True
     except Exception:  # noqa: BLE001 — graph sync is advisory; never fail approval
         logger.warning("approval_graph_sync_failed", person_id=str(person_id), exc_info=True)
+        return False
 
 
 def _payload_after(payload: Any, decision_payload: Any) -> dict[str, Any]:
@@ -890,6 +897,24 @@ async def revert_auto_applied(
 # ---- bulk ----
 
 
+class _BulkGraphClient:
+    """Create the shared client inside the advisory sync's exception boundary."""
+
+    def __init__(self) -> None:
+        self.client: Any = None
+
+    async def query(self, *args: Any, **kwargs: Any) -> Any:
+        if self.client is None:
+            from contact_ops.agents.graph_sync.falkordb_client import FalkorDBGraphClient
+
+            self.client = FalkorDBGraphClient()
+        return await self.client.query(*args, **kwargs)
+
+    async def close(self) -> None:
+        if self.client is not None:
+            await self.client.close()
+
+
 async def bulk_approve(
     *,
     db: AsyncSession,
@@ -903,6 +928,7 @@ async def bulk_approve(
 ) -> dict[str, Any]:
     """B6: best-effort. Apply what's eligible, skip + reason the rest."""
     applied = 0
+    graph_sync_failed: list[uuid.UUID] = []
     skipped: list[uuid.UUID] = []
     reasons: dict[str, BulkSkipReason] = {}
     decision_ids: list[uuid.UUID] = []
@@ -920,7 +946,8 @@ async def bulk_approve(
     # of one-per-contact (a 100-contact bulk-approve otherwise did ~100 client
     # setups and ~700 redundant CREATE INDEX round-trips). Created lazily — only
     # if the batch actually contains a person.create — and closed once in finally.
-    graph_client: Any = None
+    graph_client = _BulkGraphClient()
+    graph_proposals: list[uuid.UUID] = []
     try:
         for pid in proposal_ids:
             row = await get_proposal_for_decision(db=db, proposal_id=pid, tenant_id=tenant_id)
@@ -956,6 +983,7 @@ async def bulk_approve(
             # dedup.propose_merge (only one of the two blocks runs for a given
             # item), and a failure there is NOT swallowed -- it propagates and
             # rolls the whole batch transaction, exactly as before this change.
+            graph_synced = None
             try:
                 async with db.begin_nested():
                     claim = await db.execute(
@@ -987,13 +1015,7 @@ async def bulk_approve(
                     # Person -- the owner's main workflow for a large import was a
                     # silent no-op.
                     if row["event_type"] == "person.create":
-                        if graph_client is None:
-                            from contact_ops.agents.graph_sync.falkordb_client import (
-                                FalkorDBGraphClient,
-                            )
-
-                            graph_client = FalkorDBGraphClient()
-                        await _apply_person_create_proposal(
+                        graph_synced = await _apply_person_create_proposal(
                             db=db, tenant_id=tenant_id, proposal_id=pid,
                             graph_client=graph_client,
                         )
@@ -1044,6 +1066,11 @@ async def bulk_approve(
                 reasons[str(pid)] = "merge_failed"
                 continue
 
+            if graph_synced is not None:
+                graph_proposals.append(pid)
+            if graph_synced is False:
+                graph_sync_failed.append(pid)
+
             decision_id = await _write_inbox_decision(
                 db=db,
                 tenant_id=tenant_id,
@@ -1061,14 +1088,18 @@ async def bulk_approve(
             decision_ids.append(decision_id)
             applied += 1
     finally:
-        if graph_client is not None:
+        try:
             await graph_client.close()
+        except Exception:  # noqa: BLE001 - teardown is advisory too.
+            logger.warning("bulk_approval_graph_close_failed", exc_info=True)
+            graph_sync_failed = graph_proposals
 
     return {
         "applied": applied,
         "skipped": skipped,
         "reasons": reasons,
         "inbox_decision_ids": decision_ids,
+        "graph_sync_failed": graph_sync_failed,
     }
 
 

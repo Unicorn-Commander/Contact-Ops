@@ -330,6 +330,7 @@ async def _run_import_job(
                 "merged": result.stats.merged,
                 "candidates": result.stats.candidates_logged,
                 "errors": result.stats.errors,
+                "skipped": result.stats.skipped,
             }
             await db.execute(
                 import_jobs_table.update()
@@ -343,7 +344,9 @@ async def _run_import_job(
                 )
             )
             await db.commit()
-            await audit_db.commit()
+            # The writer already committed each record's audit or reported
+            # AUDIT_PENDING for durable outbox retry. No audit writes remain;
+            # a redundant commit must not turn this durable result into failure.
         except asyncio.CancelledError:
             await db.rollback()
             await audit_db.rollback()

@@ -179,6 +179,15 @@ def make_celery_app() -> Celery:
         },
     )
 
+    # Retry audit delivery independently of future imports, including after a crash.
+    app.conf.beat_schedule.setdefault(
+        "import-audit-drain",
+        {
+            "task": "contact_ops.agents.tasks.run_import_audit_drain",
+            "schedule": crontab(minute="*"),
+        },
+    )
+
     # Force-import infra tasks so the worker registers them at startup.
     # The import has the side-effect of binding the @shared_task to
     # this Celery app via Celery's task registry. agent_tasks is the
@@ -187,6 +196,7 @@ def make_celery_app() -> Celery:
     from contact_ops.agents import (
         agent_tasks,  # noqa: F401
         graph_sync_drain,  # noqa: F401
+        import_audit_drain,  # noqa: F401
         import_job_reaper,  # noqa: F401
         inbox_snooze_flipper,  # noqa: F401
         retention_sweep,  # noqa: F401

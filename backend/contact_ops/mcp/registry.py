@@ -21,6 +21,7 @@ class MCPContext:
     audit_db: AsyncSession
     request_id: str
     claims: dict[str, Any]
+    durable_import_audit: bool = False
 
 
 ToolHandler = Callable[[MCPContext, BaseModel], Awaitable[BaseModel]]

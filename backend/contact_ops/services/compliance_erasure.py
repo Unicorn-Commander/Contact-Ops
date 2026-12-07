@@ -269,6 +269,29 @@ async def anonymize_subject_action_events(
     """
     pseudonym = _pseudonym(person_id)
 
+    # Lock pending import audit copies before reading the ledger. A concurrent
+    # drainer holds these locks through its audit commit, so erasure sees either
+    # the pending copy or the delivered event and cannot miss both.
+    pending = (
+        await db.execute(
+            text(
+                "SELECT id, payload FROM event_outbox "
+                "WHERE channel='import.audit' AND tenant_id=:tid "
+                "AND (payload->>'aggregate_id'=:pid "
+                "OR (payload->'affected_ids') @> CAST(:affected AS jsonb)) "
+                "ORDER BY id FOR UPDATE"
+            ),
+            {"tid": tenant_id, "pid": str(person_id), "affected": json.dumps([str(person_id)])},
+        )
+    ).all()
+    for outbox_id, event in pending:
+        event["actor"] = _redact_json(event["actor"], pseudonym)
+        event["payload"] = _redact_json(event["payload"], pseudonym)
+        await db.execute(
+            text("UPDATE event_outbox SET payload=CAST(:payload AS jsonb) WHERE id=:id"),
+            {"id": outbox_id, "payload": json.dumps(event)},
+        )
+
     rows = (
         await db.execute(
             text(
@@ -410,7 +433,7 @@ async def purge_person(
     # (4) Count CASCADE children BEFORE deleting the person row.
     for table, fk_col in _CASCADE_CHILD_TABLES:
         cnt = await db.scalar(
-            text(f"SELECT count(*) FROM {table} WHERE {fk_col} = :pid"),
+            text(f"SELECT count(*) FROM {table} WHERE {fk_col} = :pid"),  # noqa: S608 - constants
             {"pid": person_id},
         )
         cascade_summary[table] = int(cnt or 0)
@@ -483,7 +506,8 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
     (which anonymizes each person's ledger events as it goes), then emits a
     tenant-scoped ``tenant.erase`` event documenting the sweep.
 
-    Returns ``{"tenant_id", "persons_purged", "ledger_anonymized", "errors": [...]}``.
+    Returns counts, failed person ids, and a COMPLETE or PARTIAL status.
+    The same outcome is persisted in the tenant.erase ledger payload.
     """
     person_ids = [
         str(row[0])
@@ -501,7 +525,10 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
 
     for pid in person_ids:
         try:
-            summary = await purge_person(db, tenant_id, pid)
+            # purge_person never commits; a failed purge restores all of this
+            # person's SQL cleanup while preserving successful people.
+            async with db.begin_nested():
+                summary = await purge_person(db, tenant_id, pid)
             persons_purged += 1
             ledger_anonymized += int(summary.get("ledger_anonymized", 0))
         except Exception as exc:  # noqa: BLE001 — one bad person must not abort the tenant sweep
@@ -511,7 +538,10 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
                 person_id=pid,
                 error=str(exc),
             )
-            errors.append({"person_id": pid, "error": str(exc)})
+            errors.append({"person_id": pid, "error": "PURGE_FAILED"})
+
+    outcome = "PARTIAL" if errors else "COMPLETE"
+    failed_person_ids = [error["person_id"] for error in errors]
 
     logger.info(
         "compliance.erase_tenant_account",
@@ -530,6 +560,8 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
         aggregate_type="tenant",
         scope={
             "phase": "tenant_erase",
+            "status": outcome,
+            "failed_person_ids": failed_person_ids,
             "persons_purged": persons_purged,
             "ledger_anonymized": ledger_anonymized,
             "errors": errors,
@@ -538,6 +570,8 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
 
     return {
         "tenant_id": str(tenant_id),
+        "status": outcome,
+        "failed_person_ids": failed_person_ids,
         "persons_purged": persons_purged,
         "ledger_anonymized": ledger_anonymized,
         "errors": errors,

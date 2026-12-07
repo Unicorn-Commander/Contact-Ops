@@ -1341,6 +1341,9 @@ class OffboardTenantInput(BaseModel):
 
 
 class OffboardTenantOutput(ToolOutput):
+    """PARTIAL preserves access for retry; applied means offboarding completed."""
+
+    failed_person_ids: list[uuid.UUID] = Field(default_factory=list)
     tenant_id: uuid.UUID
     slug: str
     persons_purged: int
@@ -1421,6 +1424,20 @@ async def offboard_tenant(
 
     # (1) Purge persons + anonymize the ledger in place (RLS-scoped to ctx tenant).
     erase = await compliance_erasure.erase_tenant_account(ctx.db, str(ctx.tenant_id))
+    if erase.get("status") == "PARTIAL":
+        # The erasure ledger already records the failed ids. Preserve access and
+        # omit the durable completion marker/cache so the same request can retry.
+        return OffboardTenantOutput(
+            tenant_id=tenant.id,
+            slug=slug,
+            persons_purged=erase["persons_purged"],
+            ledger_anonymized=erase["ledger_anonymized"],
+            memberships_revoked=0,
+            external={},
+            already_offboarded=False,
+            status="PARTIAL",
+            failed_person_ids=erase["failed_person_ids"],
+        )
 
     # (2) Revoke every active workspace membership (utm_tenant_scope RLS confines
     #     this to the current tenant regardless of the WHERE clause).
