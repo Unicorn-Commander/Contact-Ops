@@ -22,7 +22,11 @@ from contact_ops.mcp.errors import (
     ORG_NOT_FOUND,
     ToolError,
 )
-from contact_ops.mcp.rbac import require_role, require_scopes, require_tenant_access
+from contact_ops.mcp.rbac import (
+    require_role,
+    require_scopes,
+    require_tenant_role_or_platform,
+)
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, assert_person_readable, register
 from contact_ops.models import (
@@ -70,10 +74,8 @@ class SetVisibilityOutput(ToolOutput):
 async def set_visibility(
     ctx: MCPContext, req: SetVisibilityInput
 ) -> SetVisibilityOutput:
-    require_role(ctx, "STAFF")
     require_scopes(ctx, ["membership:write"])
-    # CNT59-R2-5: a body tenant_id other than the caller's needs ADMIN.
-    require_tenant_access(ctx, req.tenant_id)
+    require_tenant_role_or_platform(ctx, req.tenant_id, "STAFF")
 
     membership = await ctx.db.get(
         PersonTenantMembership, (req.person_id, req.tenant_id)

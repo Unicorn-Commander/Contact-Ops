@@ -143,9 +143,11 @@ def _append_effective_human_role(
 def _set_membership_role_only(claims: dict[str, Any], membership_role: str | None) -> None:
     """Make the membership role the token's ONLY tenant role (R2-4, org tenants).
 
-    Platform checks intentionally see this filtered realm projection on an org
-    tenant: a preserved realm ADMIN must not survive an Ops-Center demotion.
-    With no active membership no ladder role is left, which reads as CLIENT.
+    Platform checks intentionally see the original realm projection on an org
+    tenant: a preserved realm ADMIN must not survive an Ops-Center demotion, and
+    a membership ADMIN must not become platform ADMIN.  The effective role is
+    kept only in ``tenant_role``.  With no active membership no tenant role is
+    left, which reads as CLIENT.
     """
     realm_access = claims.get("realm_access")
     if not isinstance(realm_access, dict):
@@ -160,7 +162,6 @@ def _set_membership_role_only(claims: dict[str, Any], membership_role: str | Non
     roles = [role for role in roles if str(role).upper() not in _HUMAN_ROLE_LADDER]
     mapped = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(str(membership_role or "").lower())
     if mapped is not None:
-        roles.append(mapped)
         claims["tenant_role"] = mapped
     else:
         claims.pop("tenant_role", None)

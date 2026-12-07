@@ -99,30 +99,28 @@ async def test_update_tenant_settings_requires_admin() -> None:
             _ctx("STAFF", "tenant:write"),
             UpdateTenantSettingsInput(tenant_id=uuid.uuid4(), etag="x"),
         )
-    assert exc.value.code == INSUFFICIENT_ROLE
+    assert exc.value.code == TENANT_MISMATCH
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "handler, req",
+    "handler, req, expected_code",
     [
         (
             create_tenant,
             CreateTenantInput(
                 slug="new-workspace", display_name="New Workspace", owner_user_id=uuid.uuid4()
             ),
+            INSUFFICIENT_ROLE,
         ),
         (
             update_tenant_settings,
             UpdateTenantSettingsInput(tenant_id=uuid.uuid4(), etag="x"),
-        ),
-        (
-            grant_workspace_access,
-            GrantWorkspaceAccessInput(user_uc_uid="fictional-member", role="member"),
+            TENANT_MISMATCH,
         ),
     ],
 )
-async def test_tenant_admin_is_not_platform_admin(handler, req) -> None:
+async def test_tenant_admin_is_not_platform_admin(handler, req, expected_code) -> None:
     ctx = _ctx("CLIENT", "tenant:write membership:write")
     from contact_ops.middleware.jwt_validation import _append_effective_human_role
 
@@ -130,7 +128,32 @@ async def test_tenant_admin_is_not_platform_admin(handler, req) -> None:
     _append_effective_human_role(ctx.claims, "admin")
     with pytest.raises(ToolError) as exc:
         await handler(ctx, req)
-    assert exc.value.code == INSUFFICIENT_ROLE
+    assert exc.value.code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_tenant_admin_can_grant_access_in_own_workspace(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    ctx = _ctx("CLIENT", "tenant:write membership:write")
+    ctx.claims["tenant_role"] = "ADMIN"
+    ctx.db = cast(Any, SimpleNamespace(execute=AsyncMock(), flush=AsyncMock()))
+    monkeypatch.setattr(
+        "contact_ops.mcp.tools.tenancy._load_tenant",
+        AsyncMock(return_value=SimpleNamespace(hipaa_mode=False)),
+    )
+    monkeypatch.setattr(
+        "contact_ops.mcp.tools.tenancy.emit_action_event",
+        AsyncMock(return_value=None),
+    )
+
+    out = await grant_workspace_access(
+        ctx, GrantWorkspaceAccessInput(user_uc_uid="fictional-member", role="member")
+    )
+
+    assert out.status == "applied"
+    assert out.tenant_id == ctx.tenant_id
 
 
 @pytest.mark.asyncio

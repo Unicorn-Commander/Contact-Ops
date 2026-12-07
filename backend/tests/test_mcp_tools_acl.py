@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 
-from contact_ops.mcp.errors import INSUFFICIENT_ROLE, ToolError
+from contact_ops.mcp.errors import INSUFFICIENT_ROLE, TENANT_MISMATCH, ToolError
 from contact_ops.mcp.registry import MCPContext, get_tool
 from contact_ops.mcp.tools import register_all_tools
 from contact_ops.mcp.tools.acl import (
@@ -94,7 +94,7 @@ async def test_set_visibility_requires_staff() -> None:
     )
     with pytest.raises(ToolError) as exc:
         await set_visibility(_ctx("CLIENT", "membership:write"), req)
-    assert exc.value.code == INSUFFICIENT_ROLE
+    assert exc.value.code == TENANT_MISMATCH
 
 
 @pytest.mark.asyncio

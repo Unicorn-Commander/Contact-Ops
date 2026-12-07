@@ -75,6 +75,22 @@ def require_platform_role(ctx: MCPContext, minimum: str) -> None:
         raise ToolError(INSUFFICIENT_ROLE, f"requires platform {minimum}", retryable=False)
 
 
+def require_tenant_role_or_platform(
+    ctx: MCPContext, target_tenant_id: uuid.UUID, own_minimum: str
+) -> None:
+    """Authorize a tenant action without treating membership as platform power.
+
+    An action on the caller's bound tenant uses the effective tenant role.  An
+    action on any other tenant is a platform operation and uses only the
+    original realm role.  The latter deliberately reuses
+    :func:`require_tenant_access`, including its stable TENANT_MISMATCH error.
+    """
+    if target_tenant_id == ctx.tenant_id:
+        require_role(ctx, own_minimum)
+    else:
+        require_tenant_access(ctx, target_tenant_id)
+
+
 def require_scopes(ctx: MCPContext, scopes: Iterable[str]) -> None:
     required = set(scopes)
     if not required:
@@ -143,4 +159,3 @@ def require_tenant_access(ctx: MCPContext, target_tenant_id: uuid.UUID) -> None:
             f"cross-tenant access to {target_tenant_id} requires ADMIN",
             retryable=False,
         )
-
