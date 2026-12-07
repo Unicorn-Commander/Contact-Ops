@@ -1519,20 +1519,21 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         role = str(brigade_claims.get("role") or _role_from_scopes(scopes)).upper()
         membership_cap = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(
             str(membership_role or "").lower()
+        ) or "CLIENT"
+        if role not in _HUMAN_ROLE_LADDER:
+            role = "CLIENT"
+        role = min(
+            (role, membership_cap),
+            key=lambda value: _HUMAN_ROLE_LADDER.get(value, 0),
         )
-        if membership_cap is not None:
-            if role not in _HUMAN_ROLE_LADDER:
-                role = "CLIENT"
-            role = min(
-                (role, membership_cap),
-                key=lambda value: _HUMAN_ROLE_LADDER.get(value, 0),
-            )
         # The suite contract authorizes ingestion with contacts:read /
         # contacts:write; CO's MCP tools gate on the internal person:read /
         # person:write. Map so a federated contacts:* token satisfies them.
         effective_scopes = {str(s) for s in scopes}
-        if membership_role == "viewer":
-            # A service token cannot exceed its current workspace membership.
+        if membership_role in (None, "viewer"):
+            # A service token cannot exceed its current workspace membership;
+            # with no active row, admission remains read-least when the legacy
+            # membership gate is disabled.
             effective_scopes &= {"contacts:read", "person:read", "organization:read", "tenant:read"}
             role = "CLIENT"
         if "contacts:read" in effective_scopes or "contacts:write" in effective_scopes:
@@ -1549,7 +1550,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             "aud": self.settings.BRIGADE_EXPECTED_AUDIENCE,
             "preferred_username": uc_uid,
             "scope": " ".join(sorted(effective_scopes)),
-            "realm_access": {"roles": [role]},
+            "tenant_role": role,
             "brigade_claims": brigade_claims,
         }
 

@@ -185,16 +185,17 @@ async def test_actual_brigade_middleware_caps_viewer_and_rejects_revoked(monkeyp
     if role is None and gate:
         assert result is None
     elif role is None:
-        assert "person:write" in result["scope"].split()
+        assert result["tenant_role"] == "CLIENT"
+        assert "person:write" not in result["scope"].split()
     elif role == "viewer":
-        assert result["realm_access"]["roles"] == ["CLIENT"]
+        assert result["tenant_role"] == "CLIENT"
         assert set(result["scope"].split()) == {"contacts:read", "person:read"}
         ctx = SimpleNamespace(claims=result)
         require_scopes(ctx, ["person:read"])
         with pytest.raises(ToolError):
             require_scopes(ctx, ["person:write"])
     else:
-        assert result["realm_access"]["roles"] == ["STAFF"]
+        assert result["tenant_role"] == "STAFF"
         assert set(result["scope"].split()) == {
             "contacts:read", "contacts:write", "person:read", "person:write", "tenant:write"
         }
