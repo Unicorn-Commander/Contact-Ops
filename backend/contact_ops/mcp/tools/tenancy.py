@@ -38,7 +38,6 @@ from contact_ops.mcp.errors import (
 from contact_ops.mcp.idempotency import check_or_register, store_result
 from contact_ops.mcp.rbac import (
     get_role,
-    get_platform_role,
     require_role,
     require_platform_role,
     require_scopes,
@@ -382,18 +381,7 @@ class GetTenantOutput(ToolOutput):
 async def get_tenant(ctx: MCPContext, req: GetTenantInput) -> GetTenantOutput:
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ["tenant:read"])
-    membership_role: str | None = None
-    if req.tenant_id != ctx.tenant_id:
-        membership = await ctx.db.execute(
-            text(
-                "SELECT role FROM user_tenant_membership "
-                "WHERE user_uc_uid = :u AND tenant_id = :t AND status = 'active'"
-            ),
-            {"u": str(ctx.user_id), "t": str(req.tenant_id)},
-        )
-        membership_role = membership.scalar_one_or_none()
-        if membership_role is None:
-            _require_target_tenant(ctx, req.tenant_id)
+    _require_target_tenant(ctx, req.tenant_id)
     tenant = await _load_tenant(ctx, req.tenant_id)
 
     person_count = await ctx.db.scalar(

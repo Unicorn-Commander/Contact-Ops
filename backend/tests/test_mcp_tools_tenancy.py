@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 
-from contact_ops.mcp.errors import INSUFFICIENT_ROLE, ToolError
+from contact_ops.mcp.errors import INSUFFICIENT_ROLE, TENANT_MISMATCH, ToolError
 from contact_ops.mcp.registry import MCPContext, get_tool
 from contact_ops.mcp.tools import register_all_tools
 from contact_ops.mcp.tools.tenancy import (
@@ -262,11 +262,9 @@ async def test_list_tenants_projects_non_home_membership_as_label_only() -> None
 
 
 @pytest.mark.asyncio
-async def test_get_membership_tenant_is_label_only_for_client() -> None:
+async def test_get_membership_tenant_is_refused_for_client() -> None:
     other_id = uuid.UUID("00000000-0000-0000-0000-000000000002")
     ctx = _ctx("CLIENT", "tenant:read")
-    ctx.db = cast(Any, _FakeTenantDb(_tenant(other_id, "other"), role="member"))
-    out = await get_tenant(ctx, GetTenantInput(tenant_id=other_id))
-    assert set(out.tenant) == {
-        "tenant_id", "slug", "display_name", "kind", "role", "is_membership"
-    }
+    with pytest.raises(ToolError) as exc:
+        await get_tenant(ctx, GetTenantInput(tenant_id=other_id))
+    assert exc.value.code == TENANT_MISMATCH

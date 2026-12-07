@@ -11,7 +11,9 @@ the JWT tenant whatever the body says. No DB, no network.
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -88,13 +90,18 @@ async def test_imports_other_tenant_non_admin_gets_tenant_mismatch() -> None:
 # ---- tenancy.py: get_tenant -------------------------------------------------
 
 
-async def test_tenancy_get_tenant_other_tenant_needs_admin() -> None:
+async def test_tenancy_get_tenant_other_tenant_needs_admin(monkeypatch) -> None:
     req = tenancy.GetTenantInput(tenant_id=OTHER)
     with pytest.raises(ToolError) as exc:
         await tenancy.get_tenant(_ctx("STAFF", "tenant:read", db=_NoMembership()), req)
     assert exc.value.code == TENANT_MISMATCH
-    with pytest.raises(AssertionError, match="gate passed"):
-        await tenancy.get_tenant(_ctx("ADMIN", "tenant:read"), req)
+    tenant = SimpleNamespace(id=OTHER)
+    monkeypatch.setattr(tenancy, "_load_tenant", AsyncMock(return_value=tenant))
+    monkeypatch.setattr(tenancy, "_tenant_summary", lambda _tenant: {"tenant_id": str(OTHER)})
+    db = SimpleNamespace(scalar=AsyncMock(side_effect=[3, 2]))
+    out = await tenancy.get_tenant(_ctx("ADMIN", "tenant:read", db=db), req)
+    assert out.tenant == {"tenant_id": str(OTHER)}
+    assert (out.person_count, out.organization_count) == (3, 2)
 
 
 # ---- agent_admin.py: get_agent_trust ----------------------------------------
