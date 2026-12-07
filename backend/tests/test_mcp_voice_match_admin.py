@@ -198,6 +198,19 @@ class TestVoiceMatchStatusRBAC:
             )
         assert exc.value.code == TENANT_MISMATCH
 
+    @pytest.mark.asyncio
+    async def test_tenant_role_cannot_grant_cross_tenant_status_access(self) -> None:
+        from contact_ops.mcp.tools.voice_match_admin import _handle_voice_match_status
+        from contact_ops.mcp.tools.voice_match_admin import VoiceMatchStatusInput
+
+        c = self._make_ctx("STAFF", tenant_id=uuid.uuid4())
+        c.claims["tenant_role"] = "ADMIN"
+        with pytest.raises(ToolError) as exc:
+            await _handle_voice_match_status(
+                c, VoiceMatchStatusInput(tenant_id=uuid.uuid4())
+            )
+        assert exc.value.code == TENANT_MISMATCH
+
 
 class TestRecordConsent:
     """record_consent creates a consent row and issues a token."""

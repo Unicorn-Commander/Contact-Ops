@@ -102,7 +102,7 @@ _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
 def _append_effective_human_role(
     claims: dict[str, Any], membership_role: str
 ) -> str | None:
-    """Append the higher human realm/membership role without lowering claims."""
+    """Store the effective workspace role without changing realm authority."""
     membership_realm_role = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(
         str(membership_role).lower()
     )
@@ -133,20 +133,21 @@ def _append_effective_human_role(
         (realm_role, membership_realm_role),
         key=_HUMAN_ROLE_LADDER.__getitem__,
     )
-    if effective_role not in known_realm_roles:
-        roles.append(effective_role)
-    realm_access["roles"] = roles
-    claims["realm_access"] = realm_access
+    # ``realm_access.roles`` is the original platform role claim. Tenant
+    # membership authority is intentionally separate so a workspace owner
+    # cannot satisfy platform-admin checks merely by being an ADMIN here.
+    claims["tenant_role"] = effective_role
     return effective_role
 
 
 def _set_membership_role_only(claims: dict[str, Any], membership_role: str | None) -> None:
     """Make the membership role the token's ONLY tenant role (R2-4, org tenants).
 
-    Every ladder role (ADMIN/MANAGER/STAFF/CLIENT) the realm put in
-    ``realm_access.roles`` is dropped and the membership's mapped role is the
-    one left; other realm roles (offline_access, default-roles-*) stay. With
-    no active membership no ladder role is left, which reads as CLIENT.
+    Platform checks intentionally see the original realm projection on an org
+    tenant: a preserved realm ADMIN must not survive an Ops-Center demotion, and
+    a membership ADMIN must not become platform ADMIN.  The effective role is
+    kept only in ``tenant_role``.  With no active membership no tenant role is
+    left, which reads as CLIENT.
     """
     realm_access = claims.get("realm_access")
     if not isinstance(realm_access, dict):
@@ -161,7 +162,9 @@ def _set_membership_role_only(claims: dict[str, Any], membership_role: str | Non
     roles = [role for role in roles if str(role).upper() not in _HUMAN_ROLE_LADDER]
     mapped = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(str(membership_role or "").lower())
     if mapped is not None:
-        roles.append(mapped)
+        claims["tenant_role"] = mapped
+    else:
+        claims.pop("tenant_role", None)
     realm_access["roles"] = roles
     claims["realm_access"] = realm_access
 
@@ -473,6 +476,9 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         if claims is None:
             logger.warning("jwt_invalid", error="Invalid audience")
             return None
+        # Tenant authority is derived below from the verified tenant and live
+        # membership. Never accept a caller-supplied effective-role claim.
+        claims.pop("tenant_role", None)
         # 3a. The org-lookup audience and client (GATE-201) are good for the
         # service read alone, which authenticates itself outside this
         # middleware. Here they are refused on every path, onboard included.
@@ -1512,12 +1518,23 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning("brigade_identity_lookup_failed", reason="scopes-not-list")
             return None
         role = str(brigade_claims.get("role") or _role_from_scopes(scopes)).upper()
+        membership_cap = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(
+            str(membership_role or "").lower()
+        ) or "CLIENT"
+        if role not in _HUMAN_ROLE_LADDER:
+            role = "CLIENT"
+        role = min(
+            (role, membership_cap),
+            key=lambda value: _HUMAN_ROLE_LADDER.get(value, 0),
+        )
         # The suite contract authorizes ingestion with contacts:read /
         # contacts:write; CO's MCP tools gate on the internal person:read /
         # person:write. Map so a federated contacts:* token satisfies them.
         effective_scopes = {str(s) for s in scopes}
-        if membership_role == "viewer":
-            # A service token cannot exceed its current workspace membership.
+        if membership_role in (None, "viewer"):
+            # A service token cannot exceed its current workspace membership;
+            # with no active row, admission remains read-least when the legacy
+            # membership gate is disabled.
             effective_scopes &= {"contacts:read", "person:read", "organization:read", "tenant:read"}
             role = "CLIENT"
         if "contacts:read" in effective_scopes or "contacts:write" in effective_scopes:
@@ -1534,7 +1551,7 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             "aud": self.settings.BRIGADE_EXPECTED_AUDIENCE,
             "preferred_username": uc_uid,
             "scope": " ".join(sorted(effective_scopes)),
-            "realm_access": {"roles": [role]},
+            "tenant_role": role,
             "brigade_claims": brigade_claims,
         }
 

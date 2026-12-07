@@ -27,7 +27,11 @@ from contact_ops.mcp.errors import (
     ToolError,
 )
 from contact_ops.mcp.registry import MCPContext, ToolDef, register_tool
-from contact_ops.mcp.rbac import require_role, require_scopes, require_tenant_access
+from contact_ops.mcp.rbac import (
+    require_role,
+    require_scopes,
+    require_tenant_role_or_platform,
+)
 from contact_ops.mcp.tools.common import ToolOutput, load_person, primary_email_for
 
 
@@ -88,7 +92,9 @@ async def _propose_merge(ctx: MCPContext, args: BaseModel) -> ProposeMergeOutput
         PersonRef(data.person_a_id, ctx.tenant_id),
         PersonRef(data.person_b_id, ctx.tenant_id),
     ):
-        raise ToolError(HIPAA_BLOCKED, "Cannot propose merge across HIPAA boundary", retryable=False)
+        raise ToolError(
+            HIPAA_BLOCKED, "Cannot propose merge across HIPAA boundary", retryable=False
+        )
 
     from contact_ops.agents.dedup.comparisons import (
         compare_email,
@@ -192,10 +198,7 @@ async def _dedup_status(ctx: MCPContext, args: BaseModel) -> DedupStatusOutput:
     data = DedupStatusInput.model_validate(args)
 
     resolved_tenant_id = data.tenant_id or ctx.tenant_id
-    # Shared cross-tenant rule (rbac.require_tenant_access): same-tenant is
-    # always allowed, any other tenant requires ADMIN.
-    if data.tenant_id is not None:
-        require_tenant_access(ctx, data.tenant_id)
+    require_tenant_role_or_platform(ctx, resolved_tenant_id, "CLIENT")
 
     last_run = await ctx.db.execute(
         text("""
@@ -264,7 +267,10 @@ def register_dedup_admin_tools() -> None:
 
     register_tool(ToolDef(
         name="propose_merge",
-        description="Propose a merge between two persons. Runs comparison scoring and builds an evidence pack.",
+        description=(
+            "Propose a merge between two persons. Runs comparison scoring and "
+            "builds an evidence pack."
+        ),
         input_model=ProposeMergeInput,
         output_model=ProposeMergeOutput,
         handler=_propose_merge,
@@ -276,7 +282,10 @@ def register_dedup_admin_tools() -> None:
 
     register_tool(ToolDef(
         name="dedup_status",
-        description="Get dedup agent status and statistics for the caller's tenant (or a specified tenant if ADMIN).",
+        description=(
+            "Get dedup agent status and statistics for the caller's tenant (or a "
+            "specified tenant if ADMIN)."
+        ),
         input_model=DedupStatusInput,
         output_model=DedupStatusOutput,
         handler=_dedup_status,

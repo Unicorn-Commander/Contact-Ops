@@ -131,7 +131,8 @@ async def test_non_owner_or_wrong_issuer_cannot_grant(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "role,gate", [("viewer", True), (None, True), ("viewer", False), (None, False)]
+    "role,gate",
+    [("viewer", True), ("member", True), (None, True), ("viewer", False), (None, False)],
 )
 async def test_actual_brigade_middleware_caps_viewer_and_rejects_revoked(monkeypatch, role, gate):
     from contact_ops.mcp.rbac import require_scopes
@@ -184,14 +185,20 @@ async def test_actual_brigade_middleware_caps_viewer_and_rejects_revoked(monkeyp
     if role is None and gate:
         assert result is None
     elif role is None:
-        assert "person:write" in result["scope"].split()
-    else:
-        assert result["realm_access"]["roles"] == ["CLIENT"]
+        assert result["tenant_role"] == "CLIENT"
+        assert "person:write" not in result["scope"].split()
+    elif role == "viewer":
+        assert result["tenant_role"] == "CLIENT"
         assert set(result["scope"].split()) == {"contacts:read", "person:read"}
         ctx = SimpleNamespace(claims=result)
         require_scopes(ctx, ["person:read"])
         with pytest.raises(ToolError):
             require_scopes(ctx, ["person:write"])
+    else:
+        assert result["tenant_role"] == "STAFF"
+        assert set(result["scope"].split()) == {
+            "contacts:read", "contacts:write", "person:read", "person:write", "tenant:write"
+        }
 
 
 @pytest.mark.asyncio
@@ -394,7 +401,7 @@ async def test_middleware_brigade_verify_runs_off_the_event_loop(monkeypatch):
     middleware = auth.JWTValidationMiddleware(lambda *args: None, get_settings())
 
     assert await middleware._validate_brigade("short-lived-token") is None
-    assert seen["token"] == "short-lived-token"
+    assert seen["token"] == "short-lived-token"  # noqa: S105
     assert seen["thread"] != threading.get_ident(), "Brigade verify ran on the event loop"
 
 
@@ -430,7 +437,7 @@ async def test_customer_reader_verify_runs_off_the_event_loop(monkeypatch):
     # The verify answers "not valid": the tool refuses, having asked off the loop.
     with pytest.raises(ToolError):
         await reader.connect_customer_ops_reader(ctx, req)
-    assert seen["token"] == "sensitive-proof-token-123"
+    assert seen["token"] == "sensitive-proof-token-123"  # noqa: S105
     assert seen["thread"] != threading.get_ident(), "Brigade verify ran on the event loop"
     # Only the owner check ran: nothing was written for a refused proof.
     assert len(db.statements) == 1 and "FOR SHARE" in db.statements[0]

@@ -28,6 +28,21 @@ _EMPTY_SCOPE_PAT_WARNED_MAX = 10_000
 
 
 def get_role(claims: dict[str, Any]) -> str:
+    tenant_role = str(claims.get("tenant_role") or "").upper()
+    if tenant_role in ROLE_LADDER:
+        return tenant_role
+    roles = claims.get("realm_access", {}).get("roles", [])
+    if isinstance(roles, str):
+        roles = [roles]
+    upper_roles = {str(role).upper() for role in roles}
+    for role in ("ADMIN", "MANAGER", "STAFF", "CLIENT"):
+        if role in upper_roles:
+            return role
+    return "CLIENT"
+
+
+def get_platform_role(claims: dict[str, Any]) -> str:
+    """Read only the original realm role, never tenant membership authority."""
     roles = claims.get("realm_access", {}).get("roles", [])
     if isinstance(roles, str):
         roles = [roles]
@@ -51,6 +66,29 @@ def require_role(ctx: MCPContext, minimum: str) -> None:
     current = get_role(ctx.claims)
     if ROLE_LADDER.get(current, -1) < ROLE_LADDER[minimum]:
         raise ToolError(INSUFFICIENT_ROLE, f"requires {minimum}", retryable=False)
+
+
+def require_platform_role(ctx: MCPContext, minimum: str) -> None:
+    """Require a realm/platform role, excluding workspace membership roles."""
+    current = get_platform_role(ctx.claims)
+    if ROLE_LADDER.get(current, -1) < ROLE_LADDER[minimum]:
+        raise ToolError(INSUFFICIENT_ROLE, f"requires platform {minimum}", retryable=False)
+
+
+def require_tenant_role_or_platform(
+    ctx: MCPContext, target_tenant_id: uuid.UUID, own_minimum: str
+) -> None:
+    """Authorize a tenant action without treating membership as platform power.
+
+    An action on the caller's bound tenant uses the effective tenant role.  An
+    action on any other tenant is a platform operation and uses only the
+    original realm role.  The latter deliberately reuses
+    :func:`require_tenant_access`, including its stable TENANT_MISMATCH error.
+    """
+    if target_tenant_id == ctx.tenant_id:
+        require_role(ctx, own_minimum)
+    else:
+        require_tenant_access(ctx, target_tenant_id)
 
 
 def require_scopes(ctx: MCPContext, scopes: Iterable[str]) -> None:
@@ -115,11 +153,9 @@ def require_tenant_access(ctx: MCPContext, target_tenant_id: uuid.UUID) -> None:
     """
     if target_tenant_id == ctx.tenant_id:
         return
-    if get_role(ctx.claims) != "ADMIN":
+    if get_platform_role(ctx.claims) != "ADMIN":
         raise ToolError(
             TENANT_MISMATCH,
             f"cross-tenant access to {target_tenant_id} requires ADMIN",
             retryable=False,
         )
-
-

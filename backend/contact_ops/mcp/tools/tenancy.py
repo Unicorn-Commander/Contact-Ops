@@ -39,6 +39,8 @@ from contact_ops.mcp.idempotency import check_or_register, store_result
 from contact_ops.mcp.rbac import (
     get_role,
     require_role,
+    require_platform_role,
+    require_tenant_role_or_platform,
     require_scopes,
     require_tenant_access,
 )
@@ -201,7 +203,8 @@ async def list_tenants(ctx: MCPContext, req: ListTenantsInput) -> ListTenantsOut
         ).all()
         mem_roles = {row[0]: row[1] for row in mem_rows}
     items = [
-        {**_tenant_summary(tenant), "role": mem_roles.get(tenant.id)} for tenant in home
+        {**_tenant_summary(tenant), "role": mem_roles.get(tenant.id)}
+        for tenant in home
     ]
     next_cursor = home[-1].slug if len(rows) > req.limit and home else None
 
@@ -275,7 +278,7 @@ class CreateTenantOutput(ToolOutput):
 
 
 async def create_tenant(ctx: MCPContext, req: CreateTenantInput) -> CreateTenantOutput:
-    require_role(ctx, "ADMIN")
+    require_platform_role(ctx, "ADMIN")
     require_scopes(ctx, ["tenant:write"])
 
     cached = await check_or_register(
@@ -423,7 +426,7 @@ class UpdateTenantSettingsOutput(ToolOutput):
 async def update_tenant_settings(
     ctx: MCPContext, req: UpdateTenantSettingsInput
 ) -> UpdateTenantSettingsOutput:
-    require_role(ctx, "ADMIN")
+    require_tenant_role_or_platform(ctx, req.tenant_id, "ADMIN")
     require_scopes(ctx, ["tenant:write"])
     _require_target_tenant(ctx, req.tenant_id)
 
@@ -609,7 +612,7 @@ async def grant_workspace_access(
     only grant into the workspace their session is bound to. HIPAA workspaces require
     a consent_basis (mirrors set_tenant_membership / design §3.6).
     """
-    require_role(ctx, "ADMIN")
+    require_tenant_role_or_platform(ctx, ctx.tenant_id, "ADMIN")
     require_scopes(ctx, ["tenant:write", "membership:write"])
 
     tenant = await _load_tenant(ctx, ctx.tenant_id)
@@ -786,14 +789,14 @@ async def list_workspace_members(
     where_status = "" if req.include_inactive else "AND status = 'active'"
     rows = (
         await ctx.db.execute(
-            text(
+            text(  # noqa: S608
                 f"""
                 SELECT user_uc_uid, role, status, is_default,
                        added_at, updated_at, added_by
                 FROM user_tenant_membership
                 WHERE tenant_id = :t {where_status}
                 ORDER BY (role = 'admin') DESC, added_at ASC
-                """
+                """  # noqa: S608
             ),
             {"t": str(ctx.tenant_id)},
         )

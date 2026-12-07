@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from contact_ops.mcp.errors import INSUFFICIENT_ROLE, INSUFFICIENT_SCOPE, ToolError
+from contact_ops.mcp.errors import (
+    INSUFFICIENT_ROLE,
+    INSUFFICIENT_SCOPE,
+    PERSON_NOT_FOUND,
+    ToolError,
+)
 from contact_ops.mcp.registry import MCPContext, get_tool
 from contact_ops.mcp.tools import register_all_tools
 from contact_ops.mcp.tools.person_names import (
@@ -67,3 +73,48 @@ async def test_list_person_names_rbac_rejects_missing_scope() -> None:
     with pytest.raises(ToolError) as exc:
         await list_person_names(_ctx(role="CLIENT", scopes=""), req)
     assert exc.value.code == INSUFFICIENT_SCOPE
+
+
+@pytest.mark.asyncio
+async def test_add_person_name_rejects_foreign_source_before_insert() -> None:
+    person_id = uuid.uuid4()
+    source_id = uuid.uuid4()
+    tenant_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+
+    class FakeDb:
+        def __init__(self) -> None:
+            self.added: list[object] = []
+
+        async def get(self, model, _id):
+            return SimpleNamespace(
+                id=person_id,
+                canonical_owner_tenant_id=tenant_id,
+                merge_status=None,
+                nicknames=[],
+            ) if model.__name__ == "Person" else None
+
+        async def refresh(self, *_args, **_kwargs):
+            return None
+
+        async def scalar(self, statement):
+            return None
+
+        def add(self, row):
+            self.added.append(row)
+
+    db = FakeDb()
+    ctx = _ctx(role="STAFF", scopes="name:write")
+    ctx.tenant_id = tenant_id
+    ctx.db = db
+    with pytest.raises(ToolError) as exc:
+        await add_person_name(
+            ctx,
+            AddPersonNameInput(
+                person_id=person_id,
+                name_type="aka",
+                value="Foreign Source Name",
+                source_id=source_id,
+            ),
+        )
+    assert exc.value.code == PERSON_NOT_FOUND
+    assert db.added == []
