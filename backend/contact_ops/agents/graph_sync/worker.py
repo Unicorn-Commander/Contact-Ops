@@ -80,8 +80,47 @@ async def drain_pending_outbox(
         rows = await claim_pending_rows(db=db, batch_size=batch_size)
         processed = 0
         for row in rows:
-            if await process_outbox_row(db=db, client=graph_client, row=row):
-                processed += 1
+            try:
+                # Per-row SAVEPOINT: a SQL error in the row's work aborts the
+                # transaction (25P02) and would poison every later row in the
+                # batch; roll back to the savepoint and keep draining.
+                async with db.begin_nested():
+                    if await process_outbox_row(db=db, client=graph_client, row=row):
+                        processed += 1
+            except Exception as exc:
+                # The nested block rolled the aborted transaction back to its
+                # savepoint, so the session is usable again; record the
+                # failure (attempts, last_error, status) with the same policy
+                # as before.
+                attempts = row.attempts + 1
+                decision = decide_retry(attempts)
+                await db.execute(
+                    text(
+                        """
+                        UPDATE graph_sync_outbox
+                        SET attempts = :attempts,
+                            last_attempt_at = :now,
+                            last_error = :error,
+                            status = :status
+                        WHERE id = :id
+                        """
+                    ),
+                    {
+                        "id": row.id,
+                        "attempts": attempts,
+                        "now": datetime.now(UTC),
+                        "error": str(exc)[:2000],
+                        "status": decision.next_status,
+                    },
+                )
+                if decision.promote_to_dlq:
+                    await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+                logger.warning(
+                    "graph_sync_row_failed",
+                    outbox_id=str(row.id),
+                    attempts=attempts,
+                    error=str(exc),
+                )
         await db.commit()
         return processed
     finally:
@@ -158,18 +197,25 @@ async def drain_edge_events(
                     processed += 1
                     continue
                 try:
-                    if channel == "falkordb.edge.create" and await _blocked_cross_category_alias(
-                        db, msg.payload
-                    ):
-                        # Leave the two person nodes. A human merge sets
-                        # human_authorized and is applied; an unmerge still deletes.
+                    # Per-message SAVEPOINT: a SQL error in one message aborts
+                    # the transaction (25P02) and would poison every later
+                    # message in the claimed batch; roll back to the savepoint
+                    # and keep draining.
+                    async with db.begin_nested():
+                        blocked = (
+                            channel == "falkordb.edge.create"
+                            and await _blocked_cross_category_alias(db, msg.payload)
+                        )
+                        if blocked:
+                            # Leave the two person nodes. A human merge sets
+                            # human_authorized and is applied; an unmerge still deletes.
+                            await outbox.mark_processed(db=db, outbox_id=msg.id)
+                            processed += 1
+                            continue
+                        write = build_edge_event_write(channel, msg.payload)
+                        await graph_client.query(tenant_graph, write.cypher, write.params)
                         await outbox.mark_processed(db=db, outbox_id=msg.id)
                         processed += 1
-                        continue
-                    write = build_edge_event_write(channel, msg.payload)
-                    await graph_client.query(tenant_graph, write.cypher, write.params)
-                    await outbox.mark_processed(db=db, outbox_id=msg.id)
-                    processed += 1
                 except Exception as exc:  # noqa: BLE001 — leave NULL for re-claim
                     logger.warning(
                         "graph_edge_sync_failed",
@@ -272,37 +318,12 @@ async def process_outbox_row(
         else:
             write = build_write(row.entity_kind, row.op, row.payload)
             await client.query(tenant_graph, write.cypher, write.params)
-    except Exception as exc:
-        attempts = row.attempts + 1
-        decision = decide_retry(attempts)
-        await db.execute(
-            text(
-                """
-                UPDATE graph_sync_outbox
-                SET attempts = :attempts,
-                    last_attempt_at = :now,
-                    last_error = :error,
-                    status = :status
-                WHERE id = :id
-                """
-            ),
-            {
-                "id": row.id,
-                "attempts": attempts,
-                "now": datetime.now(UTC),
-                "error": str(exc)[:2000],
-                "status": decision.next_status,
-            },
-        )
-        if decision.promote_to_dlq:
-            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
-        logger.warning(
-            "graph_sync_row_failed",
-            outbox_id=str(row.id),
-            attempts=attempts,
-            error=str(exc),
-        )
-        return False
+    except Exception:
+        # Re-raise so the caller's SAVEPOINT (``begin_nested``) rolls the
+        # aborted transaction back to its savepoint. The drain loop records
+        # the failure (attempts, last_error, status) after the nested block
+        # has exited, where the session is usable again.
+        raise
 
     await db.execute(
         text(

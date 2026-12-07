@@ -9,6 +9,7 @@ fixed. Alerts fire when depth > 100 unresolved or oldest > 24h.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,6 +19,8 @@ from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 ReplayFn = Callable[["DLQEntry"], Awaitable[None]]
 
@@ -198,16 +201,27 @@ class DeadLetterQueue:
                 skipped += 1
                 continue
             try:
-                await replay_fn(entry)
-                await self._mark_resolved(
-                    entry_id=entry.id,
-                    resolution_note="replayed via DLQ.replay",
-                )
+                # Per-item SAVEPOINT: an aborted PostgreSQL transaction (25P02)
+                # from a failed replay would poison every later item in this
+                # batch, so roll the item back to the savepoint and continue.
+                async with self.db.begin_nested():
+                    await replay_fn(entry)
+                    await self._mark_resolved(
+                        entry_id=entry.id,
+                        resolution_note="replayed via DLQ.replay",
+                    )
                 replayed += 1
             except Exception as exc:
                 still_failing += 1
                 errors.append(f"{entry.id}: {exc}")
-                await self._bump_retry_count(entry_id=entry.id, error=exc)
+                try:
+                    await self._bump_retry_count(entry_id=entry.id, error=exc)
+                except Exception:
+                    # A committing replay_fn (or a second DB error) can abort
+                    # the outer transaction; the entry stays pending and the
+                    # next drain retries it. Never let bookkeeping raise here
+                    # and drop the remaining items of the batch.
+                    logger.warning("dlq_retry_bump_failed entry_id=%s", str(entry.id))
 
         return ReplayResult(
             replayed=replayed,

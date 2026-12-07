@@ -391,15 +391,19 @@ class DedupAgent(BaseAgent):
         (the pipeline falls back to the pure Splink score).
         """
         try:
-            person_a = await _load_person_summary(edge.person_a_id, db=db)
-            person_b = await _load_person_summary(edge.person_b_id, db=db)
-            return await run_tie_breaker(
-                person_a=person_a,
-                person_b=person_b,
-                tenant_id=tenant_id,
-                cost_guard=ctx.cost_guard,
-                db_session=db,
-            )
+            # Per-item SAVEPOINT: a SQL error while loading the pair aborts the
+            # transaction (25P02) and would poison every later pair in the
+            # batch; rolling back to the savepoint keeps the pipeline going.
+            async with db.begin_nested():
+                person_a = await _load_person_summary(edge.person_a_id, db=db)
+                person_b = await _load_person_summary(edge.person_b_id, db=db)
+                return await run_tie_breaker(
+                    person_a=person_a,
+                    person_b=person_b,
+                    tenant_id=tenant_id,
+                    cost_guard=ctx.cost_guard,
+                    db_session=db,
+                )
         except Exception:
             logger.warning(
                 "tie_breaker_failed",

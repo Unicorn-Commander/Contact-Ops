@@ -198,10 +198,17 @@ class EventOutbox:
                         )
                         for msg in msgs:
                             try:
-                                await handler(msg)
-                                await self.mark_processed(
-                                    db=db, outbox_id=msg.id
-                                )
+                                # Per-message SAVEPOINT: a SQL error inside the
+                                # handler aborts the transaction (25P02) and
+                                # would poison every later message in the batch;
+                                # rolling back to the savepoint keeps the loop
+                                # going and the failed row stays unprocessed
+                                # for the next tick.
+                                async with db.begin_nested():
+                                    await handler(msg)
+                                    await self.mark_processed(
+                                        db=db, outbox_id=msg.id
+                                    )
                             except Exception as exc:
                                 logger.error(
                                     "outbox_handler_failed",
@@ -270,10 +277,13 @@ class EventOutbox:
                             )
                             for msg in msgs:
                                 try:
-                                    await handler(msg)
-                                    await self.mark_processed(
-                                        db=db, outbox_id=msg.id
-                                    )
+                                    # Same per-message SAVEPOINT protection as
+                                    # the polling sweeper above.
+                                    async with db.begin_nested():
+                                        await handler(msg)
+                                        await self.mark_processed(
+                                            db=db, outbox_id=msg.id
+                                        )
                                 except Exception as exc:
                                     logger.error(
                                         "outbox_handler_failed",
