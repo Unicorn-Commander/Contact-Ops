@@ -12,14 +12,15 @@ from contact_ops.mcp.tools.tenancy import (
     CreateTenantInput,
     EndTenantMembershipInput,
     GetTenantInput,
+    GrantWorkspaceAccessInput,
     ListTenantsInput,
     SetOrgTenantMembershipInput,
     SetTenantMembershipInput,
     UpdateTenantSettingsInput,
     create_tenant,
     end_tenant_membership,
-    grant_workspace_access,
     get_tenant,
+    grant_workspace_access,
     list_tenants,
     set_tenant_membership,
     update_tenant_settings,
@@ -107,7 +108,9 @@ async def test_update_tenant_settings_requires_admin() -> None:
     [
         (
             create_tenant,
-            CreateTenantInput(slug="new-workspace", display_name="New Workspace", owner_user_id=uuid.uuid4()),
+            CreateTenantInput(
+                slug="new-workspace", display_name="New Workspace", owner_user_id=uuid.uuid4()
+            ),
         ),
         (
             update_tenant_settings,
@@ -115,9 +118,7 @@ async def test_update_tenant_settings_requires_admin() -> None:
         ),
         (
             grant_workspace_access,
-            __import__("contact_ops.mcp.tools.tenancy", fromlist=["GrantWorkspaceAccessInput"]).GrantWorkspaceAccessInput(
-                user_uc_uid="fictional-member", role="member"
-            ),
+            GrantWorkspaceAccessInput(user_uc_uid="fictional-member", role="member"),
         ),
     ],
 )
@@ -177,11 +178,16 @@ class _Result:
     def __init__(self, rows: list[Any]) -> None:
         self._rows = rows
 
-    def scalars(self) -> "_Result":
+    def scalars(self) -> _Result:
         return self
 
     def all(self) -> list[Any]:
         return self._rows
+
+    def scalar_one_or_none(self) -> Any:
+        if not self._rows:
+            return None
+        return self._rows[0][0] if isinstance(self._rows[0], tuple) else self._rows[0]
 
 
 class _FakeDb:
@@ -192,6 +198,23 @@ class _FakeDb:
 
     async def execute(self, *_a: Any, **_k: Any) -> _Result:
         return _Result(self._results.pop(0))
+
+
+class _FakeTenantDb:
+    def __init__(self, tenant: Any, role: str | None) -> None:
+        self.tenant = tenant
+        self.role = role
+
+    async def execute(self, statement: Any, *_a: Any, **_k: Any) -> _Result:
+        if "user_tenant_membership" in str(statement):
+            return _Result([(self.role,)] if self.role is not None else [])
+        return _Result([])
+
+    async def get(self, _model: Any, _tenant_id: uuid.UUID) -> Any:
+        return self.tenant
+
+    async def scalar(self, _statement: Any) -> int:
+        return 0
 
 
 def _tenant(tid: uuid.UUID, slug: str) -> Any:
@@ -220,3 +243,30 @@ async def test_list_tenants_reports_role_on_home_workspace() -> None:
     out = await list_tenants(ctx, ListTenantsInput())
     roles = {item["tenant_id"]: item.get("role") for item in out.items}
     assert roles == {str(home_id): "admin", str(other_id): "member"}
+
+
+@pytest.mark.asyncio
+async def test_list_tenants_projects_non_home_membership_as_label_only() -> None:
+    home_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    member_id = uuid.UUID("00000000-0000-0000-0000-000000000002")
+    ctx = _ctx("CLIENT", "tenant:read")
+    ctx.db = cast(Any, _FakeDb(
+        [_tenant(member_id, "member-workspace")],
+        [(home_id, "admin"), (member_id, "member")],
+        [],
+    ))
+    out = await list_tenants(ctx, ListTenantsInput())
+    assert set(out.items[0]) == {
+        "tenant_id", "slug", "display_name", "kind", "role", "is_membership"
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_membership_tenant_is_label_only_for_client() -> None:
+    other_id = uuid.UUID("00000000-0000-0000-0000-000000000002")
+    ctx = _ctx("CLIENT", "tenant:read")
+    ctx.db = cast(Any, _FakeTenantDb(_tenant(other_id, "other"), role="member"))
+    out = await get_tenant(ctx, GetTenantInput(tenant_id=other_id))
+    assert set(out.tenant) == {
+        "tenant_id", "slug", "display_name", "kind", "role", "is_membership"
+    }

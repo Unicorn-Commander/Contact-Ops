@@ -38,6 +38,7 @@ from contact_ops.mcp.errors import (
 from contact_ops.mcp.idempotency import check_or_register, store_result
 from contact_ops.mcp.rbac import (
     get_role,
+    get_platform_role,
     require_role,
     require_platform_role,
     require_scopes,
@@ -150,6 +151,11 @@ def _tenant_label_only(tenant: Tenant, role: str | None) -> dict[str, Any]:
     }
 
 
+def _is_home_workspace(ctx: MCPContext, tenant: Tenant) -> bool:
+    """Return whether a tenant is in the caller's home/child workspace set."""
+    return tenant.id == ctx.tenant_id or tenant.parent_tenant_id == ctx.tenant_id
+
+
 # ---------------------------------------------------------------------------
 # list_tenants
 # ---------------------------------------------------------------------------
@@ -201,9 +207,13 @@ async def list_tenants(ctx: MCPContext, req: ListTenantsInput) -> ListTenantsOut
             )
         ).all()
         mem_roles = {row[0]: row[1] for row in mem_rows}
-    items = [
-        {**_tenant_summary(tenant), "role": mem_roles.get(tenant.id)} for tenant in home
-    ]
+    items = []
+    for tenant in home:
+        role = mem_roles.get(tenant.id)
+        if _is_home_workspace(ctx, tenant):
+            items.append({**_tenant_summary(tenant), "role": role})
+        else:
+            items.append(_tenant_label_only(tenant, role))
     next_cursor = home[-1].slug if len(rows) > req.limit and home else None
 
     # Phase 4.3: append the caller's OTHER active-membership workspaces (label-only,
@@ -372,7 +382,18 @@ class GetTenantOutput(ToolOutput):
 async def get_tenant(ctx: MCPContext, req: GetTenantInput) -> GetTenantOutput:
     require_role(ctx, "CLIENT")
     require_scopes(ctx, ["tenant:read"])
-    _require_target_tenant(ctx, req.tenant_id)
+    membership_role: str | None = None
+    if req.tenant_id != ctx.tenant_id:
+        membership = await ctx.db.execute(
+            text(
+                "SELECT role FROM user_tenant_membership "
+                "WHERE user_uc_uid = :u AND tenant_id = :t AND status = 'active'"
+            ),
+            {"u": str(ctx.user_id), "t": str(req.tenant_id)},
+        )
+        membership_role = membership.scalar_one_or_none()
+        if membership_role is None:
+            _require_target_tenant(ctx, req.tenant_id)
     tenant = await _load_tenant(ctx, req.tenant_id)
 
     person_count = await ctx.db.scalar(
@@ -385,8 +406,17 @@ async def get_tenant(ctx: MCPContext, req: GetTenantInput) -> GetTenantOutput:
         .select_from(Organization)
         .where(Organization.canonical_owner_tenant_id == tenant.id)
     )
+    tenant_payload = (
+        _tenant_summary(tenant)
+        if (
+            _is_home_workspace(ctx, tenant)
+            or membership_role is None
+            or get_platform_role(ctx.claims) == "ADMIN"
+        )
+        else _tenant_label_only(tenant, membership_role)
+    )
     return GetTenantOutput(
-        tenant=_tenant_summary(tenant),
+        tenant=tenant_payload,
         person_count=int(person_count or 0),
         organization_count=int(org_count or 0),
     )
@@ -787,14 +817,14 @@ async def list_workspace_members(
     where_status = "" if req.include_inactive else "AND status = 'active'"
     rows = (
         await ctx.db.execute(
-            text(
+            text(  # noqa: S608
                 f"""
                 SELECT user_uc_uid, role, status, is_default,
                        added_at, updated_at, added_by
                 FROM user_tenant_membership
                 WHERE tenant_id = :t {where_status}
                 ORDER BY (role = 'admin') DESC, added_at ASC
-                """
+                """  # noqa: S608
             ),
             {"t": str(ctx.tenant_id)},
         )

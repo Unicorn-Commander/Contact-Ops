@@ -32,6 +32,19 @@ class _NoDB:
         raise AssertionError(f"reached the DB ({name}): gate passed")
 
 
+class _NoMembership:
+    async def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+        class Result:
+            @staticmethod
+            def scalar_one_or_none() -> None:
+                return None
+
+        return Result()
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"reached the DB ({name}): gate passed")
+
+
 def _ctx(role: str, scopes: str, db: Any = None) -> MCPContext:
     return MCPContext(
         tenant_id=OWN,
@@ -78,7 +91,7 @@ async def test_imports_other_tenant_non_admin_gets_tenant_mismatch() -> None:
 async def test_tenancy_get_tenant_other_tenant_needs_admin() -> None:
     req = tenancy.GetTenantInput(tenant_id=OTHER)
     with pytest.raises(ToolError) as exc:
-        await tenancy.get_tenant(_ctx("STAFF", "tenant:read"), req)
+        await tenancy.get_tenant(_ctx("STAFF", "tenant:read", db=_NoMembership()), req)
     assert exc.value.code == TENANT_MISMATCH
     with pytest.raises(AssertionError, match="gate passed"):
         await tenancy.get_tenant(_ctx("ADMIN", "tenant:read"), req)
