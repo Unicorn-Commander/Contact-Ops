@@ -1100,14 +1100,14 @@ async def test_ops_center_demotion_removes_tenant_admin_despite_realm_admin(gate
 
 async def test_org_demotion_cannot_use_platform_admin_tools(gate):
     """An org membership role cannot retain platform authority from realm ADMIN."""
-    from contact_ops.mcp.errors import INSUFFICIENT_ROLE, ToolError
+    from contact_ops.mcp.errors import INSUFFICIENT_ROLE, TENANT_MISMATCH, ToolError
     from contact_ops.mcp.tools import tenancy
 
     t = await _org_as(gate.db, UC_A, ORG_A, "admin")
     assert (await gate.call(gate.tok(
         UC_A, t, **{CLAIM: ORG_A, ROLE_CLAIM: "member"}, **REALM_ADMIN
     ))).status_code == 200
-    ctx = types.SimpleNamespace(claims=gate.seen[-1])
+    ctx = types.SimpleNamespace(claims=gate.seen[-1], tenant_id=uuid.UUID(t))
     requests = [
         (
             tenancy.create_tenant,
@@ -1118,7 +1118,7 @@ async def test_org_demotion_cannot_use_platform_admin_tools(gate):
         ),
         (
             tenancy.update_tenant_settings,
-            tenancy.UpdateTenantSettingsInput(tenant_id=uuid.uuid4(), etag="e"),
+            tenancy.UpdateTenantSettingsInput(tenant_id=uuid.UUID(t), etag="e"),
         ),
         (
             tenancy.grant_workspace_access,
@@ -1129,6 +1129,13 @@ async def test_org_demotion_cannot_use_platform_admin_tools(gate):
         with pytest.raises(ToolError) as exc:
             await handler(ctx, request)
         assert exc.value.code == INSUFFICIENT_ROLE
+
+    with pytest.raises(ToolError) as exc:
+        await tenancy.update_tenant_settings(
+            ctx,
+            tenancy.UpdateTenantSettingsInput(tenant_id=uuid.uuid4(), etag="e"),
+        )
+    assert exc.value.code == TENANT_MISMATCH
 
 
 async def test_org_tenant_admin_comes_from_the_membership(gate):
