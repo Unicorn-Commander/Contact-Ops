@@ -593,26 +593,29 @@ async def _enqueue_org_graph_sync(
     """Best-effort FalkorDB sync. Never fails the merge if the outbox is absent."""
     import json
 
+    # Flush required outer writes before the advisory savepoint.
+    await ctx.db.flush()
     try:
-        await ctx.db.execute(
-            text(
-                "INSERT INTO event_outbox (channel, tenant_id, payload) "
-                "VALUES (:channel, CAST(:tenant_id AS uuid), CAST(:payload AS jsonb))"
-            ),
-            {
-                "channel": "falkordb.edge.create",
-                "tenant_id": str(ctx.tenant_id),
-                "payload": json.dumps(
-                    {
-                        "type": op,
-                        "entity": "organization",
-                        "survivor_id": str(survivor_id),
-                        "alias_id": str(loser_id),
-                        "edge_label": "dedup:alias_of",
-                    }
+        async with ctx.db.begin_nested():
+            await ctx.db.execute(
+                text(
+                    "INSERT INTO event_outbox (channel, tenant_id, payload) "
+                    "VALUES (:channel, CAST(:tenant_id AS uuid), CAST(:payload AS jsonb))"
                 ),
-            },
-        )
+                {
+                    "channel": "falkordb.edge.create",
+                    "tenant_id": str(ctx.tenant_id),
+                    "payload": json.dumps(
+                        {
+                            "type": op,
+                            "entity": "organization",
+                            "survivor_id": str(survivor_id),
+                            "alias_id": str(loser_id),
+                            "edge_label": "dedup:alias_of",
+                        }
+                    ),
+                },
+            )
     except Exception:  # noqa: BLE001 — graph sync is advisory, not load-bearing
         pass
 
@@ -859,27 +862,30 @@ async def _enqueue_person_graph_sync(
     """Best-effort FalkorDB sync. Never fails the merge if the outbox is absent."""
     import json
 
+    # Flush required outer writes before the advisory savepoint.
+    await ctx.db.flush()
     try:
-        await ctx.db.execute(
-            text(
-                "INSERT INTO event_outbox (channel, tenant_id, payload) "
-                "VALUES (:channel, CAST(:tenant_id AS uuid), CAST(:payload AS jsonb))"
-            ),
-            {
-                "channel": "falkordb.edge.create",
-                "tenant_id": str(ctx.tenant_id),
-                "payload": json.dumps(
-                    {
-                        "type": op,
-                        "entity": "person",
-                        "survivor_id": str(survivor_id),
-                        "alias_id": str(loser_id),
-                        "edge_label": "dedup:alias_of",
-                        "human_authorized": human_authorized,
-                    }
+        async with ctx.db.begin_nested():
+            await ctx.db.execute(
+                text(
+                    "INSERT INTO event_outbox (channel, tenant_id, payload) "
+                    "VALUES (:channel, CAST(:tenant_id AS uuid), CAST(:payload AS jsonb))"
                 ),
-            },
-        )
+                {
+                    "channel": "falkordb.edge.create",
+                    "tenant_id": str(ctx.tenant_id),
+                    "payload": json.dumps(
+                        {
+                            "type": op,
+                            "entity": "person",
+                            "survivor_id": str(survivor_id),
+                            "alias_id": str(loser_id),
+                            "edge_label": "dedup:alias_of",
+                            "human_authorized": human_authorized,
+                        }
+                    ),
+                },
+            )
     except Exception:  # noqa: BLE001 — graph sync is advisory, not load-bearing
         pass
 
