@@ -260,13 +260,16 @@ class EraseTenantAccountInput(BaseModel):
 
 
 class EraseTenantAccountOutput(BaseModel):
+    """COMPLETE means every person purge succeeded; PARTIAL can be retried."""
+
     model_config = ConfigDict(extra="allow")
 
     tenant_id: uuid.UUID
     persons_purged: int | None = None
     events_anonymized: int | None = None
     cascade_summary: dict[str, int] | None = None
-    status: str = "applied"
+    status: Literal["PARTIAL", "COMPLETE"]
+    failed_person_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
 async def erase_tenant_account(
@@ -288,9 +291,10 @@ async def erase_tenant_account(
     return EraseTenantAccountOutput(
         tenant_id=ctx.tenant_id,
         persons_purged=result.get("persons_purged"),
-        events_anonymized=result.get("events_anonymized"),
+        events_anonymized=result.get("ledger_anonymized"),
         cascade_summary=result.get("cascade_summary"),
-        status=result.get("status", "applied"),
+        status=result["status"],
+        failed_person_ids=result["failed_person_ids"],
     )
 
 
