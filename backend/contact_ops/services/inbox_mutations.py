@@ -29,8 +29,6 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-logger = structlog.get_logger(__name__)
-
 from contact_ops.schemas.inbox import (
     BulkSkipReason,
     RejectMode,
@@ -41,6 +39,8 @@ from contact_ops.services.downstream_apply import (
 )
 from contact_ops.services.inbox_query import get_proposal_for_decision
 from contact_ops.services.suppression_rules import create_suppression_rule
+
+logger = structlog.get_logger(__name__)
 
 # B4: server undo window = 30s. Longer than client's 4s to absorb network.
 UNDO_WINDOW = timedelta(seconds=30)
@@ -897,6 +897,24 @@ async def revert_auto_applied(
 # ---- bulk ----
 
 
+class _BulkGraphClient:
+    """Create the shared client inside the advisory sync's exception boundary."""
+
+    def __init__(self) -> None:
+        self.client: Any = None
+
+    async def query(self, *args: Any, **kwargs: Any) -> Any:
+        if self.client is None:
+            from contact_ops.agents.graph_sync.falkordb_client import FalkorDBGraphClient
+
+            self.client = FalkorDBGraphClient()
+        return await self.client.query(*args, **kwargs)
+
+    async def close(self) -> None:
+        if self.client is not None:
+            await self.client.close()
+
+
 async def bulk_approve(
     *,
     db: AsyncSession,
@@ -928,7 +946,8 @@ async def bulk_approve(
     # of one-per-contact (a 100-contact bulk-approve otherwise did ~100 client
     # setups and ~700 redundant CREATE INDEX round-trips). Created lazily — only
     # if the batch actually contains a person.create — and closed once in finally.
-    graph_client: Any = None
+    graph_client = _BulkGraphClient()
+    graph_proposals: list[uuid.UUID] = []
     try:
         for pid in proposal_ids:
             row = await get_proposal_for_decision(db=db, proposal_id=pid, tenant_id=tenant_id)
@@ -996,12 +1015,6 @@ async def bulk_approve(
                     # Person -- the owner's main workflow for a large import was a
                     # silent no-op.
                     if row["event_type"] == "person.create":
-                        if graph_client is None:
-                            from contact_ops.agents.graph_sync.falkordb_client import (
-                                FalkorDBGraphClient,
-                            )
-
-                            graph_client = FalkorDBGraphClient()
                         graph_synced = await _apply_person_create_proposal(
                             db=db, tenant_id=tenant_id, proposal_id=pid,
                             graph_client=graph_client,
@@ -1053,6 +1066,8 @@ async def bulk_approve(
                 reasons[str(pid)] = "merge_failed"
                 continue
 
+            if graph_synced is not None:
+                graph_proposals.append(pid)
             if graph_synced is False:
                 graph_sync_failed.append(pid)
 
@@ -1073,8 +1088,11 @@ async def bulk_approve(
             decision_ids.append(decision_id)
             applied += 1
     finally:
-        if graph_client is not None:
+        try:
             await graph_client.close()
+        except Exception:  # noqa: BLE001 - teardown is advisory too.
+            logger.warning("bulk_approval_graph_close_failed", exc_info=True)
+            graph_sync_failed = graph_proposals
 
     return {
         "applied": applied,

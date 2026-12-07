@@ -67,3 +67,47 @@ async def test_graph_sql_failure_still_commits_approval(committed_db, monkeypatc
     else:
         assert result.graph_synced is False
         graph.query.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["constructor", "close"])
+async def test_bulk_graph_lifecycle_failure_is_advisory(committed_db, monkeypatch, failure):
+    db = committed_db
+    tid = await seed_tenant(db)
+    graph = AsyncMock()
+
+    def client():
+        if failure == "constructor":
+            raise OSError("fictional graph setup failure")
+        return graph
+
+    if failure == "close":
+        graph.close.side_effect = OSError("fictional graph close failure")
+    monkeypatch.setattr("contact_ops.agents.graph_sync.falkordb_client.FalkorDBGraphClient", client)
+    people = [uuid.uuid4(), uuid.uuid4()]
+    proposals = [
+        await _make_proposal(
+            db,
+            tenant_id=tid,
+            aggregate_id=person,
+            event_type="person.create",
+            payload_after={"display_name": "Fictional Approved Person"},
+        )
+        for person in people
+    ]
+    await db.commit()
+    result = await _handle_bulk_approve(
+        context(db, tid), BulkApproveInput(proposal_ids=proposals, tier_assigned=1)
+    )
+    await db.commit()
+    assert result.applied == 2
+    assert result.skipped == []
+    assert result.graph_sync_failed == proposals
+    for person, proposal in zip(people, proposals, strict=True):
+        assert await read_scalar(db, "SELECT id FROM persons WHERE id=:p", p=person) == person
+        assert (
+            await read_scalar(db, "SELECT status FROM action_event WHERE event_id=:p", p=proposal)
+            == "applied"
+        )
+    assert (
+        await read_scalar(db, "SELECT count(*) FROM inbox_decisions WHERE tenant_id=:t", t=tid) == 2
+    )
