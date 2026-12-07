@@ -10,9 +10,11 @@ from contact_ops.mcp.tools import compliance, tenancy
 from contact_ops.services import compliance_erasure
 from tests.test_compliance_e2e import _seed_ledger_event
 from tests.txn_poison_helpers import committed_db as _committed_db
+from tests.txn_poison_helpers import committed_db_template as _committed_db_template
 from tests.txn_poison_helpers import context, fail_sql, read_scalar, seed_person, seed_tenant
 
 committed_db = _committed_db
+committed_db_template = _committed_db_template
 pytestmark = pytest.mark.asyncio
 
 

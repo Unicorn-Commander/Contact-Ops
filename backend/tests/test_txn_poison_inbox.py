@@ -10,9 +10,11 @@ from contact_ops.mcp.tools.inbox import _handle_approve_proposal, _handle_bulk_a
 from contact_ops.schemas.inbox import ApproveProposalInput, BulkApproveInput
 from tests.test_inbox_integration import _make_proposal
 from tests.txn_poison_helpers import committed_db as _committed_db
+from tests.txn_poison_helpers import committed_db_template as _committed_db_template
 from tests.txn_poison_helpers import context, fail_sql, read_scalar, seed_tenant
 
 committed_db = _committed_db
+committed_db_template = _committed_db_template
 pytestmark = pytest.mark.asyncio
 
 

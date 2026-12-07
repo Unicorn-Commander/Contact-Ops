@@ -10,9 +10,11 @@ import contact_ops.mcp  # noqa: F401 - initialize tool registry before importer 
 from contact_ops.importers.base import CanonicalImportRecord, ProvenanceContext
 from contact_ops.importers.mcp_writer import MCPImporterWriter
 from tests.txn_poison_helpers import committed_db as _committed_db
+from tests.txn_poison_helpers import committed_db_template as _committed_db_template
 from tests.txn_poison_helpers import context, fail_sql, read_scalar, seed_tenant
 
 committed_db = _committed_db
+committed_db_template = _committed_db_template
 pytestmark = pytest.mark.asyncio
 
 

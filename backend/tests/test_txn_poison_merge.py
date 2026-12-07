@@ -3,14 +3,55 @@
 import uuid
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.pool import NullPool
 
 from contact_ops.mcp.tools import data_quality as dq
 from tests.txn_poison_helpers import committed_db as _committed_db
+from tests.txn_poison_helpers import committed_db_template as _committed_db_template
 from tests.txn_poison_helpers import context, fail_sql, read_scalar, seed_person, seed_tenant
 
 committed_db = _committed_db
+committed_db_template = _committed_db_template
 pytestmark = pytest.mark.asyncio
+
+
+async def test_committed_clones_leave_shared_connections_and_no_rows(
+    postgres_container, committed_db_template
+):
+    shared = create_engine(
+        make_url(postgres_container).set(drivername="postgresql+psycopg2"),
+        poolclass=NullPool,
+    )
+    try:
+        with shared.connect() as conn:
+            # Keep an unrelated suite connection open throughout clone/drop.
+            assert conn.scalar(text("SELECT 1")) == 1
+            tenant_id = None
+            for _ in range(2):
+                fixture = _committed_db.__wrapped__(committed_db_template)
+                try:
+                    db = await anext(fixture)
+                    name = db.bind.url.database
+                    if tenant_id is not None:
+                        assert await db.scalar(
+                            text("SELECT count(*) FROM tenants WHERE id=:t"), {"t": tenant_id}
+                        ) == 0
+                    tenant_id = await seed_tenant(db)
+                    person_id = await seed_person(db, tenant_id)
+                    await db.commit()
+                    assert await read_scalar(
+                        db, "SELECT count(*) FROM persons WHERE id=:p", p=person_id
+                    ) == 1
+                finally:
+                    await fixture.aclose()
+                assert conn.scalar(
+                    text("SELECT count(*) FROM pg_database WHERE datname=:n"), {"n": name}
+                ) == 0
+            assert conn.scalar(text("SELECT 1")) == 1
+    finally:
+        shared.dispose()
 
 
 @pytest.mark.parametrize("kind", ["person", "organization"])

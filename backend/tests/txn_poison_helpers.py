@@ -1,11 +1,16 @@
 """Real committed PostgreSQL sessions and deterministic server-side SQL faults."""
 
 import json
+import os
+import subprocess
+import sys
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 
+import pytest
 import pytest_asyncio
-from sqlalchemy import event, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -13,30 +18,69 @@ from sqlalchemy.pool import NullPool
 from contact_ops.mcp.registry import MCPContext
 
 
+@pytest.fixture(scope="session")
+def committed_db_template(postgres_container):
+    """Migrate a private template; the suite's shared database may be in use."""
+    name = f"txn_template_{uuid.uuid4().hex}"
+    url = make_url(postgres_container).set(database=name)
+    admin = create_engine(
+        url.set(drivername="postgresql+psycopg2", database="postgres"),
+        poolclass=NullPool,
+        isolation_level="AUTOCOMMIT",
+    )
+    try:
+        with admin.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{name}" TEMPLATE template0'))
+        try:
+            # A subprocess leaves pytest's event loop and migration URL intact.
+            # Alembic exits (closing all template connections) before cloning.
+            # ConfigParser needs escaped percent signs in encoded socket URLs.
+            migration_url = url.render_as_string(hide_password=False).replace("%", "%%")
+            subprocess.run(  # noqa: S603 - fixed local migration command
+                [sys.executable, "-m", "alembic", "upgrade", "head"],
+                cwd=Path(__file__).resolve().parent.parent,
+                env={
+                    **os.environ,
+                    "MIGRATION_DATABASE_URL": migration_url,
+                },
+                check=True,
+            )
+            yield url
+        finally:
+            with admin.connect() as conn:
+                conn.execute(text(f'DROP DATABASE "{name}"'))
+    finally:
+        admin.dispose()
+
+
 @pytest_asyncio.fixture
-async def committed_db(postgres_container):
-    # Clone the migrated harness into a database owned only by this test. Real
+async def committed_db(committed_db_template):
+    # Clone the private template into a database owned only by this test. Real
     # commits remain visible to fresh connections; teardown removes all rows,
     # including append-only audit rows and trigger-created outbox records.
     name = f"txn_{uuid.uuid4().hex}"
-    url = make_url(postgres_container)
+    url = committed_db_template
     admin = create_async_engine(
         url.set(database="postgres"), poolclass=NullPool, isolation_level="AUTOCOMMIT"
     )
-    async with admin.connect() as conn:
-        await conn.execute(text(f'CREATE DATABASE "{name}" TEMPLATE "{url.database}"'))
-    engine = create_async_engine(
-        url.set(database=name),
-        poolclass=NullPool,
-        json_serializer=lambda value: json.dumps(value, default=str),
-    )
     try:
-        async with AsyncSession(engine, expire_on_commit=False) as db:
-            yield db
-    finally:
-        await engine.dispose()
         async with admin.connect() as conn:
-            await conn.execute(text(f'DROP DATABASE "{name}"'))
+            await conn.execute(text(f'CREATE DATABASE "{name}" TEMPLATE "{url.database}"'))
+        try:
+            engine = create_async_engine(
+                url.set(database=name),
+                poolclass=NullPool,
+                json_serializer=lambda value: json.dumps(value, default=str),
+            )
+            try:
+                async with AsyncSession(engine, expire_on_commit=False) as db:
+                    yield db
+            finally:
+                await engine.dispose()
+        finally:
+            async with admin.connect() as conn:
+                await conn.execute(text(f'DROP DATABASE "{name}"'))
+    finally:
         await admin.dispose()
 
 
