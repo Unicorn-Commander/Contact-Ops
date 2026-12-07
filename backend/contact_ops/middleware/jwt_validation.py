@@ -475,6 +475,9 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
         if claims is None:
             logger.warning("jwt_invalid", error="Invalid audience")
             return None
+        # Tenant authority is derived below from the verified tenant and live
+        # membership. Never accept a caller-supplied effective-role claim.
+        claims.pop("tenant_role", None)
         # 3a. The org-lookup audience and client (GATE-201) are good for the
         # service read alone, which authenticates itself outside this
         # middleware. Here they are refused on every path, onboard included.

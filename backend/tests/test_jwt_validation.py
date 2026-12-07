@@ -636,6 +636,54 @@ async def test_human_role_does_not_uplift_without_matching_active_membership(
 
 
 @pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.parametrize(
+    "active,membership_role,expected_role",
+    [(True, "member", "STAFF"), (False, None, "CLIENT")],
+)
+async def test_inbound_tenant_role_is_ignored(
+    rsa_keypair, monkeypatch, active, membership_role, expected_role
+):
+    from contact_ops.mcp.rbac import get_role
+    from contact_ops.middleware import jwt_validation
+    from contact_ops.middleware.jwt_validation import JWTValidationMiddleware
+
+    db = _MembershipDb(active=active, role=membership_role)
+
+    @asynccontextmanager
+    async def session_maker():
+        yield db
+
+    monkeypatch.setattr(jwt_validation, "async_session_maker", session_maker)
+    now = int(time.time())
+    token = _make_token(
+        {
+            "sub": "tenant-role-forger",
+            "iss": VALID_ISSUER,
+            "aud": VALID_AUD,
+            "tenant_id": str(uuid.UUID("00000000-0000-0000-0000-000000000001")),
+            "tenant_role": "ADMIN",
+            "realm_access": {"roles": []},
+            "iat": now - 60,
+            "exp": now + 300,
+            "nbf": now - 60,
+        },
+        rsa_keypair["private_pem"],
+    )
+    middleware = JWTValidationMiddleware(app, get_settings())
+    middleware._jwks = _jwks_response(rsa_keypair["jwk"])
+    middleware._jwks_expires = time.time() + 3600
+
+    result = await middleware._validate(token)
+
+    assert result is not None
+    assert get_role(result) == expected_role
+    if active:
+        assert result["tenant_role"] == expected_role
+    else:
+        assert "tenant_role" not in result
+
+
+@pytest.mark.asyncio(loop_scope="function")
 async def test_human_owner_effective_role_passes_create_person_role_gate(
     rsa_keypair, monkeypatch
 ):
