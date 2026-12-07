@@ -1499,6 +1499,16 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
             logger.warning("brigade_identity_lookup_failed", reason="scopes-not-list")
             return None
         role = str(brigade_claims.get("role") or _role_from_scopes(scopes)).upper()
+        membership_cap = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(
+            str(membership_role or "").lower()
+        )
+        if membership_cap is not None:
+            if role not in _HUMAN_ROLE_LADDER:
+                role = "CLIENT"
+            role = min(
+                (role, membership_cap),
+                key=lambda value: _HUMAN_ROLE_LADDER.get(value, 0),
+            )
         # The suite contract authorizes ingestion with contacts:read /
         # contacts:write; CO's MCP tools gate on the internal person:read /
         # person:write. Map so a federated contacts:* token satisfies them.
