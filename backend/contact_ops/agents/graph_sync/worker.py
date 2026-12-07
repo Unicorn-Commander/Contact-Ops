@@ -138,20 +138,23 @@ async def _process_row_with_savepoint(
     client: FalkorDBGraphClient,
     row: GraphOutboxRow,
 ) -> bool:
-    """Run one outbox row under a SAVEPOINT; record the failure outside it.
+    """Run one outbox row under a SAVEPOINT so a SQL error (25P02) does not
+    poison every later row in the batch.
 
-    A SQL error in the row's work aborts the transaction (25P02) and would
-    poison every later row in the batch, so the row's work runs inside
-    ``db.begin_nested()``: on failure the aborted transaction rolls back to the
-    savepoint and the session is usable again. ``process_outbox_row`` re-raises
-    so the retry/DLQ bookkeeping (attempts, last_error, status) runs *after*
-    the nested block has exited, where it cannot itself trip an aborted
-    transaction.
+    ``process_outbox_row`` handles its own non-SQL errors (FalkorDB outage,
+    projection failure) and performs the retry/DLQ bookkeeping internally.
+    This wrapper adds an outer savepoint so that if the bookkeeping itself
+    trips a SQL error (e.g. the row was already deleted by a concurrent
+    operation), the aborted transaction rolls back to the savepoint and the
+    loop continues.
     """
     try:
         async with db.begin_nested():
             return await process_outbox_row(db=db, client=client, row=row)
     except Exception as exc:
+        # The bookkeeping inside process_outbox_row failed on a real SQL
+        # error; the savepoint has already been rolled back. Record the
+        # failure on a clean session and keep draining.
         await _record_row_failure(db=db, row=row, exc=exc)
         return False
 
@@ -347,13 +350,36 @@ async def process_outbox_row(
             write = build_write(row.entity_kind, row.op, row.payload)
             await client.query(tenant_graph, write.cypher, write.params)
     except Exception as exc:
-        # Re-raise so the caller's SAVEPOINT (``begin_nested``) rolls the
-        # aborted transaction back and the retry/DLQ bookkeeping runs *after*
-        # the nested block has exited. For the current-projection path the
-        # original exception is already re-raised as a sanitized
-        # ``RuntimeError`` (no source names / graph params leak into the log
-        # or the DLQ); a plain graph write re-raises its own error.
-        raise
+        attempts = row.attempts + 1
+        decision = decide_retry(attempts)
+        await db.execute(
+            text(
+                """
+                UPDATE graph_sync_outbox
+                SET attempts = :attempts,
+                    last_attempt_at = :now,
+                    last_error = :error,
+                    status = :status
+                WHERE id = :id
+                """
+            ),
+            {
+                "id": row.id,
+                "attempts": attempts,
+                "now": datetime.now(UTC),
+                "error": str(exc)[:2000],
+                "status": decision.next_status,
+            },
+        )
+        if decision.promote_to_dlq:
+            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+        logger.warning(
+            "graph_sync_row_failed",
+            outbox_id=str(row.id),
+            attempts=attempts,
+            error=str(exc),
+        )
+        return False
 
     await db.execute(
         text(

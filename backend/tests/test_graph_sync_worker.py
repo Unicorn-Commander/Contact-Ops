@@ -10,24 +10,7 @@ from contact_ops.agents.graph_sync.worker import (
     GraphOutboxRow,
     process_outbox_row,
     promote_to_dlq,
-    _process_row_with_savepoint,
 )
-
-
-class _FakeSavepoint:
-    def __init__(self) -> None:
-        self.exc: Exception | None = None
-
-    async def __aenter__(self) -> "_FakeSavepoint":
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> bool:
-        if exc is not None:
-            # Emulate PostgreSQL: the SAVEPOINT rolls the aborted transaction
-            # back and the exception propagates to the caller.
-            self.exc = exc
-            return False
-        return True
 
 
 class FakeDB:
@@ -40,9 +23,6 @@ class FakeDB:
     async def execute(self, statement, params=None):  # type: ignore[no-untyped-def]
         self.statements.append((str(statement), params or {}))
         self.executables.append((statement, params or {}))
-
-    def begin_nested(self) -> _FakeSavepoint:  # type: ignore[no-untyped-def]
-        return _FakeSavepoint()
 
 
 class FakeClient:
@@ -116,12 +96,7 @@ async def test_process_outbox_row_marks_sent() -> None:
 async def test_process_outbox_row_promotes_after_five_failures() -> None:
     db = FakeDB()
     client = FakeClient(fail=True)
-    # process_outbox_row re-raises on failure; the drain's per-row SAVEPOINT
-    # wrapper records the retry/DLQ bookkeeping after the savepoint rolls the
-    # aborted transaction back. Exercise that contract here.
-    assert not await _process_row_with_savepoint(
-        db=db, client=client, row=_row(attempts=4)
-    )
+    assert not await process_outbox_row(db=db, client=client, row=_row(attempts=4))
     assert any("INSERT INTO graph_sync_dlq" in statement for statement, _ in db.statements)
 
 
