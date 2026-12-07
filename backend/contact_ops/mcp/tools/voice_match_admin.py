@@ -23,7 +23,12 @@ from sqlalchemy import and_, select, text
 
 from contact_ops.mcp.audit_helper import emit_action_event
 from contact_ops.mcp.errors import TENANT_MISMATCH, ToolError
-from contact_ops.mcp.rbac import ROLE_LADDER, get_role, require_role, require_scopes
+from contact_ops.mcp.rbac import (
+    ROLE_LADDER,
+    get_platform_role,
+    require_role,
+    require_scopes,
+)
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, register
 from contact_ops.models import Person
@@ -364,7 +369,7 @@ class VoiceMatchStatusOutput(ToolOutput):
 async def _handle_voice_match_status(
     ctx: MCPContext, payload: VoiceMatchStatusInput
 ) -> VoiceMatchStatusOutput:
-    caller_role = get_role(ctx.claims)
+    caller_role = get_platform_role(ctx.claims)
     target_tenant = payload.tenant_id or ctx.tenant_id
 
     if target_tenant != ctx.tenant_id:
