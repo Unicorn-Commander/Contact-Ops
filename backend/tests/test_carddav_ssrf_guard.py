@@ -271,11 +271,12 @@ def _ctx(claims: dict):
 
 def _workspace_admin_claims() -> dict:
     # What jwt_validation produces for a tenant/workspace admin: the
-    # membership role "admin" is appended to realm_access.roles as ADMIN.
+    # membership role is kept separate from the original realm roles.
     from contact_ops.middleware.jwt_validation import _append_effective_human_role
 
     claims: dict = {"realm_access": {"roles": ["STAFF"]}}
     assert _append_effective_human_role(claims, "admin") == "ADMIN"
+    assert claims["tenant_role"] == "ADMIN"
     return claims
 
 

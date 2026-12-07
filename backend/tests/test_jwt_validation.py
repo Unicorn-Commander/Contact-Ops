@@ -30,12 +30,12 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.responses import Response
 from starlette.testclient import TestClient
 
 from contact_ops.core.config import Settings, get_settings
 from contact_ops.main import app
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -568,7 +568,8 @@ async def test_human_role_is_max_of_realm_and_active_membership(
 
     assert result is not None
     assert get_role(result) == expected_role
-    assert expected_role in result["realm_access"]["roles"]
+    assert result["tenant_role"] == expected_role
+    assert result["realm_access"]["roles"] == realm_roles
     predicate_calls = [
         params for sql, params in db.calls if "user_is_active_member" in sql
     ]

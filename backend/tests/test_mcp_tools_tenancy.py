@@ -18,6 +18,7 @@ from contact_ops.mcp.tools.tenancy import (
     UpdateTenantSettingsInput,
     create_tenant,
     end_tenant_membership,
+    grant_workspace_access,
     get_tenant,
     list_tenants,
     set_tenant_membership,
@@ -97,6 +98,37 @@ async def test_update_tenant_settings_requires_admin() -> None:
             _ctx("STAFF", "tenant:write"),
             UpdateTenantSettingsInput(tenant_id=uuid.uuid4(), etag="x"),
         )
+    assert exc.value.code == INSUFFICIENT_ROLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "handler, req",
+    [
+        (
+            create_tenant,
+            CreateTenantInput(slug="new-workspace", display_name="New Workspace", owner_user_id=uuid.uuid4()),
+        ),
+        (
+            update_tenant_settings,
+            UpdateTenantSettingsInput(tenant_id=uuid.uuid4(), etag="x"),
+        ),
+        (
+            grant_workspace_access,
+            __import__("contact_ops.mcp.tools.tenancy", fromlist=["GrantWorkspaceAccessInput"]).GrantWorkspaceAccessInput(
+                user_uc_uid="fictional-member", role="member"
+            ),
+        ),
+    ],
+)
+async def test_tenant_admin_is_not_platform_admin(handler, req) -> None:
+    ctx = _ctx("CLIENT", "tenant:write membership:write")
+    from contact_ops.middleware.jwt_validation import _append_effective_human_role
+
+    ctx.claims["realm_access"] = {"roles": ["STAFF"]}
+    _append_effective_human_role(ctx.claims, "admin")
+    with pytest.raises(ToolError) as exc:
+        await handler(ctx, req)
     assert exc.value.code == INSUFFICIENT_ROLE
 
 

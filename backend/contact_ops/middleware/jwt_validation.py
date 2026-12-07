@@ -102,7 +102,7 @@ _MEMBERSHIP_ROLE_TO_REALM_ROLE = {
 def _append_effective_human_role(
     claims: dict[str, Any], membership_role: str
 ) -> str | None:
-    """Append the higher human realm/membership role without lowering claims."""
+    """Store the effective workspace role without changing realm authority."""
     membership_realm_role = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(
         str(membership_role).lower()
     )
@@ -133,37 +133,24 @@ def _append_effective_human_role(
         (realm_role, membership_realm_role),
         key=_HUMAN_ROLE_LADDER.__getitem__,
     )
-    if effective_role not in known_realm_roles:
-        roles.append(effective_role)
-    realm_access["roles"] = roles
-    claims["realm_access"] = realm_access
+    # ``realm_access.roles`` is the original platform role claim. Tenant
+    # membership authority is intentionally separate so a workspace owner
+    # cannot satisfy platform-admin checks merely by being an ADMIN here.
+    claims["tenant_role"] = effective_role
     return effective_role
 
 
 def _set_membership_role_only(claims: dict[str, Any], membership_role: str | None) -> None:
     """Make the membership role the token's ONLY tenant role (R2-4, org tenants).
 
-    Every ladder role (ADMIN/MANAGER/STAFF/CLIENT) the realm put in
-    ``realm_access.roles`` is dropped and the membership's mapped role is the
-    one left; other realm roles (offline_access, default-roles-*) stay. With
-    no active membership no ladder role is left, which reads as CLIENT.
+    The membership role is stored separately from the original realm roles.
+    With no active membership no tenant role is set, which reads as CLIENT.
     """
-    realm_access = claims.get("realm_access")
-    if not isinstance(realm_access, dict):
-        realm_access = {}
-    raw_roles = realm_access.get("roles", [])
-    if isinstance(raw_roles, str):
-        roles: list[Any] = [raw_roles]
-    elif isinstance(raw_roles, list | tuple | set):
-        roles = list(raw_roles)
-    else:
-        roles = []
-    roles = [role for role in roles if str(role).upper() not in _HUMAN_ROLE_LADDER]
     mapped = _MEMBERSHIP_ROLE_TO_REALM_ROLE.get(str(membership_role or "").lower())
     if mapped is not None:
-        roles.append(mapped)
-    realm_access["roles"] = roles
-    claims["realm_access"] = realm_access
+        claims["tenant_role"] = mapped
+    else:
+        claims.pop("tenant_role", None)
 
 
 class JWTValidationMiddleware(BaseHTTPMiddleware):

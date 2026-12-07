@@ -39,6 +39,7 @@ from contact_ops.mcp.idempotency import check_or_register, store_result
 from contact_ops.mcp.rbac import (
     get_role,
     require_role,
+    require_platform_role,
     require_scopes,
     require_tenant_access,
 )
@@ -275,7 +276,7 @@ class CreateTenantOutput(ToolOutput):
 
 
 async def create_tenant(ctx: MCPContext, req: CreateTenantInput) -> CreateTenantOutput:
-    require_role(ctx, "ADMIN")
+    require_platform_role(ctx, "ADMIN")
     require_scopes(ctx, ["tenant:write"])
 
     cached = await check_or_register(
@@ -423,7 +424,7 @@ class UpdateTenantSettingsOutput(ToolOutput):
 async def update_tenant_settings(
     ctx: MCPContext, req: UpdateTenantSettingsInput
 ) -> UpdateTenantSettingsOutput:
-    require_role(ctx, "ADMIN")
+    require_platform_role(ctx, "ADMIN")
     require_scopes(ctx, ["tenant:write"])
     _require_target_tenant(ctx, req.tenant_id)
 
@@ -609,7 +610,7 @@ async def grant_workspace_access(
     only grant into the workspace their session is bound to. HIPAA workspaces require
     a consent_basis (mirrors set_tenant_membership / design §3.6).
     """
-    require_role(ctx, "ADMIN")
+    require_platform_role(ctx, "ADMIN")
     require_scopes(ctx, ["tenant:write", "membership:write"])
 
     tenant = await _load_tenant(ctx, ctx.tenant_id)
