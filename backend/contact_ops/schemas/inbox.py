@@ -162,6 +162,8 @@ class ApproveProposalInput(BaseModel):
 
 
 class ApproveProposalOutput(BaseModel):
+    # None means no graph sync was attempted (e.g. the person already existed).
+    graph_synced: bool | None = None
     applied: bool
     action_event_id: uuid.UUID
     inbox_decision_id: uuid.UUID
@@ -242,6 +244,8 @@ class BulkApproveInput(BaseModel):
 
 
 class BulkApproveOutput(BaseModel):
+    # Applied proposal ids whose advisory graph sync failed.
+    graph_sync_failed: list[uuid.UUID] = Field(default_factory=list)
     applied: int
     skipped: list[uuid.UUID]
     reasons: dict[str, BulkSkipReason]
