@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 import pytest_asyncio
 from sqlalchemy import event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -14,16 +15,29 @@ from contact_ops.mcp.registry import MCPContext
 
 @pytest_asyncio.fixture
 async def committed_db(postgres_container):
-    # Use the repository's migrated PG harness, but no enclosing rollback:
-    # assertions from fresh connections must see actual durable commits.
+    # Clone the migrated harness into a database owned only by this test. Real
+    # commits remain visible to fresh connections; teardown removes all rows,
+    # including append-only audit rows and trigger-created outbox records.
+    name = f"txn_{uuid.uuid4().hex}"
+    url = make_url(postgres_container)
+    admin = create_async_engine(
+        url.set(database="postgres"), poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    async with admin.connect() as conn:
+        await conn.execute(text(f'CREATE DATABASE "{name}" TEMPLATE "{url.database}"'))
     engine = create_async_engine(
-        postgres_container,
+        url.set(database=name),
         poolclass=NullPool,
         json_serializer=lambda value: json.dumps(value, default=str),
     )
-    async with AsyncSession(engine, expire_on_commit=False) as db:
-        yield db
-    await engine.dispose()
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            yield db
+    finally:
+        await engine.dispose()
+        async with admin.connect() as conn:
+            await conn.execute(text(f'DROP DATABASE "{name}"'))
+        await admin.dispose()
 
 
 async def seed_tenant(db):
