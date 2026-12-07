@@ -80,52 +80,80 @@ async def drain_pending_outbox(
         rows = await claim_pending_rows(db=db, batch_size=batch_size)
         processed = 0
         for row in rows:
-            try:
-                # Per-row SAVEPOINT: a SQL error in the row's work aborts the
-                # transaction (25P02) and would poison every later row in the
-                # batch; roll back to the savepoint and keep draining.
-                async with db.begin_nested():
-                    if await process_outbox_row(db=db, client=graph_client, row=row):
-                        processed += 1
-            except Exception as exc:
-                # The nested block rolled the aborted transaction back to its
-                # savepoint, so the session is usable again; record the
-                # failure (attempts, last_error, status) with the same policy
-                # as before.
-                attempts = row.attempts + 1
-                decision = decide_retry(attempts)
-                await db.execute(
-                    text(
-                        """
-                        UPDATE graph_sync_outbox
-                        SET attempts = :attempts,
-                            last_attempt_at = :now,
-                            last_error = :error,
-                            status = :status
-                        WHERE id = :id
-                        """
-                    ),
-                    {
-                        "id": row.id,
-                        "attempts": attempts,
-                        "now": datetime.now(UTC),
-                        "error": str(exc)[:2000],
-                        "status": decision.next_status,
-                    },
-                )
-                if decision.promote_to_dlq:
-                    await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
-                logger.warning(
-                    "graph_sync_row_failed",
-                    outbox_id=str(row.id),
-                    attempts=attempts,
-                    error=str(exc),
-                )
+            if await _process_row_with_savepoint(
+                db=db, client=graph_client, row=row
+            ):
+                processed += 1
         await db.commit()
         return processed
     finally:
         if own_client:
             await graph_client.close()
+
+
+async def _record_row_failure(
+    *,
+    db: AsyncSession,
+    row: GraphOutboxRow,
+    exc: Exception,
+) -> None:
+    """Bump attempts / set last_error / status, promoting to the DLQ at the
+    retry ceiling. Must run on a usable session (outside any SAVEPOINT that
+    may have just been rolled back by a 25P02 abort).
+    """
+    attempts = row.attempts + 1
+    decision = decide_retry(attempts)
+    await db.execute(
+        text(
+            """
+            UPDATE graph_sync_outbox
+            SET attempts = :attempts,
+                last_attempt_at = :now,
+                last_error = :error,
+                status = :status
+            WHERE id = :id
+            """
+        ),
+        {
+            "id": row.id,
+            "attempts": attempts,
+            "now": datetime.now(UTC),
+            "error": str(exc)[:2000],
+            "status": decision.next_status,
+        },
+    )
+    if decision.promote_to_dlq:
+        await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+    logger.warning(
+        "graph_sync_row_failed",
+        outbox_id=str(row.id),
+        attempts=attempts,
+        error=str(exc),
+    )
+
+
+async def _process_row_with_savepoint(
+    *,
+    db: AsyncSession,
+    client: FalkorDBGraphClient,
+    row: GraphOutboxRow,
+) -> bool:
+    """Run one outbox row under a SAVEPOINT; record the failure outside it.
+
+    A SQL error in the row's work aborts the transaction (25P02) and would
+    poison every later row in the batch, so the row's work runs inside
+    ``db.begin_nested()``: on failure the aborted transaction rolls back to the
+    savepoint and the session is usable again. ``process_outbox_row`` re-raises
+    so the retry/DLQ bookkeeping (attempts, last_error, status) runs *after*
+    the nested block has exited, where it cannot itself trip an aborted
+    transaction.
+    """
+    try:
+        async with db.begin_nested():
+            return await process_outbox_row(db=db, client=client, row=row)
+    except Exception as exc:
+        await _record_row_failure(db=db, row=row, exc=exc)
+        return False
 
 
 async def _resolve_tenant_graph(*, db: AsyncSession, tenant_id: UUID) -> TenantGraph | None:
@@ -318,11 +346,13 @@ async def process_outbox_row(
         else:
             write = build_write(row.entity_kind, row.op, row.payload)
             await client.query(tenant_graph, write.cypher, write.params)
-    except Exception:
+    except Exception as exc:
         # Re-raise so the caller's SAVEPOINT (``begin_nested``) rolls the
-        # aborted transaction back to its savepoint. The drain loop records
-        # the failure (attempts, last_error, status) after the nested block
-        # has exited, where the session is usable again.
+        # aborted transaction back and the retry/DLQ bookkeeping runs *after*
+        # the nested block has exited. For the current-projection path the
+        # original exception is already re-raised as a sanitized
+        # ``RuntimeError`` (no source names / graph params leak into the log
+        # or the DLQ); a plain graph write re-raises its own error.
         raise
 
     await db.execute(

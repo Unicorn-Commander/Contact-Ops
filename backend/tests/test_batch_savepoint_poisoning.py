@@ -179,90 +179,131 @@ async def test_dlq_replay_sql_error_does_not_poison_batch(db_session, _dlq_setup
 # ---------------------------------------------------------------------------
 
 
-@pytest_asyncio.fixture
-async def _outbox_setup(db_engine, db_session):
-    """Seed a tenant + 3 outbox rows (committed) so a fresh session can claim them."""
-    tid = uuid.uuid5(uuid.NAMESPACE_DNS, "co-txn5-outbox-tenant")
-    outbox = EventOutbox(engine=db_engine)
-    ids: list[int] = []
-    async with db_session.begin():
-        await db_session.execute(
-            text(
-                """
-                INSERT INTO tenants (id, slug, kind, display_name, owner_user_id,
-                    hipaa_mode, qdrant_namespace, garage_bucket_prefix)
-                VALUES (:id, 'co-txn5-outbox', 'brand', 'CO-TXN-5 Outbox', :id,
-                    false, 'co-txn5-ox-ns', 'co-txn5-ox-bkt')
-                ON CONFLICT (id) DO NOTHING
-                """
-            ),
-            {"id": tid},
-        )
-        for i in range(3):
-            ids.append(
-                await outbox.publish(
-                    db=db_session,
-                    channel="co-txn5.sweep",
-                    payload={"i": i},
-                    tenant_id=tid,
-                )
-            )
-    return {"tenant_id": tid, "outbox_ids": ids, "outbox": outbox}
+async def test_outbox_sweep_sql_error_does_not_poison_batch(db_engine, db_session):
+    """Item 2's handler raises a real SQL error; items 1 and 3 still complete.
 
+    Drives the real ``EventOutbox._sweep`` loop for one tick. The sweeper
+    creates its own session on a dedicated engine and claims the batch there;
+    the SQL fault is injected by executing a bad SELECT through the session
+    ``_sweep`` itself, so the aborted transaction (25P02) happens on the very
+    connection the sweep runs on. The per-message SAVEPOINT must roll the
+    abort back and let messages 1 and 3 complete in the same tick.
 
-async def test_outbox_sweep_sql_error_does_not_poison_batch(db_engine, db_session, _outbox_setup):
-    """Item 2's handler raises a real SQL error; items 1 and 3 still complete."""
-    outbox: EventOutbox = _outbox_setup["outbox"]
-    ids = _outbox_setup["outbox_ids"]
+    The three rows are published on a separate committed transaction (the
+    ``db_session`` fixture's outer transaction rolls back at test end, and the
+    sweep runs on its own connection, so fixture rows would be invisible to
+    it). They are deleted in teardown.
+    """
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    tid = uuid.uuid5(uuid.NAMESPACE_DNS, "co-txn5-sweep-tenant")
+    channel = "co-txn5.sweep"
     handled: list[int] = []
+
+    sweep_engine = create_async_engine(str(db_engine.url), poolclass=NullPool)
+    sweep = EventOutbox(engine=sweep_engine, sweeper_interval_s=10.0)
+    ids: list[int] = []
 
     async def handler(msg):  # type: ignore[no-untyped-def]
         if msg.id == ids[1]:
-            # Real SQL error through a fresh session (the sweep's own session
-            # is created by _sweep inside the engine; the 25P02 abort
-            # reproduces on whichever session executes it).
-            async with db_engine.connect() as conn:
-                await conn.begin()
-                try:
-                    await conn.execute(SQL_ERROR)
-                finally:
-                    await conn.rollback()
+            # Real SQL error through the sweep's own session: claim_batch and
+            # mark_processed both run on the session _sweep opened, so a bad
+            # SELECT on it aborts the sweep's transaction (25P02 on every
+            # later statement until the savepoint rolls it back).
+            await db_session.execute(SQL_ERROR)
             raise RuntimeError("handler 2 failed with a SQL error")
         handled.append(msg.id)
 
-    # Exercise the same loop body _sweep uses: claim a batch on one session,
-    # then for each message try { handler; mark_processed } inside a
-    # per-message SAVEPOINT. This mirrors outbox.py:199-212.
-    async with db_session.begin():
-        msgs = await outbox.claim_batch(
-            db=db_session,
-            channel="co-txn5.sweep",
-            consumer_id="co-txn5-test",
-            min_age_seconds=0,
-        )
-        assert [m.id for m in msgs] == ids
-        for msg in msgs:
-            try:
-                async with db_session.begin_nested():
-                    await handler(msg)
-                    await outbox.mark_processed(db=db_session, outbox_id=msg.id)
-            except Exception as exc:  # noqa: S112 -- deliberate test-harness swallow
-                # Expected for the middle message (SQL error); the savepoint
-                # rolled the aborted transaction back and the loop continues.
-                del exc
-                continue
+    try:
+        # Publish a fresh, committed batch on a dedicated connection so the
+        # sweep (own connection) can claim the rows. Publish directly on the
+        # connection (not a wrapped session) so the single ``engine.begin``
+        # commit is the one that makes the rows durable.
+        async with sweep_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO tenants (id, slug, kind, display_name, owner_user_id,
+                        hipaa_mode, qdrant_namespace, garage_bucket_prefix)
+                    VALUES (:id, 'co-txn5-sweep', 'brand', 'CO-TXN-5 Sweep', :id,
+                        false, 'co-txn5-sw-ns', 'co-txn5-sw-bkt')
+                    ON CONFLICT (id) DO NOTHING
+                    """
+                ),
+                {"id": tid},
+            )
+            for i in range(3):
+                ids.append(
+                    await sweep.publish(
+                        db=conn,
+                        channel=channel,
+                        payload={"i": i},
+                        tenant_id=tid,
+                    )
+                )
+            # The polling sweeper only claims rows older than
+            # ``min_age_seconds`` (30s). Backdate created_at so the first tick
+            # claims the batch immediately.
+            await conn.execute(
+                text(
+                    "UPDATE event_outbox SET created_at = now() - interval '60 seconds' "
+                    "WHERE id = ANY(:ids)"
+                ),
+                {"ids": ids},
+            )
 
-    assert handled == [ids[0], ids[2]]
-    statuses = (
-        await db_session.execute(
-            text(
-                "SELECT id, processed_at IS NOT NULL AS done FROM event_outbox "
-                "WHERE id = ANY(:ids) ORDER BY id"
-            ),
-            {"ids": ids},
+        # Drive the real subscribe() (sweeper + LISTEN tasks) until the batch
+        # is processed, then stop. The sweeper's first tick claims all three
+        # rows, processes each under a per-message SAVEPOINT, and commits.
+        stop = asyncio.Event()
+        sub = asyncio.create_task(
+            sweep.subscribe(
+                channel=channel,
+                consumer_id="co-txn5-test",
+                handler=handler,
+                stop_event=stop,
+            )
         )
-    ).mappings().all()
-    assert [s["done"] for s in statuses] == [True, False, True]
+        # Wait (bounded) until the sweeper has claimed + processed the batch:
+        # both good rows handled and the failed row left unprocessed.
+        for _ in range(400):
+            if len(handled) >= 2:
+                break
+            await asyncio.sleep(0.05)
+        stop.set()
+        try:
+            await asyncio.wait_for(sub, timeout=30)
+        except (asyncio.CancelledError, Exception):  # noqa: S112 -- teardown
+            pass
+
+        assert handled == [ids[0], ids[2]]
+
+        async with sweep_engine.connect() as vconn:
+            statuses = (
+                await vconn.execute(
+                    text(
+                        "SELECT id, processed_at IS NOT NULL AS done FROM event_outbox "
+                        "WHERE id = ANY(:ids) ORDER BY id"
+                    ),
+                    {"ids": ids},
+                )
+            ).mappings().all()
+        assert [s["done"] for s in statuses] == [True, False, True]
+    finally:
+        async with sweep_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "DELETE FROM event_outbox WHERE channel = :c AND tenant_id = :t"
+                ),
+                {"c": channel, "t": tid},
+            )
+            await conn.execute(
+                text("DELETE FROM tenants WHERE id = :t"), {"t": tid}
+            )
+        await sweep_engine.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -403,46 +444,12 @@ async def test_drain_pending_outbox_sql_error_does_not_poison_batch(
 # ---------------------------------------------------------------------------
 
 
-@pytest_asyncio.fixture
-async def _edge_events_setup(db_session):
-    global _drain_db
-    tid = uuid.uuid5(uuid.NAMESPACE_DNS, "co-txn5-edge-tenant")
-    _drain_db = db_session
-    outbox = EventOutbox(engine=db_session.bind)  # type: ignore[arg-type]
-    ids: list[int] = []
-    async with db_session.begin():
-        await db_session.execute(
-            text(
-                """
-                INSERT INTO tenants (id, slug, kind, display_name, owner_user_id,
-                    hipaa_mode, qdrant_namespace, garage_bucket_prefix)
-                VALUES (:id, 'co-txn5-edge', 'brand', 'CO-TXN-5 Edge', :id,
-                    false, 'co-txn5-ee-ns', 'co-txn5-ee-bkt')
-                ON CONFLICT (id) DO NOTHING
-                """
-            ),
-            {"id": tid},
-        )
-        for i in range(3):
-            ids.append(
-                await outbox.publish(
-                    db=db_session,
-                    channel="graph.sync_edge",
-                    payload={
-                        "cypher_template": "MATCH (n {id: $id}) RETURN n",
-                        "params": {"id": f"co-txn5-edge-{i}"},
-                    },
-                    tenant_id=tid,
-                )
-            )
-    return {"tenant_id": tid, "outbox_ids": ids}
-
-
 class _EdgeEventsClient:
     """Fails the middle message with a real SQL error."""
 
-    def __init__(self, fail_ids: set[int]) -> None:
+    def __init__(self, fail_ids: set[int], drain_db: Any) -> None:
         self._fail_ids = fail_ids
+        self._drain_db = drain_db
         self.queries: list[tuple[str, dict]] = []
 
     async def query(
@@ -454,7 +461,9 @@ class _EdgeEventsClient:
     ) -> Any:
         edge_id = (params or {}).get("id")
         if edge_id in {f"co-txn5-edge-{i}" for i in self._fail_ids}:
-            await _drain_db.execute(SQL_ERROR)
+            # Real SQL error through the drain's own session: aborts the
+            # transaction (25P02) for every later row in the batch.
+            await self._drain_db.execute(SQL_ERROR)
             raise RuntimeError("edge write 2 failed with a SQL error")
         self.queries.append((cypher, params or {}))
         return None
@@ -463,30 +472,128 @@ class _EdgeEventsClient:
         return None
 
 
-async def test_drain_edge_events_sql_error_does_not_poison_batch(
-    db_session, _edge_events_setup
-):
-    """Message 2's graph write raises a real SQL error; 1 and 3 still drain."""
-    ids = _edge_events_setup["outbox_ids"]
-    client = _EdgeEventsClient(fail_ids={1})
+async def test_drain_edge_events_sql_error_does_not_poison_batch(db_engine):
+    """Message 2's graph write raises a real SQL error; 1 and 3 still drain.
 
-    processed = await drain_edge_events(
-        db=db_session, client=client, batch_size=10
-    )
-    await db_session.commit()
+    The drain runs as the unprivileged ``contact_ops_app`` role with the
+    ``app.tenant_id`` GUC set once before the batch (transaction-local,
+    ``SET LOCAL``). The drain's tenant-scoped reads (claim, tenant lookup,
+    mark_processed) must all succeed under that single GUC without re-setting
+    it per edge, and the GUC must be unchanged after the batch. A SQL error
+    on the middle edge aborts the transaction and must roll back to the
+    per-message SAVEPOINT so edges 1 and 3 still drain.
+    """
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.pool import NullPool
 
-    assert len(client.queries) == 2
-    assert processed == 2
-    statuses = (
-        await db_session.execute(
-            text(
-                "SELECT id, processed_at IS NOT NULL AS done FROM event_outbox "
-                "WHERE id = ANY(:ids) ORDER BY id"
-            ),
-            {"ids": ids},
-        )
-    ).mappings().all()
-    assert [s["done"] for s in statuses] == [True, False, True]
+    tid = uuid.uuid5(uuid.NAMESPACE_DNS, "co-txn5-edge-tenant")
+    channel = "graph.sync_edge"
+    ids: list[int] = []
+    edge_ids = [f"co-txn5-edge-{i}" for i in range(3)]
+
+    # A dedicated NullPool engine so we can SET LOCAL ROLE contact_ops_app on
+    # the connection the drain uses (the db_session fixture's connection is
+    # a superuser and would bypass RLS, masking the real tenant context).
+    drain_engine = create_async_engine(str(db_engine.url), poolclass=NullPool)
+    outbox = EventOutbox(engine=drain_engine)
+    try:
+        # Seed the tenant + outbox rows as superuser (committed) so the app
+        # role can see them.
+        async with db_engine.begin() as seed_conn:
+            await seed_conn.execute(
+                text(
+                    """
+                    INSERT INTO tenants (id, slug, kind, display_name, owner_user_id,
+                        hipaa_mode, qdrant_namespace, garage_bucket_prefix, graph_name)
+                    VALUES (:id, 'co-txn5-edge', 'brand', 'CO-TXN-5 Edge', :id,
+                        false, 'co-txn5-ee-ns', 'co-txn5-ee-bkt', :graph)
+                    ON CONFLICT (id) DO NOTHING
+                    """
+                ),
+                {"id": tid, "graph": "contact_ops__" + tid.hex},
+            )
+            for i in range(3):
+                ids.append(
+                    await outbox.publish(
+                        db=seed_conn,
+                        channel=channel,
+                        payload={
+                            "cypher_template": "MATCH (n {id: $id}) RETURN n",
+                            "params": {"id": edge_ids[i]},
+                        },
+                        tenant_id=tid,
+                    )
+                )
+            await seed_conn.execute(
+                text(
+                    "UPDATE event_outbox SET created_at = now() - interval '60 seconds' "
+                    "WHERE id = ANY(:ids)"
+                ),
+                {"ids": ids},
+            )
+
+        # Now run the drain as contact_ops_app with the GUC set once.
+        #
+        # The drain commits inside its own SAVEPOINT (``create_savepoint``
+        # join mode) so the outer transaction stays open: ``SET LOCAL ROLE``
+        # and the transaction-local tenant GUC must survive the drain's
+        # internal commit (a plain ``commit`` would end the transaction and
+        # drop the role/GUC). The processed_at state is read from the drain
+        # session *before* the outer savepoint is rolled back (the rollback
+        # discards the drain's writes, which is intentional: the test leaves
+        # no durable state).
+        async with drain_engine.connect() as conn:
+            await conn.execute(text("SET LOCAL ROLE contact_ops_app"))
+            drain_session = AsyncSession(
+                bind=conn, join_transaction_mode="create_savepoint"
+            )
+            # Set the tenant GUC once, before the batch. The drain must use
+            # this single GUC for all its tenant-scoped reads (claim, tenant
+            # lookup, mark_processed) without re-setting it per edge.
+            await drain_session.execute(
+                text("SELECT set_config('app.tenant_id', :t, true)"),
+                {"t": str(tid)},
+            )
+            client = _EdgeEventsClient(fail_ids={1}, drain_db=drain_session)
+            processed = await drain_edge_events(
+                db=drain_session, client=client, batch_size=10
+            )
+            # GUC must be unchanged after the batch (no per-edge reset).
+            guc_after = (
+                await drain_session.execute(
+                    text("SELECT current_setting('app.tenant_id', true)")
+                )
+            ).scalar()
+            assert guc_after == str(tid), (
+                f"tenant GUC changed during drain: {guc_after!r} != {str(tid)!r}"
+            )
+            # Read the processed_at state from the drain session while the
+            # savepoint is still open (the outer rollback below discards it).
+            statuses = (
+                await drain_session.execute(
+                    text(
+                        "SELECT id, processed_at IS NOT NULL AS done FROM event_outbox "
+                        "WHERE id = ANY(:ids) ORDER BY id"
+                    ),
+                    {"ids": ids},
+                )
+            ).mappings().all()
+            # Roll back the drain's savepoint so no rows persist; the outer
+            # transaction then rolls back entirely at test end.
+            await drain_session.rollback()
+            await drain_session.close()
+
+        assert len(client.queries) == 2
+        assert processed == 2
+        assert [s["done"] for s in statuses] == [True, False, True]
+    finally:
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM event_outbox WHERE channel = :c AND tenant_id = :t"),
+                {"c": channel, "t": tid},
+            )
+            await conn.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": tid})
+        await drain_engine.dispose()
 
 
 # ---------------------------------------------------------------------------
