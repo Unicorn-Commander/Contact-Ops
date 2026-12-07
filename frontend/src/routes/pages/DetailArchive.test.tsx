@@ -35,6 +35,19 @@ vi.mock("@/components/domain/PersonNamesEditor", () => ({ PersonNamesEditor: () 
 
 const refused = (message: string) => new MCPError("FORBIDDEN", message);
 
+// Load the route modules at collection time, not inside the tests: the dynamic
+// import cost (transform + evaluate of the whole People/Orgs graph) counted
+// against vitest's 5 s per-test timeout and blew it under CI runner load
+// (CO-FLAKE-DETAILARCHIVE-1, PR #85 run 16276). vi.mock above is hoisted, so
+// the modules still see every stub below.
+const { PersonDetailRoute } = await import("@/routes/pages/People");
+const { OrgDetailRoute } = await import("@/routes/pages/Orgs");
+
+// Explicit waits well under the per-test timeout below, so a regression fails
+// with a clear assertion instead of a bare test timeout.
+const WAIT_MS = 4_000;
+const TEST_TIMEOUT_MS = 15_000;
+
 describe("CNT-5 — person/org detail actions surface failures", () => {
   beforeEach(() => {
     toastError.mockReset();
@@ -57,32 +70,34 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     vi.spyOn(tools, "searchPeople").mockResolvedValue({ items: [], count: 0 } as never);
   });
 
-  it("a refused person archive shows one error and stays on the person", async () => {
+  it("a refused person archive shows one error and stays on the person", { timeout: TEST_TIMEOUT_MS }, async () => {
     params.id = "person-1";
     const archive = vi.spyOn(tools, "archivePerson").mockRejectedValue(refused("archive_person refused"));
-    const { PersonDetailRoute } = await import("@/routes/pages/People");
+    // delay: null dispatches the pointer sequence synchronously; the default
+    // per-event setTimeout made this click a real-timer race under load.
+    const user = userEvent.setup({ delay: null });
     render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
-    await screen.findByRole("heading", { name: "Ada Example" });
+    await screen.findByRole("heading", { name: "Ada Example" }, { timeout: WAIT_MS });
 
-    await userEvent.click(screen.getByRole("button", { name: "Archive" }));
+    await user.click(screen.getByRole("button", { name: "Archive" }));
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1), { timeout: WAIT_MS });
     expect(toastError).toHaveBeenCalledWith("Couldn't archive this person: archive_person refused");
     expect(archive).toHaveBeenCalledWith({ person_id: "person-1", reason: "other" }, "test-token");
     expect(navigate).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: "Ada Example" })).toBeInTheDocument();
   });
 
-  it("a successful person archive still navigates back to the list", async () => {
+  it("a successful person archive still navigates back to the list", { timeout: TEST_TIMEOUT_MS }, async () => {
     params.id = "person-1";
     vi.spyOn(tools, "archivePerson").mockResolvedValue({ ok: true });
-    const { PersonDetailRoute } = await import("@/routes/pages/People");
+    const user = userEvent.setup({ delay: null });
     render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
-    await screen.findByRole("heading", { name: "Ada Example" });
+    await screen.findByRole("heading", { name: "Ada Example" }, { timeout: WAIT_MS });
 
-    await userEvent.click(screen.getByRole("button", { name: "Archive" }));
+    await user.click(screen.getByRole("button", { name: "Archive" }));
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: "/people" }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: "/people" }), { timeout: WAIT_MS });
     expect(toastError).not.toHaveBeenCalled();
   });
 
@@ -91,7 +106,6 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     const setCategory = vi
       .spyOn(tools, "setRelationshipCategory")
       .mockRejectedValue(refused("set_relationship_category refused"));
-    const { PersonDetailRoute } = await import("@/routes/pages/People");
     render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
     await screen.findByRole("heading", { name: "Ada Example" });
 
@@ -110,7 +124,6 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     const archive = vi
       .spyOn(tools, "archiveOrganization")
       .mockRejectedValue(refused("archive_organization refused"));
-    const { OrgDetailRoute } = await import("@/routes/pages/Orgs");
     render(<OrgDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
     await screen.findByRole("heading", { name: "Example Org" });
 
@@ -127,7 +140,6 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
     params.id = "person-1";
     vi.spyOn(tools, "archivePerson").mockRejectedValue(new UnauthorizedError());
     const setCategory = vi.spyOn(tools, "setRelationshipCategory").mockRejectedValue(new UnauthorizedError());
-    const { PersonDetailRoute } = await import("@/routes/pages/People");
     const view = render(<PersonDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
     await screen.findByRole("heading", { name: "Ada Example" });
 
@@ -140,7 +152,6 @@ describe("CNT-5 — person/org detail actions surface failures", () => {
 
     params.id = "org-1";
     const archiveOrg = vi.spyOn(tools, "archiveOrganization").mockRejectedValue(new UnauthorizedError());
-    const { OrgDetailRoute } = await import("@/routes/pages/Orgs");
     render(<OrgDetailRoute />, { wrapper: withQueryClient(makeTestQueryClient()) });
     await screen.findByRole("heading", { name: "Example Org" });
     await userEvent.click(screen.getByRole("button", { name: "Archive" }));
