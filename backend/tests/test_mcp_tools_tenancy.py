@@ -200,23 +200,6 @@ class _FakeDb:
         return _Result(self._results.pop(0))
 
 
-class _FakeTenantDb:
-    def __init__(self, tenant: Any, role: str | None) -> None:
-        self.tenant = tenant
-        self.role = role
-
-    async def execute(self, statement: Any, *_a: Any, **_k: Any) -> _Result:
-        if "user_tenant_membership" in str(statement):
-            return _Result([(self.role,)] if self.role is not None else [])
-        return _Result([])
-
-    async def get(self, _model: Any, _tenant_id: uuid.UUID) -> Any:
-        return self.tenant
-
-    async def scalar(self, _statement: Any) -> int:
-        return 0
-
-
 def _tenant(tid: uuid.UUID, slug: str) -> Any:
     from types import SimpleNamespace
 
@@ -251,12 +234,12 @@ async def test_list_tenants_projects_non_home_membership_as_label_only() -> None
     member_id = uuid.UUID("00000000-0000-0000-0000-000000000002")
     ctx = _ctx("CLIENT", "tenant:read")
     ctx.db = cast(Any, _FakeDb(
-        [_tenant(member_id, "member-workspace")],
+        [_tenant(home_id, "home")],
         [(home_id, "admin"), (member_id, "member")],
-        [],
+        [_tenant(member_id, "member-workspace")],
     ))
     out = await list_tenants(ctx, ListTenantsInput())
-    assert set(out.items[0]) == {
+    assert set(out.items[1]) == {
         "tenant_id", "slug", "display_name", "kind", "role", "is_membership"
     }
 

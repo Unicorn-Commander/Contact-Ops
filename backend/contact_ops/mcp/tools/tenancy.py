@@ -150,11 +150,6 @@ def _tenant_label_only(tenant: Tenant, role: str | None) -> dict[str, Any]:
     }
 
 
-def _is_home_workspace(ctx: MCPContext, tenant: Tenant) -> bool:
-    """Return whether a tenant is in the caller's home/child workspace set."""
-    return tenant.id == ctx.tenant_id or tenant.parent_tenant_id == ctx.tenant_id
-
-
 # ---------------------------------------------------------------------------
 # list_tenants
 # ---------------------------------------------------------------------------
@@ -206,13 +201,10 @@ async def list_tenants(ctx: MCPContext, req: ListTenantsInput) -> ListTenantsOut
             )
         ).all()
         mem_roles = {row[0]: row[1] for row in mem_rows}
-    items = []
-    for tenant in home:
-        role = mem_roles.get(tenant.id)
-        if _is_home_workspace(ctx, tenant):
-            items.append({**_tenant_summary(tenant), "role": role})
-        else:
-            items.append(_tenant_label_only(tenant, role))
+    items = [
+        {**_tenant_summary(tenant), "role": mem_roles.get(tenant.id)}
+        for tenant in home
+    ]
     next_cursor = home[-1].slug if len(rows) > req.limit and home else None
 
     # Phase 4.3: append the caller's OTHER active-membership workspaces (label-only,
@@ -394,17 +386,8 @@ async def get_tenant(ctx: MCPContext, req: GetTenantInput) -> GetTenantOutput:
         .select_from(Organization)
         .where(Organization.canonical_owner_tenant_id == tenant.id)
     )
-    tenant_payload = (
-        _tenant_summary(tenant)
-        if (
-            _is_home_workspace(ctx, tenant)
-            or membership_role is None
-            or get_platform_role(ctx.claims) == "ADMIN"
-        )
-        else _tenant_label_only(tenant, membership_role)
-    )
     return GetTenantOutput(
-        tenant=tenant_payload,
+        tenant=_tenant_summary(tenant),
         person_count=int(person_count or 0),
         organization_count=int(org_count or 0),
     )
