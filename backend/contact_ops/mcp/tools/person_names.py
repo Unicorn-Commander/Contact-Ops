@@ -9,11 +9,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from contact_ops.mcp.audit_helper import emit_action_event
-from contact_ops.mcp.errors import DUPLICATE_RECORD, VALIDATION_FAILED, ToolError
+from contact_ops.mcp.errors import DUPLICATE_RECORD, PERSON_NOT_FOUND, VALIDATION_FAILED, ToolError
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
 from contact_ops.mcp.tools.common import ToolOutput, load_person, now_utc, register
-from contact_ops.models import Person, PersonName
+from contact_ops.models import Person, PersonName, Source
 from contact_ops.models.enums import NameType
 
 NameTypeLiteral = Literal["legal", "preferred", "nickname", "aka", "former", "maiden", "stage"]
@@ -168,6 +168,15 @@ async def add_person_name(ctx: MCPContext, req: AddPersonNameInput) -> PersonNam
     value = req.value.strip()
     if not value:
         raise ToolError(VALIDATION_FAILED, "name value is required")
+    if req.source_id is not None:
+        source = await ctx.db.scalar(
+            select(Source).where(
+                Source.id == req.source_id,
+                Source.tenant_id == ctx.tenant_id,
+            )
+        )
+        if source is None:
+            raise ToolError(PERSON_NOT_FOUND, "source not found", retryable=False)
     name_type = NameType(req.name_type)
     existing = await ctx.db.scalar(
         select(PersonName).where(
