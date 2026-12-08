@@ -979,8 +979,9 @@ async def test_dlq_promotion_failure_is_bounded_and_alertable(
     DLQ entry (the orphaned-dlq alert), `graph_sync_dlq_promotion_exhausted`
     logs at error level, and no further drain claims it.
     """
-    import contact_ops.agents.graph_sync.worker as worker_module
     from structlog.testing import capture_logs
+
+    import contact_ops.agents.graph_sync.worker as worker_module
 
     async with _own_engine(db_engine) as engine:
         tid = await _seed_tenant(engine, "promloop")
