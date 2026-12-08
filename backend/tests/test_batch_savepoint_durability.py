@@ -278,7 +278,9 @@ class _SqlFailingGraphClient:
         return None
 
 
-async def _seed_graph_rows(engine: Any, tid: UUID, attempts: list[int]):
+async def _seed_graph_rows(
+    engine: Any, tid: UUID, attempts: list[int], projection: str | None = None
+):
     row_ids: list[UUID] = []
     entity_ids: list[UUID] = []
     async with engine.begin() as conn:
@@ -297,6 +299,8 @@ async def _seed_graph_rows(engine: Any, tid: UUID, attempts: list[int]):
                 "confidence": 1.0,
                 "provenance_event_id": None,
             }
+            if projection is not None:
+                payload["projection"] = projection
             await conn.execute(
                 text(
                     """
@@ -452,8 +456,13 @@ class _Ctx:
 async def test_dedup_tie_breaker_good_edges_durable_after_commit(
     db_engine, monkeypatch: pytest.MonkeyPatch
 ):
+    """Runs as contact_ops_app (RLS applies) with the tenant GUC set ONCE,
+    transaction-local. The middle item switches the GUC to another tenant and
+    then raises a real SQL error; the savepoint rollback must restore the GUC
+    so the third pair still loads and every person stays visible."""
     async with _own_engine(db_engine) as engine:
         tid = await _seed_tenant(engine, "dedup")
+        other_tid = uuid.uuid4()
         pids = [uuid.uuid4() for _ in range(6)]
         try:
             async with engine.begin() as conn:
@@ -469,25 +478,46 @@ async def test_dedup_tie_breaker_good_edges_durable_after_commit(
                         ),
                         {"id": pid, "t": tid, "g": f"D{i}", "d": f"Durable {i}"},
                     )
+
+            # Negative control: without the GUC the app role sees no persons,
+            # so the visibility assertions below cannot pass vacuously.
+            async with engine.begin() as conn:
+                await conn.execute(text("SET LOCAL ROLE contact_ops_app"))
+                blind = (
+                    await conn.execute(
+                        text("SELECT count(*) FROM persons WHERE id = ANY(:ids)"),
+                        {"ids": pids},
+                    )
+                ).scalar_one()
+            assert blind == 0
+
             edges = [
                 Edge(person_a_id=pids[0], person_b_id=pids[1], score=0.5, weight_bits=1.0),
                 Edge(person_a_id=pids[2], person_b_id=pids[3], score=0.5, weight_bits=1.0),
                 Edge(person_a_id=pids[4], person_b_id=pids[5], score=0.5, weight_bits=1.0),
             ]
+            seen: list[tuple[Any, Any]] = []
 
             async with AsyncSession(engine) as session:
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
                 await session.execute(
                     text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tid)}
                 )
 
                 async def fake_tie_breaker(**kw: Any) -> TieBreakerResult:
                     a = UUID(str(kw["person_a"]["id"]))
-                    # A write of the pair's own, then (for pair 2) a SQL error.
+                    seen.append((kw["person_a"], kw["person_b"]))
                     await session.execute(
                         text("UPDATE persons SET headline = 'tb-done' WHERE id = :id"),
                         {"id": a},
                     )
                     if a == pids[2]:
+                        # Leak a GUC change, then fail: only the savepoint
+                        # rollback can put the tenant back.
+                        await session.execute(
+                            text("SELECT set_config('app.tenant_id', :t, true)"),
+                            {"t": str(other_tid)},
+                        )
                         await session.execute(SQL_ERROR)
                     return TieBreakerResult(
                         verdict="SAME_PERSON",
@@ -505,9 +535,28 @@ async def test_dedup_tie_breaker_good_edges_durable_after_commit(
                     )
                     for e in edges
                 ]
+                # After the middle failure, before the commit.
+                guc = (
+                    await session.execute(text("SELECT current_setting('app.tenant_id', true)"))
+                ).scalar_one()
+                role = (await session.execute(text("SELECT current_user"))).scalar_one()
+                visible = (
+                    await session.execute(
+                        text("SELECT count(*) FROM persons WHERE id = ANY(:ids)"),
+                        {"ids": pids},
+                    )
+                ).scalar_one()
                 await session.commit()
 
+            assert guc == str(tid)
+            assert role == "contact_ops_app"
+            assert visible == 6
             assert [r is not None for r in results] == [True, False, True]
+            # The third pair (after the failure) was loaded with both people.
+            third_a, third_b = seen[-1]
+            assert UUID(str(third_a["id"])) == pids[4]
+            assert UUID(str(third_b["id"])) == pids[5]
+
             async with engine.connect() as fresh:
                 heads = {
                     r["id"]: r["headline"]
@@ -604,4 +653,201 @@ async def test_outbox_sweep_good_messages_durable_after_commit(db_engine):
         finally:
             await _cleanup_tenant(
                 engine, tid, "DELETE FROM event_outbox WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Site 6: drain_current_projection (LOW-2)
+# ---------------------------------------------------------------------------
+
+
+async def test_drain_current_projection_good_rows_durable_bad_row_recorded(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    from contact_ops.agents.graph_sync import current_projection
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "proj")
+        try:
+            row_ids, entity_ids = await _seed_graph_rows(
+                engine, tid, [0, 0, 0], projection=current_projection.PROJECTION
+            )
+            async with AsyncSession(engine) as session:
+
+                async def fake_project_current(db: Any, client: Any, row: Any) -> None:
+                    if row.entity_id == entity_ids[1]:
+                        await session.execute(SQL_ERROR)
+
+                monkeypatch.setattr(current_projection, "project_current", fake_project_current)
+                client = _SqlFailingGraphClient(session, "unused")
+                processed = await current_projection.drain_current_projection(
+                    db=session, client=client, batch_size=50
+                )
+            # The drain claims every pending projection row in the shared test
+            # DB; assert on this test's own tenant below.
+            assert processed >= 2
+
+            async with engine.connect() as fresh:
+                rows = {
+                    r["id"]: r
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, status, attempts, last_error "
+                                "FROM graph_sync_outbox WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            for good in (row_ids[0], row_ids[2]):
+                assert rows[good]["status"] == "sent"
+                assert rows[good]["attempts"] == 1
+            bad = rows[row_ids[1]]
+            assert bad["status"] == "pending"
+            assert bad["attempts"] == 1
+            assert "current graph projection failed" in bad["last_error"]
+            assert "aborted" not in bad["last_error"]
+        finally:
+            await _cleanup_tenant(
+                engine,
+                tid,
+                "DELETE FROM graph_sync_dlq WHERE tenant_id = :t",
+                "DELETE FROM graph_sync_outbox WHERE tenant_id = :t",
+            )
+
+
+# ---------------------------------------------------------------------------
+# LOW-6: the tenant lookup in drain_edge_events is inside the savepoint
+# ---------------------------------------------------------------------------
+
+
+async def test_drain_edge_events_tenant_lookup_error_does_not_poison_batch(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    from contact_ops.agents.graph_sync import worker
+    from contact_ops.agents.graph_sync.falkordb_client import TenantGraph
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "edgelk")
+        channel = "graph.sync_edge"
+        edge_ids = [f"co-txn5-lookup-{uuid.uuid4().hex[:8]}" for _ in range(3)]
+        try:
+            outbox = EventOutbox(engine=engine)
+            ids: list[int] = []
+            async with engine.begin() as conn:
+                for eid in edge_ids:
+                    ids.append(
+                        await outbox.publish(
+                            db=conn,
+                            channel=channel,
+                            payload={
+                                "cypher_template": "MATCH (n {id: $id}) RETURN n",
+                                "params": {"id": eid},
+                            },
+                            tenant_id=tid,
+                        )
+                    )
+
+            async with AsyncSession(engine) as session:
+                calls = 0
+
+                async def flaky_resolve(*, db: Any, tenant_id: UUID) -> Any:
+                    # The first lookup fails with a real SQL error on the
+                    # drain's own session; later lookups succeed.
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        await db.execute(SQL_ERROR)
+                    return TenantGraph(tenant_id=tenant_id, graph_name="co_txn5_lookup")
+
+                monkeypatch.setattr(worker, "_resolve_tenant_graph", flaky_resolve)
+                client = _SqlFailingGraphClient(session, "unused")
+                processed = await drain_edge_events(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 2
+
+            async with engine.connect() as fresh:
+                done = {
+                    r["id"]: r["done"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, processed_at IS NOT NULL AS done "
+                                "FROM event_outbox WHERE id = ANY(:ids)"
+                            ),
+                            {"ids": ids},
+                        )
+                    ).mappings()
+                }
+            assert sorted(done.values()) == [False, True, True]
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM event_outbox WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# LOW-4: a committing replay_fn is detected and reported
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_replay_fn_that_commits_is_reported_not_silent(db_engine):
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqc")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-c-{tid}"},
+                    )
+                ).scalar_one()
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-dc-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError("parked"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(3)
+                ]
+                await seed.commit()
+
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    if entry.id == ids[0]:
+                        await session.commit()  # the contract violation
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            assert result.still_failing == 1
+            assert any("must not commit" in e for e in result.errors)
+            assert result.replayed == 2
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
             )

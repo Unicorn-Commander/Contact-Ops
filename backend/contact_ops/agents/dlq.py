@@ -186,6 +186,11 @@ class DeadLetterQueue:
         re-runs the original action. On success it returns; on failure it
         raises. The caller is responsible for ensuring the underlying root
         cause has been fixed; otherwise replays will just re-fail.
+
+        Each call runs in a SAVEPOINT of ``self.db``. ``replay_fn`` must NOT
+        commit or roll back the session: that would release the savepoint and
+        every earlier item with it. A violation is detected and the entry is
+        counted as still failing.
         """
         if not dlq_ids:
             return ReplayResult(0, 0, 0, [])
@@ -206,8 +211,14 @@ class DeadLetterQueue:
                 # batch, so roll the item back to the savepoint and continue.
                 # replay_fn must not commit: a commit inside the savepoint
                 # would defeat it.
-                async with self.db.begin_nested():
+                async with self.db.begin_nested() as savepoint:
                     await replay_fn(entry)
+                    if self.db.get_nested_transaction() is not savepoint:
+                        # The callback committed or rolled back the session:
+                        # the savepoint (and earlier items) are already gone.
+                        raise RuntimeError(
+                            "replay_fn must not commit or roll back the session"
+                        )
                     await self._mark_resolved(
                         entry_id=entry.id,
                         resolution_note="replayed via DLQ.replay",

@@ -14,10 +14,10 @@ from contact_ops.agents.graph_sync.worker import (
 
 
 class _FakeSavepoint:
-    def __init__(self, db: "FakeDB") -> None:
+    def __init__(self, db: FakeDB) -> None:
         self.db = db
 
-    async def __aenter__(self) -> "_FakeSavepoint":
+    async def __aenter__(self) -> _FakeSavepoint:
         self.db.savepoints_opened += 1
         return self
 
