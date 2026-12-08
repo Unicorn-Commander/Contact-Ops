@@ -233,24 +233,26 @@ async def drain_edge_events(
                 min_age_seconds=0,
             )
             for msg in messages:
-                if msg.tenant_id not in graph_cache:
-                    graph_cache[msg.tenant_id] = await _resolve_tenant_graph(
-                        db=db, tenant_id=msg.tenant_id
-                    )
-                tenant_graph = graph_cache[msg.tenant_id]
-                if tenant_graph is None:
-                    # Tenant deleted (row is CASCADE-orphaned or mid-teardown):
-                    # the edge is advisory, so consume it rather than wedge the
-                    # channel behind a row that can never resolve.
-                    await outbox.mark_processed(db=db, outbox_id=msg.id)
-                    processed += 1
-                    continue
                 try:
-                    # Per-message SAVEPOINT: a SQL error in one message aborts
-                    # the transaction (25P02) and would poison every later
-                    # message in the claimed batch; roll back to the savepoint
-                    # and keep draining.
+                    # Per-message SAVEPOINT covering every statement for the
+                    # message (tenant lookup included): a SQL error in one
+                    # message aborts the transaction (25P02) and would poison
+                    # every later message in the claimed batch; roll back to
+                    # the savepoint and keep draining.
                     async with db.begin_nested():
+                        if msg.tenant_id not in graph_cache:
+                            graph_cache[msg.tenant_id] = await _resolve_tenant_graph(
+                                db=db, tenant_id=msg.tenant_id
+                            )
+                        tenant_graph = graph_cache[msg.tenant_id]
+                        if tenant_graph is None:
+                            # Tenant deleted (row is CASCADE-orphaned or
+                            # mid-teardown): the edge is advisory, so consume
+                            # it rather than wedge the channel behind a row
+                            # that can never resolve.
+                            await outbox.mark_processed(db=db, outbox_id=msg.id)
+                            processed += 1
+                            continue
                         blocked = (
                             channel == "falkordb.edge.create"
                             and await _blocked_cross_category_alias(db, msg.payload)
