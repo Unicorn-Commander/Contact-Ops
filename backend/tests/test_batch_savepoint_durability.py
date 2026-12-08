@@ -967,6 +967,100 @@ async def test_dlq_promotion_failure_demotes_row_to_pending_for_retry(
             )
 
 
+async def test_dlq_promotion_failure_is_bounded_and_alertable(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """MED-1: a DLQ insert that keeps failing must not loop silently forever.
+
+    While promotion fails the row cycles pending with attempts climbing, so
+    the GRAPH_DEPLOY.md alert `status='pending' AND attempts > 5` fires and
+    `graph_sync_dlq_promotion_failed` logs at ERROR level. Once attempts
+    reach PROMOTION_CEILING the row goes to the terminal 'dlq' state with no
+    DLQ entry (the orphaned-dlq alert), `graph_sync_dlq_promotion_exhausted`
+    logs at error level, and no further drain claims it.
+    """
+    import contact_ops.agents.graph_sync.worker as worker_module
+    from structlog.testing import capture_logs
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "promloop")
+        try:
+            row_ids, entity_ids = await _seed_graph_rows(engine, tid, [4])
+
+            async def always_fail_promote(*, db: Any, row: Any, error: str, attempts: int) -> None:
+                raise RuntimeError("DLQ insert failed (injected)")
+
+            monkeypatch.setattr(worker_module, "promote_to_dlq", always_fail_promote)
+
+            async def drain_once() -> int:
+                async with AsyncSession(engine) as session:
+                    client = _SqlFailingGraphClient(session, str(entity_ids[0]))
+                    return await drain_pending_outbox(
+                        db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                    )
+
+            async def row_state() -> Any:
+                async with engine.connect() as fresh:
+                    return (
+                        await fresh.execute(
+                            text(
+                                "SELECT status, attempts, last_error "
+                                "FROM graph_sync_outbox WHERE id = :id"
+                            ),
+                            {"id": row_ids[0]},
+                        )
+                    ).mappings().one()
+
+            with capture_logs() as logs:
+                for expected in (5, 6, 7):
+                    assert await drain_once() == 0
+                    state = await row_state()
+                    # Retry window: visible to the pending-past-ceiling alert.
+                    assert state["status"] == "pending"
+                    assert state["attempts"] == expected
+                    assert "dlq promotion failed" in state["last_error"]
+            failed_logs = [
+                e for e in logs if e["event"] == "graph_sync_dlq_promotion_failed"
+            ]
+            assert len(failed_logs) == 3
+            assert all(e["log_level"] == "error" for e in failed_logs)
+
+            with capture_logs() as logs2:
+                assert await drain_once() == 0  # attempts hits the ceiling
+                state = await row_state()
+            exhausted = [
+                e for e in logs2 if e["event"] == "graph_sync_dlq_promotion_exhausted"
+            ]
+            assert len(exhausted) == 1 and exhausted[0]["log_level"] == "error"
+            assert state["status"] == "dlq"  # terminal: cycling stopped
+            assert state["attempts"] == worker_module.PROMOTION_CEILING
+
+            # No DLQ entry exists: the orphaned-dlq alert query must see it.
+            async with engine.connect() as fresh:
+                orphans = (
+                    await fresh.execute(
+                        text(
+                            "SELECT count(*) FROM graph_sync_outbox o "
+                            "WHERE o.status = 'dlq' AND o.id = :id AND NOT EXISTS "
+                            "(SELECT 1 FROM graph_sync_dlq d WHERE d.outbox_id = o.id)"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).scalar_one()
+            assert orphans == 1
+
+            # A further drain claims nothing (terminal): attempts unchanged.
+            assert await drain_once() == 0
+            assert (await row_state())["attempts"] == worker_module.PROMOTION_CEILING
+        finally:
+            await _cleanup_tenant(
+                engine,
+                tid,
+                "DELETE FROM graph_sync_dlq WHERE tenant_id = :t",
+                "DELETE FROM graph_sync_outbox WHERE tenant_id = :t",
+            )
+
+
 # ---------------------------------------------------------------------------
 # CO-TXN-5-FU L2: a replay_fn rollback must not leave undone items counted
 # ---------------------------------------------------------------------------
