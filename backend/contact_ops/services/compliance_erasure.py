@@ -638,7 +638,7 @@ async def purge_external_after_commit(
             )
             await db.commit()
             outcomes[person_id] = _external_purge_clean(external)
-        except Exception as exc:  # noqa: BLE001 — never undo a committed erasure
+        except Exception as exc:  # noqa: BLE001 - never undo a committed erasure
             await db.rollback()
             logger.warning(
                 "compliance.purge_external.receipt_failed",
