@@ -17,7 +17,7 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -190,10 +190,16 @@ class DeadLetterQueue:
         Each call runs in a SAVEPOINT of ``self.db``. ``replay_fn`` must NOT
         commit or roll back the session: that would release the savepoint and
         every earlier item with it. A violation is detected and the entry is
-        counted as still failing. If the callback rolled the session back,
-        the earlier items' resolutions were undone with it, so the replayed
-        count is re-derived from what is actually resolved: only items whose
-        replay survived count as replayed.
+        counted as still failing. Whether a violation COMMITTED (earlier
+        items' resolutions survived) or ROLLED BACK (they were undone) is
+        told apart by Connection-level ``commit``/``rollback`` events on this
+        session's own connection, which fire only for real transaction ends,
+        never for the per-item SAVEPOINTs. Row visibility is NOT usable for
+        this: under the production posture (app role + transaction-local
+        tenant GUC) the COMMIT drops the GUC, after which RLS hides every
+        row from the session whether the callback committed or rolled back.
+        A resolution UPDATE that matches 0 rows (e.g. the GUC is gone) is
+        counted as still failing, never as replayed.
         """
         if not dlq_ids:
             return ReplayResult(0, 0, 0, [])
@@ -203,58 +209,94 @@ class DeadLetterQueue:
         still_failing = 0
         skipped = 0
         errors: list[str] = []
-        replayed_ids: list[UUID] = []
+        # Entries counted as replayed whose resolution is not yet known to be
+        # durable: a violating callback's ROLLBACK undoes them (still failing
+        # after all), its COMMIT makes them durable (stay counted).
+        pending_ids: list[UUID] = []
+        ended: list[str] = []
 
-        for entry in entries:
-            if not entry.replayable:
-                skipped += 1
-                continue
-            try:
-                # Per-item SAVEPOINT: an aborted PostgreSQL transaction (25P02)
-                # from a failed replay would poison every later item in this
-                # batch, so roll the item back to the savepoint and continue.
-                # replay_fn must not commit: a commit inside the savepoint
-                # would defeat it.
-                async with self.db.begin_nested() as savepoint:
-                    await replay_fn(entry)
-                    if self.db.get_nested_transaction() is not savepoint:
-                        # The callback committed or rolled back the session:
-                        # the savepoint (and earlier items) are already gone.
-                        raise RuntimeError(
-                            "replay_fn must not commit or roll back the session"
-                        )
-                    await self._mark_resolved(
-                        entry_id=entry.id,
-                        resolution_note="replayed via DLQ.replay",
-                    )
-                replayed += 1
-                replayed_ids.append(entry.id)
-            except Exception as exc:
-                if self.db.get_transaction() is None:
-                    # The callback ended the session's transaction. Its
-                    # earlier items survived only if the callback committed;
-                    # after a rollback their resolutions are gone, so count
-                    # as replayed only what is actually resolved now.
-                    undone = await self._undone_replays(replayed_ids)
-                    if undone:
-                        replayed -= len(undone)
-                        still_failing += len(undone)
-                        errors.extend(
-                            f"{i}: replay undone by session rollback"
-                            for i in undone
-                        )
-                        replayed_ids = [i for i in replayed_ids if i not in undone]
+        def _on_commit(_conn: object) -> None:
+            ended.append("commit")
+            pending_ids.clear()  # everything resolved so far survived
+
+        def _on_rollback(_conn: object) -> None:
+            nonlocal replayed, still_failing
+            ended.append("rollback")
+            for undone in pending_ids:
+                replayed -= 1
                 still_failing += 1
-                errors.append(f"{entry.id}: {exc}")
+                errors.append(f"{undone}: replay undone by session rollback")
+            pending_ids.clear()
+
+        conn = (await self.db.connection()).sync_connection
+        event.listen(conn, "commit", _on_commit)
+        event.listen(conn, "rollback", _on_rollback)
+        try:
+            for entry in entries:
+                if not entry.replayable:
+                    skipped += 1
+                    continue
+                ended.clear()
                 try:
-                    # Own SAVEPOINT: swallowing a SQL error here without one
-                    # would leave the transaction aborted (25P02) and lose
-                    # every later item and the batch's COMMIT.
-                    async with self.db.begin_nested():
-                        await self._bump_retry_count(entry_id=entry.id, error=exc)
-                except Exception:
-                    # The entry stays pending; the next drain retries it.
-                    logger.warning("dlq_retry_bump_failed entry_id=%s", str(entry.id))
+                    # Per-item SAVEPOINT: an aborted PostgreSQL transaction (25P02)
+                    # from a failed replay would poison every later item in this
+                    # batch, so roll the item back to the savepoint and continue.
+                    # replay_fn must not commit: a commit inside the savepoint
+                    # would defeat it.
+                    async with self.db.begin_nested() as savepoint:
+                        await replay_fn(entry)
+                        if self.db.get_nested_transaction() is not savepoint:
+                            # The callback committed or rolled back the session:
+                            # the savepoint (and earlier items) are already gone.
+                            raise RuntimeError(
+                                "replay_fn must not commit or roll back the session"
+                            )
+                        rowcount = await self._mark_resolved(
+                            entry_id=entry.id,
+                            resolution_note="replayed via DLQ.replay",
+                        )
+                        if rowcount != 1:
+                            # The UPDATE matched no row: the entry is NOT
+                            # resolved (e.g. a violating callback's COMMIT
+                            # dropped the transaction-local tenant GUC and
+                            # RLS now hides the row). Never count it replayed.
+                            raise RuntimeError(
+                                "replay resolution matched 0 rows "
+                                "(tenant GUC lost or row vanished)"
+                            )
+                    replayed += 1
+                    pending_ids.append(entry.id)
+                except Exception as exc:
+                    if not ended and self.db.get_transaction() is None:
+                        # The transaction ended without a Connection-level
+                        # COMMIT/ROLLBACK event (raw SQL): fall back to the
+                        # visibility recount (best effort under RLS).
+                        undone_ids = await self._undone_replays(pending_ids)
+                        for undone in undone_ids:
+                            replayed -= 1
+                            still_failing += 1
+                            errors.append(
+                                f"{undone}: replay undone by session rollback"
+                            )
+                        pending_ids = [
+                            i for i in pending_ids if i not in undone_ids
+                        ]
+                    still_failing += 1
+                    errors.append(f"{entry.id}: {exc}")
+                    try:
+                        # Own SAVEPOINT: swallowing a SQL error here without one
+                        # would leave the transaction aborted (25P02) and lose
+                        # every later item and the batch's COMMIT.
+                        async with self.db.begin_nested():
+                            await self._bump_retry_count(entry_id=entry.id, error=exc)
+                    except Exception:
+                        # The entry stays pending; the next drain retries it.
+                        logger.warning(
+                            "dlq_retry_bump_failed entry_id=%s", str(entry.id)
+                        )
+        finally:
+            event.remove(conn, "commit", _on_commit)
+            event.remove(conn, "rollback", _on_rollback)
 
         return ReplayResult(
             replayed=replayed,
@@ -266,10 +308,14 @@ class DeadLetterQueue:
     async def _undone_replays(self, replayed_ids: list[UUID]) -> list[UUID]:
         """Ids among ``replayed_ids`` whose resolution is not visible now.
 
-        Called after ``replay_fn`` ended the session's transaction: if it
-        rolled back, the earlier ``_mark_resolved`` writes are gone and those
-        items never really replayed. A read failure keeps the counts as-is
-        (conservative: never under-report a violation we cannot confirm).
+        Fallback for the rare case where ``replay_fn`` ended the session's
+        transaction without a Connection-level COMMIT/ROLLBACK event (raw
+        SQL): if it rolled back, the earlier ``_mark_resolved`` writes are
+        gone and those items never really replayed. A read failure keeps the
+        counts as-is (conservative: never under-report a violation we cannot
+        confirm). Under an RLS-bound session this is only best effort (the
+        lost tenant GUC hides rows either way); the Connection events are
+        the primary, posture-independent signal.
         """
         if not replayed_ids:
             return []
@@ -350,8 +396,14 @@ class DeadLetterQueue:
         *,
         entry_id: UUID,
         resolution_note: str,
-    ) -> None:
-        await self.db.execute(
+    ) -> int:
+        """Mark one entry resolved; return the rows the UPDATE matched.
+
+        A 0 rowcount means the entry was NOT resolved (RLS hid the row, e.g.
+        after a violating callback's COMMIT dropped the transaction-local
+        tenant GUC, or the row is gone). Callers must not count it replayed.
+        """
+        result = await self.db.execute(
             text(
                 """
                 UPDATE agent_action_dlq
@@ -362,6 +414,7 @@ class DeadLetterQueue:
             ),
             {"id": str(entry_id), "note": resolution_note[:1024]},
         )
+        return int(result.rowcount or 0)
 
     async def _bump_retry_count(
         self,
