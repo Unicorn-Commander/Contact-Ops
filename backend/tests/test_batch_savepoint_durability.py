@@ -673,6 +673,15 @@ async def test_drain_current_projection_good_rows_durable_bad_row_recorded(
                 engine, tid, [0, 0, 0], projection=current_projection.PROJECTION
             )
             async with AsyncSession(engine) as session:
+                # Scope the drain to this test's tenant: as contact_ops_app
+                # with the tenant GUC set, RLS limits the claim to rows this
+                # test seeded, so another test's rows cannot change the
+                # processed count.
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
 
                 async def fake_project_current(db: Any, client: Any, row: Any) -> None:
                     if row.entity_id == entity_ids[1]:
@@ -683,9 +692,7 @@ async def test_drain_current_projection_good_rows_durable_bad_row_recorded(
                 processed = await current_projection.drain_current_projection(
                     db=session, client=client, batch_size=50
                 )
-            # The drain claims every pending projection row in the shared test
-            # DB; assert on this test's own tenant below.
-            assert processed >= 2
+            assert processed == 2
 
             async with engine.connect() as fresh:
                 rows = {
@@ -750,6 +757,15 @@ async def test_drain_edge_events_tenant_lookup_error_does_not_poison_batch(
                     )
 
             async with AsyncSession(engine) as session:
+                # Scope the drain to this test's tenant: as contact_ops_app
+                # with the tenant GUC set, RLS limits the claim to the three
+                # rows this test published, so another test's rows cannot
+                # change the processed count.
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
                 calls = 0
 
                 async def flaky_resolve(*, db: Any, tenant_id: UUID) -> Any:
