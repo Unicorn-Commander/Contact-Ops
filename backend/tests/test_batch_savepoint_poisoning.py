@@ -278,7 +278,7 @@ async def test_outbox_sweep_sql_error_does_not_poison_batch(db_engine, db_sessio
         stop.set()
         try:
             await asyncio.wait_for(sub, timeout=30)
-        except (asyncio.CancelledError, Exception):  # noqa: S112 -- teardown
+        except (asyncio.CancelledError, Exception):  # noqa: S110 -- teardown
             pass
 
         assert handled == [ids[0], ids[2]]
