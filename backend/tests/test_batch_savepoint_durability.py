@@ -280,6 +280,10 @@ async def test_drain_pending_outbox_good_rows_durable_bad_row_recorded(db_engine
             assert bad["status"] == "dlq"
             assert bad["attempts"] == 5
             assert [d["outbox_id"] for d in dlq_rows] == [row_ids[1]]
+            # MED-2: the ORIGINAL SQL error is recorded, never the 25P02.
+            for text_value in (bad["last_error"], dlq_rows[0]["last_error"]):
+                assert MISSING_TABLE in text_value
+                assert "aborted" not in text_value
         finally:
             await _cleanup_tenant(
                 engine,

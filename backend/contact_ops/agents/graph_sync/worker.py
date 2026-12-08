@@ -138,25 +138,32 @@ async def _process_row_with_savepoint(
     client: FalkorDBGraphClient,
     row: GraphOutboxRow,
 ) -> bool:
-    """Run one outbox row under a SAVEPOINT so a SQL error (25P02) does not
-    poison every later row in the batch.
+    """Process one outbox row under its own SAVEPOINT; return True if sent.
 
-    ``process_outbox_row`` handles its own non-SQL errors (FalkorDB outage,
-    projection failure) and performs the retry/DLQ bookkeeping internally.
-    This wrapper adds an outer savepoint so that if the bookkeeping itself
-    trips a SQL error (e.g. the row was already deleted by a concurrent
-    operation), the aborted transaction rolls back to the savepoint and the
-    loop continues.
+    The graph write and the "sent" update run inside the savepoint. If either
+    fails, only the savepoint rolls back (a SQL error leaves the transaction
+    aborted, 25P02, until then) and the batch's later rows and final COMMIT
+    are unaffected. The failure bookkeeping (attempts, last_error, retry/DLQ
+    promotion) runs AFTER the rollback, in a savepoint of its own, and records
+    the ORIGINAL error rather than the 25P02 that would follow it.
     """
+    failure: Exception | None = None
     try:
         async with db.begin_nested():
-            return await process_outbox_row(db=db, client=client, row=row)
+            await _apply_row(db=db, client=client, row=row)
+            await _mark_row_sent(db=db, row=row)
     except Exception as exc:
-        # The bookkeeping inside process_outbox_row failed on a real SQL
-        # error; the savepoint has already been rolled back. Record the
-        # failure on a clean session and keep draining.
-        await _record_row_failure(db=db, row=row, exc=exc)
-        return False
+        failure = exc
+    if failure is None:
+        return True
+    try:
+        async with db.begin_nested():
+            await _record_row_failure(db=db, row=row, exc=failure)
+    except Exception:
+        # Bookkeeping itself failed (rolled back to its savepoint): the row
+        # stays pending and is retried by the next drain; later rows go on.
+        logger.warning("graph_sync_row_bookkeeping_failed", outbox_id=str(row.id))
+    return False
 
 
 async def _resolve_tenant_graph(*, db: AsyncSession, tenant_id: UUID) -> TenantGraph | None:
@@ -329,26 +336,55 @@ async def claim_pending_rows(*, db: AsyncSession, batch_size: int) -> list[Graph
     return rows
 
 
+async def _apply_row(
+    *,
+    db: AsyncSession,
+    client: FalkorDBGraphClient,
+    row: GraphOutboxRow,
+) -> None:
+    """Apply one outbox row to the graph. Raises on any failure."""
+    tenant_graph = TenantGraph(tenant_id=row.tenant_id, graph_name=row.graph_name)
+    if row.payload.get("projection") == "current_affiliations_v1":
+        from contact_ops.agents.graph_sync.current_projection import project_current
+
+        try:
+            await project_current(db, client, row)
+        except Exception as exc:
+            # Avoid putting source names or graph query params into logs/DLQ.
+            raise RuntimeError(
+                "current graph projection failed: " + type(exc).__name__
+            ) from None
+    else:
+        write = build_write(row.entity_kind, row.op, row.payload)
+        await client.query(tenant_graph, write.cypher, write.params)
+
+
+async def _mark_row_sent(*, db: AsyncSession, row: GraphOutboxRow) -> None:
+    await db.execute(
+        text(
+            """
+            UPDATE graph_sync_outbox
+            SET status = 'sent',
+                attempts = attempts + 1,
+                last_attempt_at = :now,
+                last_error = NULL
+            WHERE id = :id
+            """
+        ),
+        {"id": row.id, "now": datetime.now(UTC)},
+    )
+
+
 async def process_outbox_row(
     *,
     db: AsyncSession,
     client: FalkorDBGraphClient,
     row: GraphOutboxRow,
 ) -> bool:
-    tenant_graph = TenantGraph(tenant_id=row.tenant_id, graph_name=row.graph_name)
+    """Process one row WITHOUT a savepoint (batch loops use the savepoint
+    wrapper above); failures are recorded via ``_record_row_failure``."""
     try:
-        if row.payload.get("projection") == "current_affiliations_v1":
-            from contact_ops.agents.graph_sync.current_projection import project_current
-            try:
-                await project_current(db, client, row)
-            except Exception as exc:
-                # Avoid putting source names or graph query params into logs/DLQ.
-                raise RuntimeError(
-                    "current graph projection failed: " + type(exc).__name__
-                ) from None
-        else:
-            write = build_write(row.entity_kind, row.op, row.payload)
-            await client.query(tenant_graph, write.cypher, write.params)
+        await _apply_row(db=db, client=client, row=row)
     except Exception as exc:
         attempts = row.attempts + 1
         decision = decide_retry(attempts)
@@ -380,20 +416,7 @@ async def process_outbox_row(
             error=str(exc),
         )
         return False
-
-    await db.execute(
-        text(
-            """
-            UPDATE graph_sync_outbox
-            SET status = 'sent',
-                attempts = attempts + 1,
-                last_attempt_at = :now,
-                last_error = NULL
-            WHERE id = :id
-            """
-        ),
-        {"id": row.id, "now": datetime.now(UTC)},
-    )
+    await _mark_row_sent(db=db, row=row)
     return True
 
 
