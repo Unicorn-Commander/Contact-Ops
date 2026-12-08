@@ -7,11 +7,14 @@ event. A failed outer commit therefore never loses external data.
 """
 
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from contact_ops.mcp.tools import compliance, tenancy
 from contact_ops.services import compliance_erasure
@@ -571,3 +574,115 @@ async def test_high1_offboard_purges_each_person_after_commit(
     assert sorted(calls) == sorted(str(p) for p in people)
     for pid in people:
         assert await _receipt_all_ok(db, tid, pid)
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-FU-1 MED-1: erase_subject's receipt runs after ctx.db.commit(), which
+# drops the transaction-local app.tenant_id. Under FORCE RLS the NON-superuser
+# app role must still write the receipt, and a receipt failure must not turn a
+# completed erasure into a tool error.
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def _app_role_session(db, tid):
+    """A session whose EVERY connection is the RLS-subject app role.
+
+    A session hands its connection back at each commit and the next statement
+    may get a fresh one, so the role is set per connection (engine connect
+    hook), not once per session. Reads in the asserts keep using ``db``
+    (superuser), so they see the real rows.
+    """
+    from contact_ops.core.database import bind_session_context
+
+    engine = create_async_engine(db.bind.url, poolclass=NullPool)
+
+    def set_role(dbapi_conn, _record):
+        cur = dbapi_conn.cursor()
+        cur.execute("SET ROLE contact_ops_app")
+        cur.close()
+
+    event.listen(engine.sync_engine, "connect", set_role)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as app_db:
+            who = (
+                await app_db.execute(
+                    text(
+                        "SELECT current_user, r.rolsuper, r.rolbypassrls FROM pg_roles r "
+                        "WHERE r.rolname = current_user"
+                    )
+                )
+            ).one()
+            assert tuple(who) == ("contact_ops_app", False, False)
+            await bind_session_context(app_db, str(tid), str(tid))
+            yield app_db
+    finally:
+        await engine.dispose()
+
+
+async def test_med1_erase_subject_receipt_under_app_role_rls(
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
+) -> None:
+    db = committed_db
+    tid = await seed_tenant(db)
+    pid = await seed_person(db, tid, "App Role Subject")
+    await _seed_ledger_event(db, pid, tid, "App Role Subject")
+    await db.commit()
+
+    async with _app_role_session(db, tid) as app_db:
+        result = await compliance.erase_subject(
+            context(app_db, tid),
+            compliance.EraseSubjectInput(
+                person_id=pid,
+                reason="fictional request",
+                confirmation_phrase="ERASE THIS PERSON PERMANENTLY",
+            ),
+        )
+        await app_db.commit()
+
+    assert result.phase == "purged"
+    assert result.external_purge_ok is True
+    assert external_stores.qdrant_deleted == [str(pid)]
+    assert await read_scalar(db, "SELECT count(*) FROM persons WHERE id=:p", p=str(pid)) == 0
+    assert await _receipt_all_ok(db, tid, pid)
+
+
+async def test_med1_erase_subject_receipt_failure_is_not_a_tool_error(
+    committed_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = committed_db
+    tid = await seed_tenant(db)
+    pid = await seed_person(db, tid, "Receipt Fail Subject")
+    await db.commit()
+
+    async def receipt_fails(*args, **kwargs):
+        raise RuntimeError("fictional receipt write failure")
+
+    monkeypatch.setattr(
+        compliance_erasure, "_emit_erase_external_receipt", receipt_fails
+    )
+    async with _app_role_session(db, tid) as app_db:
+        result = await compliance.erase_subject(
+            context(app_db, tid),
+            compliance.EraseSubjectInput(
+                person_id=pid,
+                reason="fictional request",
+                confirmation_phrase="ERASE THIS PERSON PERMANENTLY",
+            ),
+        )
+        await app_db.commit()
+
+    # The erasure completed and is reported; the missing receipt is reported.
+    assert result.phase == "purged"
+    assert result.external_purge_ok is False
+    assert await read_scalar(db, "SELECT count(*) FROM persons WHERE id=:p", p=str(pid)) == 0
+    assert (
+        await read_scalar(
+            db,
+            "SELECT count(*) FROM action_event WHERE tenant_id=:t "
+            "AND aggregate_id=:p AND event_type='person.erase'",
+            t=tid,
+            p=str(pid),
+        )
+        == 1
+    )

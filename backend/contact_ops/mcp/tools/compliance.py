@@ -198,6 +198,10 @@ class EraseSubjectOutput(BaseModel):
     purge_after: datetime | None = None
     cascade_summary: dict[str, int] | None = None
     status: str = "applied"
+    # Immediate purge only: True when every outside store purged and the
+    # person.erase.external receipt is durable; False means the SQL erasure
+    # stands but an outside store (or the receipt) still needs a retry.
+    external_purge_ok: bool | None = None
 
 
 async def erase_subject(
@@ -236,32 +240,29 @@ async def erase_subject(
         )
 
     # Engine OFF: immediate single-phase hard purge. purge_person does the SQL
-    # part ONLY (and writes the person.erase ledger event in-txn); the caller
-    # commits that, and only then runs the external purge, so a rolled-back
-    # erase never loses external data. The per-store outcome lands in the
-    # durable person.erase.external receipt event (own short txn).
+    # part ONLY (and writes the person.erase ledger event in-txn); commit that,
+    # and only then purge the outside stores, so a rolled-back erase never
+    # loses outside data. The commit drops the transaction-local tenant GUC:
+    # purge_external_after_commit re-binds it before the receipt (FORCE RLS),
+    # and a purge/receipt failure is logged and reported in
+    # external_purge_ok, never raised over a completed erasure.
     result = await compliance_erasure.purge_person(
         ctx.db,
         ctx.tenant_id,
         req.person_id,
     )
     await ctx.db.commit()
-    spec = result["external_purge"]
-    external = await compliance_erasure._purge_external_best_effort(
-        ctx.db, spec["tenant_id"], spec["person_id"]
-    )
-    await compliance_erasure._emit_erase_external_receipt(
+    outcomes = await compliance_erasure.purge_external_after_commit(
         ctx.db,
-        tenant_id=spec["tenant_id"],
-        person_id=spec["person_id"],
-        external=external,
+        [result["external_purge"]],
+        rebind=lambda: rebind_tool_session(ctx),
     )
-    await ctx.db.commit()
     return EraseSubjectOutput(
         person_id=req.person_id,
         phase="purged",
         cascade_summary=result.get("cascade_summary"),
         status=result.get("status", "applied"),
+        external_purge_ok=outcomes.get(str(req.person_id), False),
     )
 
 
