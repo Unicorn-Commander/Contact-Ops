@@ -433,3 +433,141 @@ async def test_success_writes_one_ok_receipt_per_person(
     # The in-memory stores saw exactly one purge per person (no network).
     assert sorted(external_stores.qdrant_deleted) == sorted([str(p1), str(p2)])
     assert sorted(external_stores.falkor_deleted) == sorted([str(p1), str(p2)])
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-FU-1 HIGH-1: a released savepoint is not a commit. If the caller's
+# OUTER commit fails, no outside store may have been purged.
+# ---------------------------------------------------------------------------
+
+
+class _CommitFails(RuntimeError):
+    pass
+
+
+def _fail_next_commit(db, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Make the session's next commit fail (as a lost connection would)."""
+    attempts: list[int] = []
+
+    async def failing_commit() -> None:
+        attempts.append(1)
+        raise _CommitFails("forced outer commit failure")
+
+    monkeypatch.setattr(db, "commit", failing_commit)
+    return attempts
+
+
+def _count_purges(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real = compliance_erasure._purge_external_best_effort
+
+    async def counting(db, tenant_id, person_id):
+        calls.append(str(person_id))
+        return await real(db, tenant_id, person_id)
+
+    monkeypatch.setattr(compliance_erasure, "_purge_external_best_effort", counting)
+    return calls
+
+
+async def _seed_two(db):
+    tid = await seed_tenant(db)
+    people = [await seed_person(db, tid, f"Commit Fail {i}") for i in range(2)]
+    for pid in people:
+        await _seed_ledger_event(db, pid, tid, "Commit Fail")
+    await db.commit()
+    return tid, people
+
+
+async def test_high1_erase_tenant_outer_commit_failure_purges_nothing(
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
+) -> None:
+    db = committed_db
+    tid, people = await _seed_two(db)
+    calls = _count_purges(monkeypatch)
+    attempts = _fail_next_commit(db, monkeypatch)
+
+    req = compliance.EraseTenantAccountInput(
+        confirmation_phrase="ERASE ENTIRE TENANT ACCOUNT PERMANENTLY"
+    )
+    with pytest.raises(_CommitFails):
+        await compliance.erase_tenant_account(context(db, tid), req)
+    monkeypatch.undo()
+    await db.rollback()
+
+    assert calls == [], f"outside purges ran before the commit: {len(calls)}"
+    assert attempts == [1]
+    assert external_stores.qdrant_deleted == []
+    assert external_stores.falkor_deleted == []
+    # The SQL erase rolled back: both people, and no receipt, are still there.
+    assert (
+        await read_scalar(
+            db, "SELECT count(*) FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
+        )
+        == 2
+    )
+    assert (
+        await read_scalar(
+            db,
+            "SELECT count(*) FROM action_event WHERE tenant_id=:t "
+            "AND event_type IN ('person.erase', 'person.erase.external')",
+            t=tid,
+        )
+        == 0
+    )
+
+
+async def test_high1_offboard_outer_commit_failure_purges_nothing(
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
+) -> None:
+    db = committed_db
+    tid, people = await _seed_two(db)
+    calls = _count_purges(monkeypatch)
+    teardown = AsyncMock(return_value={})
+    monkeypatch.setattr(tenancy, "_purge_tenant_external_best_effort", teardown)
+    attempts = _fail_next_commit(db, monkeypatch)
+
+    with pytest.raises(_CommitFails):
+        await tenancy.offboard_tenant(
+            context(db, tid),
+            tenancy.OffboardTenantInput(
+                confirmation_phrase="OFFBOARD TENANT PERMANENTLY", reason="fictional"
+            ),
+        )
+    monkeypatch.undo()
+    await db.rollback()
+
+    assert calls == [], f"outside purges ran before the commit: {len(calls)}"
+    assert attempts == [1]
+    assert external_stores.qdrant_deleted == []
+    teardown.assert_not_awaited()
+    assert (
+        await read_scalar(
+            db, "SELECT count(*) FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
+        )
+        == 2
+    )
+
+
+async def test_high1_offboard_purges_each_person_after_commit(
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
+) -> None:
+    """Happy path: commit first, then one purge + one receipt per person."""
+    db = committed_db
+    tid, people = await _seed_two(db)
+    calls = _count_purges(monkeypatch)
+    monkeypatch.setattr(
+        tenancy, "_purge_tenant_external_best_effort", AsyncMock(return_value={})
+    )
+
+    result = await tenancy.offboard_tenant(
+        context(db, tid),
+        tenancy.OffboardTenantInput(
+            confirmation_phrase="OFFBOARD TENANT PERMANENTLY", reason="fictional"
+        ),
+    )
+    await db.commit()
+
+    assert result.status == "applied" and result.failed_person_ids == []
+    assert sorted(calls) == sorted(str(p) for p in people)
+    for pid in people:
+        assert await _receipt_all_ok(db, tid, pid)

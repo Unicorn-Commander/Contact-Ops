@@ -37,6 +37,7 @@ import hashlib
 import json
 import uuid as uuid_module
 from datetime import UTC, datetime, timedelta
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import structlog
@@ -516,8 +517,15 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
     (which anonymizes each person's ledger events as it goes), then emits a
     tenant-scoped ``tenant.erase`` event documenting the sweep.
 
-    Returns counts, failed person ids, and a COMPLETE or PARTIAL status.
-    The same outcome is persisted in the tenant.erase ledger payload.
+    SQL ONLY. Nothing outside Postgres is touched here: a released savepoint is
+    not a commit, and the caller's outer commit can still fail. The result
+    carries ``external_purges`` (one ids-only spec per person whose SQL erase
+    succeeded); the caller commits, and only then hands that list to
+    :func:`purge_external_after_commit`.
+
+    Returns counts, failed person ids, the purge specs, and a COMPLETE or
+    PARTIAL status (PARTIAL = a person's SQL erase failed). The same SQL
+    outcome is persisted in the tenant.erase ledger payload.
     """
     person_ids = [
         str(row[0])
@@ -532,6 +540,7 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
     persons_purged = 0
     ledger_anonymized = 0
     errors: list[dict[str, Any]] = []
+    external_purges: list[dict[str, str]] = []
 
     for pid in person_ids:
         # purge_person does the SQL part only; a failed purge rolls back all of
@@ -550,18 +559,7 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
             continue
         persons_purged += 1
         ledger_anonymized += int(summary.get("ledger_anonymized", 0))
-
-        # External purge runs only AFTER this person's SQL erase is durable
-        # (savepoint released). Each store is isolated: one failed store does
-        # not stop the others. A failure is recorded in the per-person
-        # person.erase.external receipt event and folded into the tenant
-        # outcome below; the person's row erasure itself stands.
-        external = await _purge_external_best_effort(db, tenant_id, pid)
-        await _emit_erase_external_receipt(
-            db, tenant_id=tenant_id, person_id=pid, external=external
-        )
-        if not _external_purge_clean(external):
-            errors.append({"person_id": pid, "error": "EXTERNAL_PURGE_FAILED"})
+        external_purges.append(summary["external_purge"])
 
     outcome = "PARTIAL" if errors else "COMPLETE"
     failed_person_ids = [error["person_id"] for error in errors]
@@ -598,7 +596,54 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
         "persons_purged": persons_purged,
         "ledger_anonymized": ledger_anonymized,
         "errors": errors,
+        "external_purges": external_purges,
     }
+
+
+async def purge_external_after_commit(
+    db: AsyncSession,
+    specs: list[dict[str, str]],
+    *,
+    rebind: Callable[[], Awaitable[None]],
+) -> dict[str, bool]:
+    """Purge the outside stores for already-COMMITTED SQL erasures.
+
+    Call ONLY after the commit that made the matching ``person.erase`` rows
+    durable. For each spec (ids only: ``tenant_id`` + ``person_id``): re-bind
+    the RLS context (the previous commit dropped the transaction-local
+    ``app.tenant_id``), run the best-effort purge, append the
+    ``person.erase.external`` receipt, and commit that receipt on its own.
+
+    A failure while purging or writing one person's receipt is logged and
+    rolled back, and that person is reported ``False``; the completed SQL
+    erasure stands and the rest of the batch continues. The session is
+    re-bound on return so the caller can keep writing.
+
+    Returns ``{person_id: all_ok}`` (``all_ok`` False = some store still holds
+    data, or the receipt could not be written).
+    """
+    outcomes: dict[str, bool] = {}
+    for spec in specs:
+        tenant_id, person_id = spec["tenant_id"], spec["person_id"]
+        try:
+            await rebind()
+            external = await _purge_external_best_effort(db, tenant_id, person_id)
+            await _emit_erase_external_receipt(
+                db, tenant_id=tenant_id, person_id=person_id, external=external
+            )
+            await db.commit()
+            outcomes[person_id] = _external_purge_clean(external)
+        except Exception as exc:  # noqa: BLE001 — never undo a committed erasure
+            await db.rollback()
+            logger.warning(
+                "compliance.purge_external.receipt_failed",
+                tenant_id=tenant_id,
+                person_id=person_id,
+                error_class=type(exc).__name__,
+            )
+            outcomes[person_id] = False
+    await rebind()
+    return outcomes
 
 
 # ---------------------------------------------------------------------------
@@ -784,12 +829,11 @@ async def _emit_erase_external_receipt(
 ) -> None:
     """Append the durable ``person.erase.external`` receipt for one person.
 
-    Written in the caller's active transaction (right after the external
-    purges, before the caller's outer commit). Carries the per-store outcome
-    only: ``ok`` / ``failed`` with the reason code, and the Garage
-    ``objects_failed`` count. No raw content, no exception text (ERR-CNT-2).
-    A retry tool or alert reads this event to find stores that still hold
-    data; the purge is idempotent, so re-running it is safe.
+    Written in the caller's active transaction, which runs AFTER the
+    transaction that committed the SQL erase (see
+    :func:`purge_external_after_commit`). Carries the per-store outcome only:
+    ``ok`` / ``failed`` with the reason code, and the Garage ``objects_failed``
+    count. No raw content, no exception text (ERR-CNT-2).
     """
     stores: dict[str, Any] = {}
     for store in ("qdrant", "garage", "falkordb"):
@@ -900,6 +944,7 @@ __all__ = [
     "purge_person",
     "anonymize_subject_action_events",
     "erase_tenant_account",
+    "purge_external_after_commit",
     "_purge_external_best_effort",
     "_emit_erase_external_receipt",
 ]

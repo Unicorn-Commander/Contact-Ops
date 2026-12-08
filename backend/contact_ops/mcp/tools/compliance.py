@@ -41,6 +41,7 @@ from contact_ops.core.config import get_settings
 from contact_ops.mcp.errors import INSUFFICIENT_SCOPE, ToolError
 from contact_ops.mcp.rbac import require_role, require_scopes
 from contact_ops.mcp.registry import MCPContext
+from contact_ops.mcp.session_context import rebind_tool_session
 from contact_ops.mcp.tools.common import register
 from contact_ops.models import Person
 from contact_ops.services import compliance_erasure, compliance_export
@@ -293,9 +294,11 @@ async def erase_tenant_account(
 ) -> EraseTenantAccountOutput:
     """Erase (Art.17) the entire tenant account.
 
-    Purges every person in the tenant, anonymizes the ledger in place, and does
-    best-effort external-store purge (Garage/Qdrant/FalkorDB). Guarded by the
-    strongest literal confirmation phrase. This is irreversible regardless of the
+    Purges every person in the tenant and anonymizes the ledger in place,
+    COMMITS that, and only then does the best-effort external-store purge
+    (Garage/Qdrant/FalkorDB) with a durable per-person receipt. A person whose
+    SQL erase or outside purge failed is listed in ``failed_person_ids``
+    (PARTIAL). Guarded by the strongest literal confirmation phrase. This is irreversible regardless of the
     engine flag — there is no tombstone/grace for a whole-account erasure.
     """
     require_role(ctx, "ADMIN")
@@ -304,13 +307,23 @@ async def erase_tenant_account(
     # The confirmation phrase is enforced by the Literal type on the input model;
     # a mismatched phrase is rejected at validation, never reaching this body.
     result = await compliance_erasure.erase_tenant_account(ctx.db, ctx.tenant_id)
+    # Durable point: the SQL erasures commit BEFORE any outside store is
+    # touched. If this commit fails, nothing outside Postgres was purged.
+    await ctx.db.commit()
+    outcomes = await compliance_erasure.purge_external_after_commit(
+        ctx.db,
+        result["external_purges"],
+        rebind=lambda: rebind_tool_session(ctx),
+    )
+    failed = list(result["failed_person_ids"])
+    failed += [pid for pid, ok in outcomes.items() if not ok]
     return EraseTenantAccountOutput(
         tenant_id=ctx.tenant_id,
         persons_purged=result.get("persons_purged"),
         events_anonymized=result.get("ledger_anonymized"),
         cascade_summary=result.get("cascade_summary"),
-        status=result["status"],
-        failed_person_ids=result["failed_person_ids"],
+        status="PARTIAL" if failed else "COMPLETE",
+        failed_person_ids=failed,
     )
 
 

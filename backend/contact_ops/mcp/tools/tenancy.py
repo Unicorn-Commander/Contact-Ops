@@ -1427,17 +1427,27 @@ async def offboard_tenant(
             )
         return result
 
-    # (1) Purge persons + anonymize the ledger in place (RLS-scoped to ctx tenant).
-    # erase_tenant_account runs each person's external purge (Garage/Qdrant/
-    # FalkorDB) only after that person's SQL erase is durable (savepoint
-    # released), so a failed erasure never loses external data.
+    # (1) Purge persons + anonymize the ledger in place (RLS-scoped to ctx
+    # tenant). SQL only: erase_tenant_account touches nothing outside Postgres.
     erase = await compliance_erasure.erase_tenant_account(ctx.db, str(ctx.tenant_id))
-    if erase.get("status") == "PARTIAL":
-        # The erasure ledger already records the failed ids. Preserve access and
-        # omit the durable completion marker/cache so the same request can retry.
-        await ctx.db.commit()
+
+    # (1b) Durable point A: the SQL erasures commit BEFORE any outside store is
+    # purged. If this commit fails nothing outside Postgres has been touched,
+    # so the retry finds every person (and every outside object) still there.
+    await ctx.db.commit()
+
+    # (1c) Per-person outside purges + durable person.erase.external receipts.
+    outcomes = await compliance_erasure.purge_external_after_commit(
+        ctx.db, erase["external_purges"], rebind=lambda: rebind_tool_session(ctx)
+    )
+    failed_person_ids = list(erase["failed_person_ids"])
+    failed_person_ids += [pid for pid, ok in outcomes.items() if not ok]
+    if failed_person_ids:
+        # The erasure ledger + receipts record the failed ids. Preserve access
+        # and omit the durable completion marker/cache so the same request can
+        # retry. (ctx.tenant_id, not tenant.id: the row expired at the commit.)
         return OffboardTenantOutput(
-            tenant_id=tenant.id,
+            tenant_id=ctx.tenant_id,
             slug=slug,
             persons_purged=erase["persons_purged"],
             ledger_anonymized=erase["ledger_anonymized"],
@@ -1445,7 +1455,7 @@ async def offboard_tenant(
             external={},
             already_offboarded=False,
             status="PARTIAL",
-            failed_person_ids=erase["failed_person_ids"],
+            failed_person_ids=failed_person_ids,
         )
 
     # (2) Revoke every active workspace membership (utm_tenant_scope RLS confines
@@ -1462,10 +1472,8 @@ async def offboard_tenant(
     )
     memberships_revoked = rev.rowcount or 0
 
-    # (2b) Durable point: the erasure + membership revoke commit BEFORE any
-    # external teardown. A commit failure here rolls back the SQL erasure, so
-    # the per-person external purges (already run, idempotent) stay valid and
-    # no whole-tenant bucket/graph is dropped until the SQL is durable.
+    # (2b) Durable point B: the membership revoke commits BEFORE the whole-tenant
+    # bucket/graph teardown, so no tenant plane is dropped while access is live.
     await ctx.db.commit()
     # The commit ended the transaction that carried the tenant GUC; re-bind it
     # and reload the tenant row before stamping it (FORCE RLS on the app role).
