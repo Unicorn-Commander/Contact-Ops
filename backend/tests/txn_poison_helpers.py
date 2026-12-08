@@ -80,6 +80,14 @@ async def committed_db(committed_db_template):
         finally:
             async with admin.connect() as conn:
                 await conn.execute(text(f'DROP DATABASE "{name}"'))
+            # Confirm the cleanup: the database must be gone.
+            async with admin.connect() as conn:
+                row = await conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": name}
+                )
+                assert row.first() is None, (
+                    f"cleanup failed: database {name} still exists after DROP"
+                )
     finally:
         await admin.dispose()
 
