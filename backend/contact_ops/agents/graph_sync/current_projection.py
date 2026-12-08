@@ -276,7 +276,10 @@ async def project_current(db: AsyncSession, client: FalkorDBGraphClient, row: Gr
 
 async def drain_current_projection(*, db, client=None, batch_size=100):
     from contact_ops.agents.graph_sync.falkordb_client import FalkorDBGraphClient
-    from contact_ops.agents.graph_sync.worker import GraphOutboxRow, process_outbox_row
+    from contact_ops.agents.graph_sync.worker import (
+        GraphOutboxRow,
+        _process_row_with_savepoint,
+    )
 
     acquired = await db.scalar(
         text("SELECT pg_try_advisory_xact_lock(:lock)"), {"lock": DRAIN_LOCK}
@@ -304,7 +307,13 @@ async def drain_current_projection(*, db, client=None, batch_size=100):
         )
         for entry in rows:
             row = GraphOutboxRow(**dict(entry))
-            if await process_outbox_row(db=db, client=graph_client, row=row):
+            # Same per-row SAVEPOINT + bookkeeping contract as
+            # ``drain_pending_outbox``: a graph outage on one row must not
+            # abort the whole drain (attempts, last_error and DLQ promotion
+            # keep working for every later row).
+            if await _process_row_with_savepoint(
+                db=db, client=graph_client, row=row
+            ):
                 processed += 1
         await db.commit()
         return processed

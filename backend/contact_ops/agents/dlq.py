@@ -9,6 +9,7 @@ fixed. Alerts fire when depth > 100 unresolved or oldest > 24h.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,6 +19,8 @@ from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 ReplayFn = Callable[["DLQEntry"], Awaitable[None]]
 
@@ -183,6 +186,11 @@ class DeadLetterQueue:
         re-runs the original action. On success it returns; on failure it
         raises. The caller is responsible for ensuring the underlying root
         cause has been fixed; otherwise replays will just re-fail.
+
+        Each call runs in a SAVEPOINT of ``self.db``. ``replay_fn`` must NOT
+        commit or roll back the session: that would release the savepoint and
+        every earlier item with it. A violation is detected and the entry is
+        counted as still failing.
         """
         if not dlq_ids:
             return ReplayResult(0, 0, 0, [])
@@ -198,16 +206,36 @@ class DeadLetterQueue:
                 skipped += 1
                 continue
             try:
-                await replay_fn(entry)
-                await self._mark_resolved(
-                    entry_id=entry.id,
-                    resolution_note="replayed via DLQ.replay",
-                )
+                # Per-item SAVEPOINT: an aborted PostgreSQL transaction (25P02)
+                # from a failed replay would poison every later item in this
+                # batch, so roll the item back to the savepoint and continue.
+                # replay_fn must not commit: a commit inside the savepoint
+                # would defeat it.
+                async with self.db.begin_nested() as savepoint:
+                    await replay_fn(entry)
+                    if self.db.get_nested_transaction() is not savepoint:
+                        # The callback committed or rolled back the session:
+                        # the savepoint (and earlier items) are already gone.
+                        raise RuntimeError(
+                            "replay_fn must not commit or roll back the session"
+                        )
+                    await self._mark_resolved(
+                        entry_id=entry.id,
+                        resolution_note="replayed via DLQ.replay",
+                    )
                 replayed += 1
             except Exception as exc:
                 still_failing += 1
                 errors.append(f"{entry.id}: {exc}")
-                await self._bump_retry_count(entry_id=entry.id, error=exc)
+                try:
+                    # Own SAVEPOINT: swallowing a SQL error here without one
+                    # would leave the transaction aborted (25P02) and lose
+                    # every later item and the batch's COMMIT.
+                    async with self.db.begin_nested():
+                        await self._bump_retry_count(entry_id=entry.id, error=exc)
+                except Exception:
+                    # The entry stays pending; the next drain retries it.
+                    logger.warning("dlq_retry_bump_failed entry_id=%s", str(entry.id))
 
         return ReplayResult(
             replayed=replayed,

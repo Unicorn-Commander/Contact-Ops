@@ -80,13 +80,101 @@ async def drain_pending_outbox(
         rows = await claim_pending_rows(db=db, batch_size=batch_size)
         processed = 0
         for row in rows:
-            if await process_outbox_row(db=db, client=graph_client, row=row):
+            if await _process_row_with_savepoint(
+                db=db, client=graph_client, row=row
+            ):
                 processed += 1
         await db.commit()
         return processed
     finally:
         if own_client:
             await graph_client.close()
+
+
+async def _record_row_failure(
+    *,
+    db: AsyncSession,
+    row: GraphOutboxRow,
+    exc: Exception,
+) -> None:
+    """Bump attempts / set last_error / status, promoting to the DLQ at the
+    retry ceiling. Must run on a usable session (outside any SAVEPOINT that
+    may have just been rolled back by a 25P02 abort).
+
+    The attempts/status UPDATE and the DLQ promotion each run in their own
+    SAVEPOINT: if the DLQ insert fails persistently the attempts bump still
+    lands, so the failure is recorded rather than retried silently forever.
+    """
+    attempts = row.attempts + 1
+    decision = decide_retry(attempts)
+    async with db.begin_nested():
+        await db.execute(
+            text(
+                """
+                UPDATE graph_sync_outbox
+                SET attempts = :attempts,
+                    last_attempt_at = :now,
+                    last_error = :error,
+                    status = :status
+                WHERE id = :id
+                """
+            ),
+            {
+                "id": row.id,
+                "attempts": attempts,
+                "now": datetime.now(UTC),
+                "error": str(exc)[:2000],
+                "status": decision.next_status,
+            },
+        )
+    if decision.promote_to_dlq:
+        async with db.begin_nested():
+            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+    logger.warning(
+        "graph_sync_row_failed",
+        outbox_id=str(row.id),
+        attempts=attempts,
+        error=str(exc),
+    )
+
+
+async def _process_row_with_savepoint(
+    *,
+    db: AsyncSession,
+    client: FalkorDBGraphClient,
+    row: GraphOutboxRow,
+) -> bool:
+    """Process one outbox row under its own SAVEPOINT; return True if sent.
+
+    The graph write and the "sent" update run inside the savepoint. If either
+    fails, only the savepoint rolls back (a SQL error leaves the transaction
+    aborted, 25P02, until then) and the batch's later rows and final COMMIT
+    are unaffected. The failure bookkeeping (attempts, last_error, retry/DLQ
+    promotion) runs AFTER the rollback, in a savepoint of its own, and records
+    the ORIGINAL error rather than the 25P02 that would follow it.
+    """
+    failure: Exception | None = None
+    try:
+        async with db.begin_nested():
+            await _apply_row(db=db, client=client, row=row)
+            await _mark_row_sent(db=db, row=row)
+    except Exception as exc:
+        failure = exc
+    if failure is None:
+        return True
+    try:
+        # _record_row_failure opens its own savepoints (attempts bump, then
+        # DLQ promotion), so a failed promotion cannot undo the bump.
+        await _record_row_failure(db=db, row=row, exc=failure)
+    except Exception as bookkeeping_exc:
+        # Bookkeeping itself failed (rolled back to its savepoint): later rows
+        # go on and the next drain retries this one.
+        logger.warning(
+            "graph_sync_row_bookkeeping_failed",
+            outbox_id=str(row.id),
+            error_type=type(bookkeeping_exc).__name__,
+        )
+    return False
 
 
 async def _resolve_tenant_graph(*, db: AsyncSession, tenant_id: UUID) -> TenantGraph | None:
@@ -145,31 +233,40 @@ async def drain_edge_events(
                 min_age_seconds=0,
             )
             for msg in messages:
-                if msg.tenant_id not in graph_cache:
-                    graph_cache[msg.tenant_id] = await _resolve_tenant_graph(
-                        db=db, tenant_id=msg.tenant_id
-                    )
-                tenant_graph = graph_cache[msg.tenant_id]
-                if tenant_graph is None:
-                    # Tenant deleted (row is CASCADE-orphaned or mid-teardown):
-                    # the edge is advisory, so consume it rather than wedge the
-                    # channel behind a row that can never resolve.
-                    await outbox.mark_processed(db=db, outbox_id=msg.id)
-                    processed += 1
-                    continue
                 try:
-                    if channel == "falkordb.edge.create" and await _blocked_cross_category_alias(
-                        db, msg.payload
-                    ):
-                        # Leave the two person nodes. A human merge sets
-                        # human_authorized and is applied; an unmerge still deletes.
+                    # Per-message SAVEPOINT covering every statement for the
+                    # message (tenant lookup included): a SQL error in one
+                    # message aborts the transaction (25P02) and would poison
+                    # every later message in the claimed batch; roll back to
+                    # the savepoint and keep draining.
+                    async with db.begin_nested():
+                        if msg.tenant_id not in graph_cache:
+                            graph_cache[msg.tenant_id] = await _resolve_tenant_graph(
+                                db=db, tenant_id=msg.tenant_id
+                            )
+                        tenant_graph = graph_cache[msg.tenant_id]
+                        if tenant_graph is None:
+                            # Tenant deleted (row is CASCADE-orphaned or
+                            # mid-teardown): the edge is advisory, so consume
+                            # it rather than wedge the channel behind a row
+                            # that can never resolve.
+                            await outbox.mark_processed(db=db, outbox_id=msg.id)
+                            processed += 1
+                            continue
+                        blocked = (
+                            channel == "falkordb.edge.create"
+                            and await _blocked_cross_category_alias(db, msg.payload)
+                        )
+                        if blocked:
+                            # Leave the two person nodes. A human merge sets
+                            # human_authorized and is applied; an unmerge still deletes.
+                            await outbox.mark_processed(db=db, outbox_id=msg.id)
+                            processed += 1
+                            continue
+                        write = build_edge_event_write(channel, msg.payload)
+                        await graph_client.query(tenant_graph, write.cypher, write.params)
                         await outbox.mark_processed(db=db, outbox_id=msg.id)
                         processed += 1
-                        continue
-                    write = build_edge_event_write(channel, msg.payload)
-                    await graph_client.query(tenant_graph, write.cypher, write.params)
-                    await outbox.mark_processed(db=db, outbox_id=msg.id)
-                    processed += 1
                 except Exception as exc:  # noqa: BLE001 — leave NULL for re-claim
                     logger.warning(
                         "graph_edge_sync_failed",
@@ -252,58 +349,30 @@ async def claim_pending_rows(*, db: AsyncSession, batch_size: int) -> list[Graph
     return rows
 
 
-async def process_outbox_row(
+async def _apply_row(
     *,
     db: AsyncSession,
     client: FalkorDBGraphClient,
     row: GraphOutboxRow,
-) -> bool:
+) -> None:
+    """Apply one outbox row to the graph. Raises on any failure."""
     tenant_graph = TenantGraph(tenant_id=row.tenant_id, graph_name=row.graph_name)
-    try:
-        if row.payload.get("projection") == "current_affiliations_v1":
-            from contact_ops.agents.graph_sync.current_projection import project_current
-            try:
-                await project_current(db, client, row)
-            except Exception as exc:
-                # Avoid putting source names or graph query params into logs/DLQ.
-                raise RuntimeError(
-                    "current graph projection failed: " + type(exc).__name__
-                ) from None
-        else:
-            write = build_write(row.entity_kind, row.op, row.payload)
-            await client.query(tenant_graph, write.cypher, write.params)
-    except Exception as exc:
-        attempts = row.attempts + 1
-        decision = decide_retry(attempts)
-        await db.execute(
-            text(
-                """
-                UPDATE graph_sync_outbox
-                SET attempts = :attempts,
-                    last_attempt_at = :now,
-                    last_error = :error,
-                    status = :status
-                WHERE id = :id
-                """
-            ),
-            {
-                "id": row.id,
-                "attempts": attempts,
-                "now": datetime.now(UTC),
-                "error": str(exc)[:2000],
-                "status": decision.next_status,
-            },
-        )
-        if decision.promote_to_dlq:
-            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
-        logger.warning(
-            "graph_sync_row_failed",
-            outbox_id=str(row.id),
-            attempts=attempts,
-            error=str(exc),
-        )
-        return False
+    if row.payload.get("projection") == "current_affiliations_v1":
+        from contact_ops.agents.graph_sync.current_projection import project_current
 
+        try:
+            await project_current(db, client, row)
+        except Exception as exc:
+            # Avoid putting source names or graph query params into logs/DLQ.
+            raise RuntimeError(
+                "current graph projection failed: " + type(exc).__name__
+            ) from None
+    else:
+        write = build_write(row.entity_kind, row.op, row.payload)
+        await client.query(tenant_graph, write.cypher, write.params)
+
+
+async def _mark_row_sent(*, db: AsyncSession, row: GraphOutboxRow) -> None:
     await db.execute(
         text(
             """
@@ -317,7 +386,6 @@ async def process_outbox_row(
         ),
         {"id": row.id, "now": datetime.now(UTC)},
     )
-    return True
 
 
 async def promote_to_dlq(
