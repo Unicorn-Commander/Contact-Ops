@@ -1423,10 +1423,14 @@ async def offboard_tenant(
         return result
 
     # (1) Purge persons + anonymize the ledger in place (RLS-scoped to ctx tenant).
+    # erase_tenant_account runs each person's external purge (Garage/Qdrant/
+    # FalkorDB) only after that person's SQL erase is durable (savepoint
+    # released), so a failed erasure never loses external data.
     erase = await compliance_erasure.erase_tenant_account(ctx.db, str(ctx.tenant_id))
     if erase.get("status") == "PARTIAL":
         # The erasure ledger already records the failed ids. Preserve access and
         # omit the durable completion marker/cache so the same request can retry.
+        await ctx.db.commit()
         return OffboardTenantOutput(
             tenant_id=tenant.id,
             slug=slug,
@@ -1452,6 +1456,12 @@ async def offboard_tenant(
         {"t": str(ctx.tenant_id)},
     )
     memberships_revoked = rev.rowcount or 0
+
+    # (2b) Durable point: the erasure + membership revoke commit BEFORE any
+    # external teardown. A commit failure here rolls back the SQL erasure, so
+    # the per-person external purges (already run, idempotent) stay valid and
+    # no whole-tenant bucket/graph is dropped until the SQL is durable.
+    await ctx.db.commit()
 
     # (3) Best-effort external teardown — whole buckets + whole graph.
     external = await _purge_tenant_external_best_effort(

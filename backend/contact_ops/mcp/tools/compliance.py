@@ -234,12 +234,28 @@ async def erase_subject(
             status=result.get("status", "applied"),
         )
 
-    # Engine OFF: immediate single-phase hard purge.
+    # Engine OFF: immediate single-phase hard purge. purge_person does the SQL
+    # part ONLY (and writes the person.erase ledger event in-txn); the caller
+    # commits that, and only then runs the external purge, so a rolled-back
+    # erase never loses external data. The per-store outcome lands in the
+    # durable person.erase.external receipt event (own short txn).
     result = await compliance_erasure.purge_person(
         ctx.db,
         ctx.tenant_id,
         req.person_id,
     )
+    await ctx.db.commit()
+    spec = result["external_purge"]
+    external = await compliance_erasure._purge_external_best_effort(
+        ctx.db, spec["tenant_id"], spec["person_id"]
+    )
+    await compliance_erasure._emit_erase_external_receipt(
+        ctx.db,
+        tenant_id=spec["tenant_id"],
+        person_id=spec["person_id"],
+        external=external,
+    )
+    await ctx.db.commit()
     return EraseSubjectOutput(
         person_id=req.person_id,
         phase="purged",
