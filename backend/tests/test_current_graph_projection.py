@@ -6,6 +6,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -76,18 +77,49 @@ async def seed(db):
     )
 
 
+@pytest_asyncio.fixture
+async def seeded_graph_outbox(postgres_container):
+    """Seed helper whose teardown deletes the seeded tenants' graph_sync_outbox rows.
+
+    drain_current_projection drains pending rows for every tenant, so pending
+    rows left behind by one test are drained by the next test's drain and leak
+    across test boundaries. Tests that seed without draining or deleting
+    their outbox rows use this instead of calling seed() directly.
+    """
+    tenant_ids = []
+
+    async def seed_tracked(db):
+        data = await seed(db)
+        tenant_ids.extend([data.tid, data.foreign])
+        return data
+
+    yield seed_tracked
+
+    if tenant_ids:
+        engine = create_async_engine(postgres_container, poolclass=NullPool)
+        try:
+            async with engine.begin() as conn:
+                for tenant_id in tenant_ids:
+                    await conn.execute(
+                        text("DELETE FROM graph_sync_outbox WHERE tenant_id=:t"),
+                        {"t": tenant_id},
+                    )
+        finally:
+            await engine.dispose()
+
+
 async def drain(sessions, client):
     async with sessions() as db:
         return await drain_current_projection(db=db, client=client, batch_size=1000)
 
 
 @pytest.mark.asyncio
-async def test_atomic_queue_and_pending_coalescing(postgres_container):
+async def test_atomic_queue_and_pending_coalescing(postgres_container, seeded_graph_outbox):
     engine = create_async_engine(postgres_container, poolclass=NullPool)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions() as db:
-            data = await seed(db)
+            data = await seeded_graph_outbox(db)
             count = await db.scalar(
                 text(
                     "SELECT count(*) FROM graph_sync_outbox WHERE tenant_id=:t AND "
@@ -469,7 +501,9 @@ async def test_duplicate_graph_route_refuses_all_writes(postgres_container):
 
 
 @pytest.mark.asyncio
-async def test_migration_round_trip_preserves_sources_and_legacy_queue(postgres_container):
+async def test_migration_round_trip_preserves_sources_and_legacy_queue(
+    postgres_container, seeded_graph_outbox
+):
     import importlib.util
     from pathlib import Path
 
@@ -485,7 +519,7 @@ async def test_migration_round_trip_preserves_sources_and_legacy_queue(postgres_
     legacy = uuid.uuid4()
     try:
         async with sessions() as db:
-            data = await seed(db)
+            data = await seeded_graph_outbox(db)
             await db.execute(
                 text(
                     "INSERT INTO "
@@ -615,7 +649,7 @@ async def test_same_id_unowned_collision_preserves_existing_graph(
 
 @pytest.mark.asyncio
 async def test_owned_node_with_unowned_incident_edges_refuses_deletion(
-    postgres_container, falkor_url
+    postgres_container, falkor_url, seeded_graph_outbox
 ):
     from contact_ops.agents.graph_sync.current_projection import (
         ProjectionOwnershipError,
@@ -627,7 +661,7 @@ async def test_owned_node_with_unowned_incident_edges_refuses_deletion(
     client = client_for(falkor_url)
     try:
         async with sessions() as db:
-            data = await seed(db)
+            data = await seeded_graph_outbox(db)
         await drain(sessions, client)
         await client.query(
             data.target,
@@ -761,6 +795,7 @@ async def test_atomic_write_guards_refuse_unowned_objects_without_preflight(
 @pytest.mark.asyncio
 async def test_shared_carddav_write_fence_and_membership_archive_with_invoker_queue(
     postgres_container,
+    seeded_graph_outbox,
 ):
     from contact_ops.carddav.addressbook import (
         CrossTenantWriteRefused,
@@ -772,7 +807,7 @@ async def test_shared_carddav_write_fence_and_membership_archive_with_invoker_qu
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions() as db:
-            data = await seed(db)
+            data = await seeded_graph_outbox(db)
             await db.execute(
                 text("INSERT INTO person_tenant_membership(person_id,tenant_id) VALUES(:p,:t)"),
                 {"p": data.person, "t": data.foreign},
