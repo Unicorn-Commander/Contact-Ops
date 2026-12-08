@@ -336,6 +336,30 @@ async def test_parent_error_uses_reason_code(committed_db):
     assert result.stats.created == 0 and result.stats.errors == 1
     assert result.errors == [f"{item.source_record_id}: ROW_WRITE_FAILED"]
 
+async def test_row_error_reason_code_has_no_raw_exception(committed_db):
+    """CO-TXN-FU-1 R1: row import errors carry a reason code, not the raw exception text.
+
+    The forced PG error message is 'division by zero'. The job error_log must
+    carry the ROW_WRITE_FAILED reason code and NOT the raw exception message.
+    """
+    db = committed_db
+    tid = await seed_tenant(db)
+    writer = MCPImporterWriter(
+        ctx=context(db, tid),
+        dry_run=False,
+        provenance=ProvenanceContext("google_csv", "https://example.com"),
+    )
+    item = record()
+    with fail_sql(db.bind, "INSERT INTO persons"):
+        result = await writer.write_records([item])
+    assert result.stats.errors == 1
+    for entry in result.errors:
+        assert "division by zero" not in entry, (
+            f"raw exception text leaked into error_log: {entry}"
+        )
+    assert result.errors == [f"{item.source_record_id}: ROW_WRITE_FAILED"]
+
+
 
 async def test_audit_retry_after_lost_ack_is_idempotent(committed_db, monkeypatch):
     from contact_ops.importers.audit_outbox import drain_audit_outbox
