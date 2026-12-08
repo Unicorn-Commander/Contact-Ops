@@ -1,6 +1,13 @@
-"""CO-TXN-4: tenant erasure commits partial progress and retries failed people."""
+"""CO-TXN-4: tenant erasure commits partial progress and retries failed people.
+
+Round 2 (CO-TXN-FU-1 R2-x): the external purge (Qdrant / Garage / FalkorDB)
+runs only AFTER each person's SQL erase is durable (the caller's outer commit),
+and its per-store outcome lands in a durable ``person.erase.external`` receipt
+event. A failed outer commit therefore never loses external data.
+"""
 
 import uuid
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -63,7 +70,8 @@ async def test_erasure_partial_visible_in_tool_and_ledger_then_retry(committed_d
         )
         == 1
     )
-    # A late purge failure must restore earlier cleanup for the failed person.
+    # R2-1: the SQL DELETE failed mid-savepoint, so the failed person's rows
+    # rolled back (external purges for it never ran, and none are lost).
     assert (
         await read_scalar(db, "SELECT count(*) FROM notes WHERE target_id=:p", p=str(failed[0]))
         == 1
@@ -141,28 +149,22 @@ async def test_partial_offboard_preserves_access_and_retryability(committed_db, 
     )
 
 
-async def test_external_purge_runs_after_erase_event_write(
+async def test_purge_person_returns_spec_and_does_no_external_purge(
     committed_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CO-TXN-FU-1 R3: external purges must run AFTER the erase event write.
-
-    A failed event write (savepoint rollback) must leave external data in
-    place for the retry. The ordering is: SQL cleanup -> event write ->
-    external purge.
+    """CO-TXN-FU-1 R2-1: purge_person does the SQL part only and returns the
+    external purge spec (ids/keys, no raw content). The external purge is the
+    CALLER's job, after its own outer commit, so a rolled-back erase never
+    loses external data.
     """
-    calls: list[str] = []
-    _real_emit = compliance_erasure._emit_erase_event
-
-    async def fake_emit_erase_event(db, *, tenant_id, event_type, aggregate_id, scope, aggregate_type="person"):
-        calls.append("emit_erase_event")
-        return await _real_emit(db, tenant_id=tenant_id, event_type=event_type, aggregate_id=aggregate_id, scope=scope, aggregate_type=aggregate_type)
+    purges = []
 
     async def fake_purge_external(db, tenant_id, person_id):
-        calls.append("purge_external")
-        return {}
+        purges.append((str(tenant_id), str(person_id)))
 
-    monkeypatch.setattr(compliance_erasure, "_emit_erase_event", fake_emit_erase_event)
-    monkeypatch.setattr(compliance_erasure, "_purge_external_best_effort", fake_purge_external)
+    monkeypatch.setattr(
+        compliance_erasure, "_purge_external_best_effort", fake_purge_external
+    )
 
     db = committed_db
     tid = await seed_tenant(db)
@@ -174,4 +176,234 @@ async def test_external_purge_runs_after_erase_event_write(
     await db.commit()
 
     assert summary["person_id"] == str(pid)
-    assert calls == ["emit_erase_event", "purge_external"]
+    assert purges == [], "purge_person must not purge external stores itself"
+    spec = summary["external_purge"]
+    assert spec["person_id"] == str(pid)
+    assert spec["tenant_id"] == str(tid)
+    assert "Fictional" not in str(spec), "spec must carry ids/keys, no raw content"
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-FU-1 R2-3: the external purge follows the caller's outer commit, and
+# its per-store outcome is durable in the person.erase.external receipt event.
+# ---------------------------------------------------------------------------
+
+
+def _store_outcomes(scope: dict[str, Any]) -> dict[str, Any]:
+    return scope["stores"]
+
+
+async def _receipt_event(db, tid, pid, store: str | None = None) -> dict[str, Any]:
+    rows = (
+        await db.execute(
+            text(
+                "SELECT payload->'after' FROM action_event "
+                "WHERE tenant_id=:t AND aggregate_id=:p "
+                "AND event_type='person.erase.external'"
+            ),
+            {"t": tid, "p": str(pid)},
+        )
+    ).all()
+    assert rows, "person.erase.external receipt event must exist"
+    if store is None:
+        assert len(rows) == 1
+        return _store_outcomes(rows[0][0])
+    found = [row[0] for row in rows if row[0]["stores"].get(store) is not None]
+    assert found, f"no receipt covers store {store}"
+    return found[0]["stores"][store]
+
+
+async def _receipt_all_ok(db, tid, pid) -> bool:
+    return await _receipt_event(db, tid, pid)["qdrant"]["status"] == "ok"
+
+
+def _external_clean(external: dict[str, Any]) -> bool:
+    return all(
+        not (isinstance(entry, dict) and entry.get("error"))
+        for entry in external.values()
+    )
+
+
+class _FailingStorePurge:
+    """Wrap the real external purge and fail one store for one person only."""
+
+    def __init__(self, store: str, person_id: str) -> None:
+        self.store = store
+        self.person_id = person_id
+
+    async def __call__(self, db, tenant_id, person_id) -> dict[str, Any]:
+        external = await _REAL_PURGE_EXTERNAL(db, tenant_id, str(person_id))
+        if str(person_id) == self.person_id:
+            external[self.store] = {"error": "external_purge_failed"}
+        return external
+
+
+_REAL_PURGE_EXTERNAL = compliance_erasure._purge_external_best_effort
+
+
+async def test_failed_erase_commit_purges_no_external_store_for_that_person(
+    committed_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(a) The external purge runs only AFTER a person's SQL erase is durable
+    (its savepoint released). When that erase fails (the person DELETE is
+    poisoned), the savepoint rolls back and the external purge is never run for
+    that person -- so no external data is lost on the retry. The other person,
+    whose erase committed, still gets its external purge + receipt.
+    """
+    calls: list[str] = []
+    real = compliance_erasure._purge_external_best_effort
+
+    async def recording_purge(db, tenant_id, person_id):
+        calls.append(str(person_id))
+        return await real(db, tenant_id, str(person_id))
+
+    monkeypatch.setattr(
+        compliance_erasure, "_purge_external_best_effort", recording_purge
+    )
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    p1 = await seed_person(db, tid, "Rollback Person One")
+    p2 = await seed_person(db, tid, "Rollback Person Two")
+    for pid in (p1, p2):
+        await _seed_ledger_event(db, pid, tid, "Rollback Person")
+    await db.commit()
+
+    req = compliance.EraseTenantAccountInput(
+        confirmation_phrase="ERASE ENTIRE TENANT ACCOUNT PERMANENTLY"
+    )
+    # Person 1's DELETE FROM persons fails, rolling back that person's savepoint
+    # (SQL + person.erase event). Person 2's erase stands.
+    with fail_sql(db.bind, "DELETE FROM persons", occurrence=1):
+        result = await compliance.erase_tenant_account(context(db, tid), req)
+        await db.commit()
+
+    # Person 1's savepoint rolled back: its external purge never ran, so no
+    # external data was lost and no receipt event was written for it.
+    assert str(p1) not in calls, "no external purge may run for a rolled-back erase"
+    assert (
+        await read_scalar(
+            db,
+            "SELECT count(*) FROM action_event WHERE tenant_id=:t "
+            "AND event_type='person.erase.external' AND aggregate_id=:p",
+            t=tid,
+            p=str(p1),
+        )
+        == 0
+    )
+    # Person 1's SQL erasure rolled back too (person + notes + email restored).
+    assert (
+        await read_scalar(db, "SELECT count(*) FROM persons WHERE id=:p", p=str(p1))
+        == 1
+    )
+    assert result.status == "PARTIAL" and result.failed_person_ids == [p1]
+    # Person 2's erase committed: its external purge ran exactly once.
+    assert calls == [str(p2)]
+    assert (
+        await read_scalar(
+            db, "SELECT count(*) FROM persons WHERE id=:p", p=str(p2)
+        )
+        == 0
+    )
+
+
+async def test_one_store_failure_is_isolated_and_durable(
+    committed_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(b) One store fails for person 1: the other stores and person 2 still
+    purge, a failed receipt event lands for person 1, and the tenant outcome
+    is PARTIAL with person 1 in failed_person_ids.
+    """
+    db = committed_db
+    tid = await seed_tenant(db)
+    p1 = await seed_person(db, tid, "Store Fail One")
+    p2 = await seed_person(db, tid, "Store Fail Two")
+    for pid in (p1, p2):
+        await _seed_ledger_event(db, pid, tid, "Store Fail")
+    await db.commit()
+
+    monkeypatch.setattr(
+        compliance_erasure,
+        "_purge_external_best_effort",
+        _FailingStorePurge("garage", str(p1)),
+    )
+    req = compliance.EraseTenantAccountInput(
+        confirmation_phrase="ERASE ENTIRE TENANT ACCOUNT PERMANENTLY"
+    )
+    result = await compliance.erase_tenant_account(context(db, tid), req)
+    await db.commit()
+
+    assert result.status == "PARTIAL"
+    assert result.failed_person_ids == [p1]
+    assert result.persons_purged == 2, "both SQL erasures stand"
+
+    failed = await _receipt_event(db, tid, p1, "garage")
+    assert failed == {
+        "status": "failed",
+        "reason_code": "external_purge_failed",
+        "objects_failed": 0,
+    }
+    for store in ("qdrant", "falkordb"):
+        assert (await _receipt_event(db, tid, p1, store))["status"] == "ok"
+    # Person 2: every store ok, and its receipt is clean.
+    outcomes = await _receipt_event(db, tid, p2)
+    assert all(entry["status"] == "ok" for entry in outcomes.values())
+
+    # No raw exception text in the receipt (ERR-CNT-2).
+    receipt_text = await read_scalar(
+        db,
+        "SELECT coalesce(payload::text, '') FROM action_event "
+        "WHERE tenant_id=:t AND event_type='person.erase.external'",
+        t=tid,
+    )
+    assert "Traceback" not in receipt_text and "division by zero" not in receipt_text
+
+
+async def test_success_writes_one_ok_receipt_per_person(
+    committed_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(c) Success: each store purges exactly once per person and one
+    person.erase.external ok event lands per person.
+    """
+    calls: list[str] = []
+    real = compliance_erasure._purge_external_best_effort
+
+    async def counting_purge(db, tenant_id, person_id):
+        calls.append(str(person_id))
+        return await real(db, tenant_id, str(person_id))
+
+    monkeypatch.setattr(
+        compliance_erasure, "_purge_external_best_effort", counting_purge
+    )
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    p1 = await seed_person(db, tid, "Receipt One")
+    p2 = await seed_person(db, tid, "Receipt Two")
+    for pid in (p1, p2):
+        await _seed_ledger_event(db, pid, tid, "Receipt")
+    await db.commit()
+
+    req = compliance.EraseTenantAccountInput(
+        confirmation_phrase="ERASE ENTIRE TENANT ACCOUNT PERMANENTLY"
+    )
+    result = await compliance.erase_tenant_account(context(db, tid), req)
+    await db.commit()
+
+    assert result.status == "COMPLETE" and result.failed_person_ids == []
+    # Each person's stores were purged exactly once (one call per person).
+    assert calls.count(str(p1)) == 1 and calls.count(str(p2)) == 1
+
+    for pid in (p1, p2):
+        outcomes = await _receipt_event(db, tid, pid)
+        assert set(outcomes) == {"qdrant", "garage", "falkordb"}
+        assert all(entry == {"status": "ok"} for entry in outcomes.values())
+
+    receipt_count = await read_scalar(
+        db,
+        "SELECT count(*) FROM action_event WHERE tenant_id=:t "
+        "AND event_type='person.erase.external'",
+        t=tid,
+    )
+    assert receipt_count == 2
+    assert await _receipt_all_ok(db, tid, p1)

@@ -255,6 +255,11 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
     )
 
     summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+    # R2-1: purge_person is SQL-only; the external purge is the caller's job,
+    # run after the (outer) commit. Here we run it immediately for the e2e path.
+    external = await compliance_erasure._purge_external_best_effort(
+        db_session, str(tid), str(pid)
+    )
 
     # --- Postgres: the subject and its children are gone ---------------------
     assert await db_session.scalar(
@@ -297,15 +302,15 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
 
     # --- Qdrant / Garage / FalkorDB: the purge reached each plane ------------
     assert fake_voice.deleted_person_ids == [pid]
-    assert summary["external"]["qdrant"] == {"deleted_points": 3}
+    assert external["qdrant"] == {"deleted_points": 3}
 
     # F90: every object under the person's photo prefix is purged, and the
     # count is recorded in the erasure receipt.
-    assert summary["external"]["garage"]["buckets_touched"] == [photo_bucket, voice_bucket]
-    assert summary["external"]["garage"]["objects_deleted"] == 3
+    assert external["garage"]["buckets_touched"] == [photo_bucket, voice_bucket]
+    assert external["garage"]["objects_deleted"] == 3
     # Round 2: a clean purge carries no error marker and no failed count.
-    assert summary["external"]["garage"]["objects_failed"] == 0
-    assert "error" not in summary["external"]["garage"]
+    assert external["garage"]["objects_failed"] == 0
+    assert "error" not in external["garage"]
     assert sorted(fake_storage.deleted) == [
         (photo_bucket, f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg"),
         (photo_bucket, f"{pid}/bbbb2222-0000-0000-0000-000000000002.png"),
@@ -324,7 +329,7 @@ async def test_purge_person_end_to_end_all_stores(db_session, seeded_tenants, mo
     cypher, params = _FakeFalkorClient.calls[0]
     assert "DETACH DELETE" in cypher
     assert params == {"pid": str(pid)}
-    assert summary["external"]["falkordb"] == {"node_purged": True}
+    assert external["falkordb"] == {"node_purged": True}
 
     # A fresh, un-redacted erasure event was appended to the ledger.
     assert await db_session.scalar(
@@ -407,17 +412,20 @@ async def test_purge_person_list_failure_is_not_a_clean_receipt(
     storage.objects[_PHOTO_BUCKET] = {f"{pid}/aaaa1111-0000-0000-0000-000000000001.jpg"}
     _wire_external_fakes(monkeypatch, storage)
 
+    summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
     with capture_logs() as logs:
-        summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+        external = await compliance_erasure._purge_external_best_effort(
+            db_session, str(tid), str(pid)
+        )
 
-    garage = summary["external"]["garage"]
+    garage = external["garage"]
     assert garage["error"] == "external_purge_failed"
     assert garage["buckets_list_failed"] == [_PHOTO_BUCKET, _VOICE_BUCKET]
     assert garage["buckets_touched"] == []
     assert garage["objects_deleted"] == 0
     assert storage.deleted == []
     # ERR-CNT-2 still holds: no raw detail in the answer.
-    assert "garage.internal.test" not in str(summary)
+    assert "garage.internal.test" not in str(external)
     # The failure is in the log, with the signed URL's query redacted.
     failed = [x for x in logs if x.get("event") == "compliance.purge_external.garage_list_failed"]
     assert [x["bucket"] for x in failed] == [_PHOTO_BUCKET, _VOICE_BUCKET]
@@ -425,7 +433,7 @@ async def test_purge_person_list_failure_is_not_a_clean_receipt(
     assert failed[0]["error_class"] == "RuntimeError"
     assert "SIGNATURE" not in str(failed[0])
     # The other planes still ran, and the legal purge itself still succeeded.
-    assert summary["external"]["qdrant"] == {"deleted_points": 3}
+    assert external["qdrant"] == {"deleted_points": 3}
     assert summary["cascade_summary"]["persons"] == 1
     assert _FakeFalkorClient.closed is True
 
@@ -448,10 +456,13 @@ async def test_purge_person_counts_and_logs_a_failed_object_delete(
     }
     _wire_external_fakes(monkeypatch, storage)
 
+    await compliance_erasure.purge_person(db_session, str(tid), str(pid))
     with capture_logs() as logs:
-        summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+        external = await compliance_erasure._purge_external_best_effort(
+            db_session, str(tid), str(pid)
+        )
 
-    garage = summary["external"]["garage"]
+    garage = external["garage"]
     # The loop went on past the failure, and the receipt is not clean.
     assert garage["objects_deleted"] == 2
     assert garage["objects_failed"] == 1
@@ -482,9 +493,12 @@ async def test_purge_person_never_deletes_a_key_outside_the_person_prefix(
     storage.objects[_PHOTO_BUCKET] = {mine, theirs}
     _wire_external_fakes(monkeypatch, storage)
 
-    summary = await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+    await compliance_erasure.purge_person(db_session, str(tid), str(pid))
+    external = await compliance_erasure._purge_external_best_effort(
+        db_session, str(tid), str(pid)
+    )
 
-    garage = summary["external"]["garage"]
+    garage = external["garage"]
     assert storage.deleted == [(_PHOTO_BUCKET, mine)]
     assert storage.objects[_PHOTO_BUCKET] == {theirs}
     assert garage["objects_deleted"] == 1

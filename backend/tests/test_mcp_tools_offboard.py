@@ -123,6 +123,16 @@ async def test_offboard_end_to_end_and_idempotent(db_session, seeded_tenants, mo
         "contact_ops.services.garage_lifecycle.delete_tenant_buckets",
         _fake_delete_buckets,
     )
+    # R2-1: erase_tenant_account runs a per-person external purge after each
+    # person's SQL erase; keep this e2e hermetic by stubbing it (the tenant
+    # teardown below is the real external path under test).
+    from unittest.mock import AsyncMock
+
+    from contact_ops.services import compliance_erasure
+
+    monkeypatch.setattr(
+        compliance_erasure, "_purge_external_best_effort", AsyncMock(return_value={})
+    )
     _FakeFalkorClient.deleted = []
     _FakeFalkorClient.closed = False
     monkeypatch.setattr(

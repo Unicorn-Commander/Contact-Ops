@@ -392,6 +392,12 @@ async def test_audit_commit_failure_counts_as_imported_not_error(committed_db, m
         # The person is counted as imported (created), NOT as an error.
         assert result.stats.created == 1, "person must be counted as created/imported"
         assert result.stats.errors == 0, "audit-commit failure must not count as a row error"
+        # R2-3 (d): the pending audit is surfaced under audit_pending with the
+        # AUDIT_PENDING reason code, and the row is NOT flagged as a write
+        # failure (ROW_WRITE_FAILED is for a rolled-back app commit).
+        assert result.audit_pending, "the pending audit must be recorded"
+        assert all(entry["reason_code"] == "AUDIT_PENDING" for entry in result.audit_pending)
+        assert all("ROW_WRITE_FAILED" not in err for err in result.errors)
         # The person IS in the database.
         pid = await read_scalar(
             db, "SELECT id FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
