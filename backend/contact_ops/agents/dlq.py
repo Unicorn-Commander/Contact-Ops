@@ -71,6 +71,15 @@ class DLQEntry:
 
 @dataclass(frozen=True)
 class ReplayResult:
+    """Outcome of one bulk replay.
+
+    ``still_failing`` counts entries whose replay raised, whose resolution
+    UPDATE matched 0 rows, AND earlier entries that never failed but were
+    rolled back by a violating callback (their ``replay_fn`` succeeded, but
+    the callback's session rollback undid the resolution; they stay
+    unresolved and are not retry-count bumped).
+    """
+
     replayed: int
     still_failing: int
     skipped_unreplayable: int
