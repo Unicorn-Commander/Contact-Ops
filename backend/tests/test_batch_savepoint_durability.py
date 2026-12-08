@@ -673,6 +673,15 @@ async def test_drain_current_projection_good_rows_durable_bad_row_recorded(
                 engine, tid, [0, 0, 0], projection=current_projection.PROJECTION
             )
             async with AsyncSession(engine) as session:
+                # Scope the drain to this test's tenant: as contact_ops_app
+                # with the tenant GUC set, RLS limits the claim to rows this
+                # test seeded, so another test's rows cannot change the
+                # processed count.
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
 
                 async def fake_project_current(db: Any, client: Any, row: Any) -> None:
                     if row.entity_id == entity_ids[1]:
@@ -683,9 +692,7 @@ async def test_drain_current_projection_good_rows_durable_bad_row_recorded(
                 processed = await current_projection.drain_current_projection(
                     db=session, client=client, batch_size=50
                 )
-            # The drain claims every pending projection row in the shared test
-            # DB; assert on this test's own tenant below.
-            assert processed >= 2
+            assert processed == 2
 
             async with engine.connect() as fresh:
                 rows = {
@@ -750,6 +757,15 @@ async def test_drain_edge_events_tenant_lookup_error_does_not_poison_batch(
                     )
 
             async with AsyncSession(engine) as session:
+                # Scope the drain to this test's tenant: as contact_ops_app
+                # with the tenant GUC set, RLS limits the claim to the three
+                # rows this test published, so another test's rows cannot
+                # change the processed count.
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
                 calls = 0
 
                 async def flaky_resolve(*, db: Any, tenant_id: UUID) -> Any:
@@ -850,4 +866,498 @@ async def test_dlq_replay_fn_that_commits_is_reported_not_silent(db_engine):
         finally:
             await _cleanup_tenant(
                 engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU L1: a failed DLQ promotion must not strand the row
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_promotion_failure_demotes_row_to_pending_for_retry(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """The 5th attempt fails AND the DLQ insert fails: the row must go back
+    to 'pending' (the next drain retries it), not sit with status 'dlq' and
+    no DLQ entry, which nothing would retry and neither alert would fire.
+    The second drain (promotion works) must promote it for real."""
+    import contact_ops.agents.graph_sync.worker as worker_module
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "promfail")
+        try:
+            row_ids, entity_ids = await _seed_graph_rows(engine, tid, [4])
+            promote_calls = 0
+            real_promote = worker_module.promote_to_dlq
+
+            async def flaky_promote(*, db: Any, row: Any, error: str, attempts: int) -> None:
+                nonlocal promote_calls
+                promote_calls += 1
+                if promote_calls == 1:
+                    raise RuntimeError("DLQ insert failed (injected)")
+                await real_promote(db=db, row=row, error=error, attempts=attempts)
+
+            monkeypatch.setattr(worker_module, "promote_to_dlq", flaky_promote)
+
+            async with AsyncSession(engine) as session:
+                client = _SqlFailingGraphClient(session, str(entity_ids[0]))
+                processed = await drain_pending_outbox(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 0
+
+            async with engine.connect() as fresh:
+                bad = (
+                    await fresh.execute(
+                        text(
+                            "SELECT status, attempts FROM graph_sync_outbox "
+                            "WHERE id = :id"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).mappings().one()
+                dlq_count = (
+                    await fresh.execute(
+                        text("SELECT count(*) FROM graph_sync_dlq WHERE outbox_id = :id"),
+                        {"id": row_ids[0]},
+                    )
+                ).scalar_one()
+            # Demoted, not stranded: pending with the attempts bump kept.
+            assert bad["status"] == "pending"
+            assert bad["attempts"] == 5
+            assert dlq_count == 0
+
+            # Second drain: the row is claimed again and the (now working)
+            # promotion parks it in the DLQ with an entry.
+            async with AsyncSession(engine) as session:
+                client = _SqlFailingGraphClient(session, str(entity_ids[0]))
+                processed = await drain_pending_outbox(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 0
+
+            async with engine.connect() as fresh:
+                bad = (
+                    await fresh.execute(
+                        text(
+                            "SELECT status, attempts FROM graph_sync_outbox "
+                            "WHERE id = :id"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).mappings().one()
+                dlq_rows = (
+                    await fresh.execute(
+                        text(
+                            "SELECT outbox_id FROM graph_sync_dlq "
+                            "WHERE outbox_id = :id"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).mappings().all()
+            assert bad["status"] == "dlq"
+            assert bad["attempts"] == 6
+            assert [d["outbox_id"] for d in dlq_rows] == [row_ids[0]]
+        finally:
+            await _cleanup_tenant(
+                engine,
+                tid,
+                "DELETE FROM graph_sync_dlq WHERE tenant_id = :t",
+                "DELETE FROM graph_sync_outbox WHERE tenant_id = :t",
+            )
+
+
+async def test_dlq_promotion_failure_is_bounded_and_alertable(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """MED-1: a DLQ insert that keeps failing must not loop silently forever.
+
+    While promotion fails the row cycles pending with attempts climbing, so
+    the GRAPH_DEPLOY.md alert `status='pending' AND attempts > 5` fires and
+    `graph_sync_dlq_promotion_failed` logs at ERROR level. Once attempts
+    reach PROMOTION_CEILING the row goes to the terminal 'dlq' state with no
+    DLQ entry (the orphaned-dlq alert), `graph_sync_dlq_promotion_exhausted`
+    logs at error level, and no further drain claims it.
+    """
+    from structlog.testing import capture_logs
+
+    import contact_ops.agents.graph_sync.worker as worker_module
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "promloop")
+        try:
+            row_ids, entity_ids = await _seed_graph_rows(engine, tid, [4])
+
+            async def always_fail_promote(*, db: Any, row: Any, error: str, attempts: int) -> None:
+                raise RuntimeError("DLQ insert failed (injected)")
+
+            monkeypatch.setattr(worker_module, "promote_to_dlq", always_fail_promote)
+
+            async def drain_once() -> int:
+                async with AsyncSession(engine) as session:
+                    client = _SqlFailingGraphClient(session, str(entity_ids[0]))
+                    return await drain_pending_outbox(
+                        db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                    )
+
+            async def row_state() -> Any:
+                async with engine.connect() as fresh:
+                    return (
+                        await fresh.execute(
+                            text(
+                                "SELECT status, attempts, last_error "
+                                "FROM graph_sync_outbox WHERE id = :id"
+                            ),
+                            {"id": row_ids[0]},
+                        )
+                    ).mappings().one()
+
+            with capture_logs() as logs:
+                for expected in (5, 6, 7):
+                    assert await drain_once() == 0
+                    state = await row_state()
+                    # Retry window: visible to the pending-past-ceiling alert.
+                    assert state["status"] == "pending"
+                    assert state["attempts"] == expected
+                    assert "dlq promotion failed" in state["last_error"]
+            failed_logs = [
+                e for e in logs if e["event"] == "graph_sync_dlq_promotion_failed"
+            ]
+            assert len(failed_logs) == 3
+            assert all(e["log_level"] == "error" for e in failed_logs)
+
+            with capture_logs() as logs2:
+                assert await drain_once() == 0  # attempts hits the ceiling
+                state = await row_state()
+            exhausted = [
+                e for e in logs2 if e["event"] == "graph_sync_dlq_promotion_exhausted"
+            ]
+            assert len(exhausted) == 1 and exhausted[0]["log_level"] == "error"
+            assert state["status"] == "dlq"  # terminal: cycling stopped
+            assert state["attempts"] == worker_module.PROMOTION_CEILING
+
+            # No DLQ entry exists: the orphaned-dlq alert query must see it.
+            async with engine.connect() as fresh:
+                orphans = (
+                    await fresh.execute(
+                        text(
+                            "SELECT count(*) FROM graph_sync_outbox o "
+                            "WHERE o.status = 'dlq' AND o.id = :id AND NOT EXISTS "
+                            "(SELECT 1 FROM graph_sync_dlq d WHERE d.outbox_id = o.id)"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).scalar_one()
+            assert orphans == 1
+
+            # A further drain claims nothing (terminal): attempts unchanged.
+            assert await drain_once() == 0
+            assert (await row_state())["attempts"] == worker_module.PROMOTION_CEILING
+        finally:
+            await _cleanup_tenant(
+                engine,
+                tid,
+                "DELETE FROM graph_sync_dlq WHERE tenant_id = :t",
+                "DELETE FROM graph_sync_outbox WHERE tenant_id = :t",
+            )
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU L2: a replay_fn rollback must not leave undone items counted
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
+    """replay_fn rolls the session back on item 2: item 1's resolution is
+    undone with it, so it must not be counted as replayed. Item 3, replayed
+    after the rollback, still counts."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqrb")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-rb-{tid}"},
+                    )
+                ).scalar_one()
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-drb-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError("parked"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(3)
+                ]
+                await seed.commit()
+
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    if entry.id == ids[1]:
+                        await session.rollback()  # the contract violation
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            # Item 1 was undone by the rollback: counted as still failing,
+            # not replayed. Item 3 replayed after the rollback and survives.
+            assert result.replayed == 1
+            assert result.still_failing == 2
+            assert any("undone by session rollback" in e for e in result.errors)
+
+            async with engine.connect() as fresh:
+                resolved = {
+                    r["id"]: r["resolved_at"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, resolved_at FROM agent_action_dlq "
+                                "WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            assert resolved[ids[0]] is None  # undone by the rollback
+            assert resolved[ids[1]] is None  # the violator
+            assert resolved[ids[2]] is not None
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU R2 MED-2: replay recount under the production RLS posture
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_replay_recount_is_correct_under_app_role_rls_posture(db_engine):
+    """The replay accounting must match what COMMITTED under the production
+    posture: a session running AS contact_ops_app (SET ROLE at connect,
+    session-level, so the role survives a COMMIT exactly like a direct login)
+    with the transaction-local app.tenant_id GUC.
+
+    A replay_fn that COMMITs on item 2 drops the GUC; from then on RLS hides
+    this tenant's rows from the session. Item 1's resolution was committed
+    (counts as replayed); item 3's resolution UPDATE matches 0 rows (counts
+    as still failing). The old visibility-based recount reported the inverse:
+    item 1 "undone by session rollback" (it was committed) and item 3 counted
+    as replayed (its UPDATE matched nothing).
+    """
+    from sqlalchemy import event as sa_event
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "rlsreplay")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-rls-{tid}"},
+                    )
+                ).scalar_one()
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-drls-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError("parked"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(3)
+                ]
+                await seed.commit()
+
+            # A session whose every connection runs AS the app role, like a
+            # direct login: SET ROLE (not SET LOCAL ROLE) survives the
+            # callback's COMMIT, so only the transaction-local GUC is lost.
+            app_engine = create_async_engine(db_engine.url, poolclass=NullPool)
+
+            @sa_event.listens_for(app_engine.sync_engine, "connect")
+            def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
+                cur = dbapi_conn.cursor()
+                cur.execute("SET ROLE contact_ops_app")
+                cur.close()
+
+            try:
+                async with AsyncSession(app_engine) as session:
+                    await session.execute(
+                        text("SELECT set_config('app.tenant_id', :t, true)"),
+                        {"t": str(tid)},
+                    )
+
+                    async def replay_fn(entry: Any) -> None:
+                        if entry.id == ids[1]:
+                            await session.commit()  # the contract violation
+
+                    result = await DeadLetterQueue(db=session).replay(
+                        dlq_ids=ids, replay_fn=replay_fn
+                    )
+                    await session.commit()
+            finally:
+                await app_engine.dispose()
+
+            assert result.replayed == 1
+            assert result.still_failing == 2
+            # Item 1 was COMMITTED, never "undone": the old code said otherwise.
+            assert not any("undone" in e for e in result.errors)
+            # Item 3's resolution matched 0 rows under RLS: it must be reported.
+            assert any(str(ids[2]) in e and "0 rows" in e for e in result.errors)
+
+            async with engine.connect() as fresh:
+                resolved = {
+                    r["id"]: r["resolved_at"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, resolved_at FROM agent_action_dlq "
+                                "WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            assert resolved[ids[0]] is not None  # committed by the violator
+            assert resolved[ids[1]] is None  # the violator itself
+            assert resolved[ids[2]] is None  # UPDATE matched 0 rows
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU L5: a queued edge whose tenant is gone is consumed once
+# ---------------------------------------------------------------------------
+
+
+async def test_drain_edge_events_tenant_gone_row_processed_once(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """A queued row whose tenant is gone is marked processed exactly
+    once: no crash, no retry loop.
+
+    Defensive test for a branch unreachable via tenant deletion today:
+    event_outbox.tenant_id is NOT NULL REFERENCES tenants ON DELETE CASCADE,
+    claim_batch locks the row FOR UPDATE (the cascade waits for it), and the
+    production drain runs as a BYPASSRLS admin that sees the tenant row. The
+    branch guards a future change (soft delete, FK removal, a non-admin drain
+    session where tenants-table RLS hides the tenant). Tenant resolution is
+    made to return None to exercise the drain's tenant-gone path."""
+    from contact_ops.agents.graph_sync import worker
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "gone")
+        channel = "graph.sync_edge"
+        edge_id = f"co-txn5-gone-{uuid.uuid4().hex[:8]}"
+        try:
+            outbox = EventOutbox(engine=engine)
+            async with engine.begin() as conn:
+                ids = [
+                    await outbox.publish(
+                        db=conn,
+                        channel=channel,
+                        payload={
+                            "cypher_template": "MATCH (n {id: $id}) RETURN n",
+                            "params": {"id": edge_id},
+                        },
+                        tenant_id=tid,
+                    )
+                ]
+
+            async def gone_tenant(*, db: Any, tenant_id: UUID) -> None:
+                return None  # tenant deleted
+
+            monkeypatch.setattr(worker, "_resolve_tenant_graph", gone_tenant)
+
+            async with AsyncSession(engine) as session:
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
+                client = _SqlFailingGraphClient(session, "unused")
+                processed = await drain_edge_events(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 1
+            assert client.queries == []  # no graph write for a gone tenant
+
+            async with engine.connect() as fresh:
+                first = (
+                    await fresh.execute(
+                        text(
+                            "SELECT processed_at FROM event_outbox WHERE id = ANY(:ids)"
+                        ),
+                        {"ids": ids},
+                    )
+                ).mappings().one()
+            assert first["processed_at"] is not None
+
+            # Second drain: nothing left to claim, no retry loop.
+            async with AsyncSession(engine) as session:
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
+                client2 = _SqlFailingGraphClient(session, "unused")
+                processed = await drain_edge_events(
+                    db=session, client=client2, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 0
+
+            async with engine.connect() as fresh:
+                second = (
+                    await fresh.execute(
+                        text(
+                            "SELECT processed_at FROM event_outbox WHERE id = ANY(:ids)"
+                        ),
+                        {"ids": ids},
+                    )
+                ).mappings().one()
+            assert second["processed_at"] == first["processed_at"]
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM event_outbox WHERE tenant_id = :t"
             )

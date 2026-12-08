@@ -167,7 +167,9 @@ async def test_failure_bookkeeping_has_a_single_implementation(monkeypatch) -> N
 
 @pytest.mark.asyncio
 async def test_dlq_promotion_failure_keeps_attempts_bump() -> None:
-    """LOW-1: a failing DLQ insert rolls back only its own savepoint."""
+    """LOW-1 + CO-TXN-5-FU L1: a failing DLQ insert rolls back only its own
+    savepoint, and the row is demoted back to 'pending' so the next drain
+    retries it instead of stranding it with status 'dlq' and no DLQ entry."""
 
     class DlqFailingDB(FakeDB):
         async def execute(self, statement, params=None):  # type: ignore[no-untyped-def]
@@ -181,5 +183,12 @@ async def test_dlq_promotion_failure_keeps_attempts_bump() -> None:
     )
     updates = [p for s, p in db.statements if "UPDATE graph_sync_outbox" in s]
     assert updates and updates[0]["attempts"] == 5
-    # apply savepoint + promotion savepoint rolled back; the bump savepoint did not
-    assert db.savepoints_opened == 3 and db.savepoints_rolled_back == 2
+    # apply savepoint + promotion savepoint rolled back; the bump savepoint
+    # and the demotion savepoint (status back to 'pending') did not
+    assert db.savepoints_opened == 4 and db.savepoints_rolled_back == 2
+    demotes = [
+        (s, p)
+        for s, p in db.statements
+        if "UPDATE graph_sync_outbox" in s and "status = 'pending'" in s
+    ]
+    assert len(demotes) == 1 and demotes[0][1]["id"] == updates[0]["id"]

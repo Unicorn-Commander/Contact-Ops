@@ -99,6 +99,16 @@ AGENT_DLQ_DEPTH = Gauge(
     registry=REGISTRY,
 )
 
+GRAPH_SYNC_DLQ_PROMOTION_FAILURES_TOTAL = Counter(
+    "contactops_graph_sync_dlq_promotion_failures_total",
+    "graph_sync_outbox DLQ promotions that failed. stage=failed: demoted to "
+    "pending for another promotion attempt (alert on status='pending' AND "
+    "attempts > 5). stage=exhausted: promotion ceiling reached, the row is "
+    "terminal ('dlq' with no graph_sync_dlq entry) and needs a human.",
+    labelnames=("stage",),
+    registry=REGISTRY,
+)
+
 AUDIT_WRITE_FAILURES_TOTAL = Counter(
     "contactops_audit_write_failures_total",
     "HTTP audit middleware writes that failed",

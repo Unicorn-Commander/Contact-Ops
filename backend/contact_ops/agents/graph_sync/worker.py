@@ -19,13 +19,23 @@ from contact_ops.agents.graph_sync.falkordb_client import (
     TenantGraph,
     graph_name_for_slug,
 )
-from contact_ops.agents.graph_sync.retry_policy import decide_retry
+from contact_ops.agents.graph_sync.retry_policy import MAX_ATTEMPTS, decide_retry
+from contact_ops.agents.observability.metrics import (
+    GRAPH_SYNC_DLQ_PROMOTION_FAILURES_TOTAL,
+)
 from contact_ops.agents.registry import register_agent
 
 # The dedup merge tools and the voice-match resolver publish edge writes to
 # ``event_outbox`` (NOT ``graph_sync_outbox``, which has no producer on this
 # branch) under these two channels. ``drain_edge_events`` applies them.
 EDGE_SYNC_CHANNELS: tuple[str, ...] = ("falkordb.edge.create", "graph.sync_edge")
+
+# Extra drain cycles a row gets when its DLQ promotion keeps failing. Once
+# ``attempts`` reaches this ceiling the row is left in the terminal 'dlq'
+# state with no ``graph_sync_dlq`` entry: alertable (GRAPH_DEPLOY.md names the
+# query and the ``graph_sync_dlq_promotion_exhausted`` error log), and no
+# longer claimed, so a broken promotion cannot loop silently forever.
+PROMOTION_CEILING = MAX_ATTEMPTS + 3
 
 logger = structlog.get_logger(__name__)
 
@@ -102,8 +112,16 @@ async def _record_row_failure(
     may have just been rolled back by a 25P02 abort).
 
     The attempts/status UPDATE and the DLQ promotion each run in their own
-    SAVEPOINT: if the DLQ insert fails persistently the attempts bump still
-    lands, so the failure is recorded rather than retried silently forever.
+    SAVEPOINT: if the DLQ insert fails the attempts bump still lands, so the
+    failure is recorded rather than retried silently forever. A failed DLQ
+    promotion demotes the row back to 'pending' (appending the promotion
+    error to last_error) so the next drain retries it: a row parked with
+    status 'dlq' and no DLQ entry is retried by nothing and alerted by
+    neither DLQ query. The demotion is BOUNDED: once attempts reaches
+    PROMOTION_CEILING the row stays 'dlq' without an entry (terminal,
+    alertable via GRAPH_DEPLOY.md's orphaned-dlq query and the
+    graph_sync_dlq_promotion_exhausted error log) instead of cycling
+    pending/dlq on every drain tick forever.
     """
     attempts = row.attempts + 1
     decision = decide_retry(attempts)
@@ -128,8 +146,65 @@ async def _record_row_failure(
             },
         )
     if decision.promote_to_dlq:
-        async with db.begin_nested():
-            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+        try:
+            async with db.begin_nested():
+                await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+        except Exception as promote_exc:
+            logger.error(
+                "graph_sync_dlq_promotion_failed",
+                outbox_id=str(row.id),
+                attempts=attempts,
+                error=str(promote_exc),
+            )
+            GRAPH_SYNC_DLQ_PROMOTION_FAILURES_TOTAL.labels(stage="failed").inc()
+            if attempts >= PROMOTION_CEILING:
+                # Promotion has failed on every drain since the retry
+                # ceiling: stop cycling. The bump savepoint already set
+                # status='dlq'; leave it there. The row is now terminal and
+                # alertable (GRAPH_DEPLOY.md: 'dlq' with no graph_sync_dlq
+                # entry), and it is never claimed again.
+                GRAPH_SYNC_DLQ_PROMOTION_FAILURES_TOTAL.labels(stage="exhausted").inc()
+                logger.error(
+                    "graph_sync_dlq_promotion_exhausted",
+                    outbox_id=str(row.id),
+                    attempts=attempts,
+                    promotion_failures=attempts - MAX_ATTEMPTS + 1,
+                    error=str(promote_exc),
+                )
+            else:
+                # The DLQ insert failed: undo the 'dlq' status (its savepoint
+                # committed before the promotion ran) so the next drain retries
+                # the row instead of stranding it with no DLQ entry. Record the
+                # promotion error too, so the row shows promotion is broken.
+                try:
+                    async with db.begin_nested():
+                        await db.execute(
+                            text(
+                                """
+                                UPDATE graph_sync_outbox
+                                SET status = 'pending',
+                                    last_error = left(
+                                        coalesce(last_error, '') ||
+                                        ' | dlq promotion failed: ' || :promotion_error,
+                                        2000
+                                    )
+                                WHERE id = :id
+                                """
+                            ),
+                            {
+                                "id": row.id,
+                                "promotion_error": str(promote_exc)[:500],
+                            },
+                        )
+                except Exception as demote_exc:
+                    # The row stays 'dlq' with no DLQ entry: the same terminal
+                    # state the ceiling produces, caught by the orphaned-dlq
+                    # alert in GRAPH_DEPLOY.md.
+                    logger.error(
+                        "graph_sync_dlq_demote_failed",
+                        outbox_id=str(row.id),
+                        error=str(demote_exc),
+                    )
     logger.warning(
         "graph_sync_row_failed",
         outbox_id=str(row.id),
@@ -167,8 +242,12 @@ async def _process_row_with_savepoint(
         # DLQ promotion), so a failed promotion cannot undo the bump.
         await _record_row_failure(db=db, row=row, exc=failure)
     except Exception as bookkeeping_exc:
-        # Bookkeeping itself failed (rolled back to its savepoint): later rows
-        # go on and the next drain retries this one.
+        # Bookkeeping itself failed (rolled back to its savepoint): the row
+        # keeps whatever status its last committed write left (pending when
+        # even the attempts bump failed), so later rows go on and the next
+        # drain retries this one. A failed DLQ promotion never reaches here:
+        # _record_row_failure handles it (demote to 'pending', or leave the
+        # terminal 'dlq' state once the promotion ceiling is reached).
         logger.warning(
             "graph_sync_row_bookkeeping_failed",
             outbox_id=str(row.id),
@@ -246,10 +325,18 @@ async def drain_edge_events(
                             )
                         tenant_graph = graph_cache[msg.tenant_id]
                         if tenant_graph is None:
-                            # Tenant deleted (row is CASCADE-orphaned or
-                            # mid-teardown): the edge is advisory, so consume
-                            # it rather than wedge the channel behind a row
-                            # that can never resolve.
+                            # Defensive branch, unreachable via tenant deletion
+                            # today: event_outbox.tenant_id is NOT NULL
+                            # REFERENCES tenants ON DELETE CASCADE, claim_batch
+                            # holds a FOR UPDATE row lock the cascade must wait
+                            # for, and the production drain runs as a BYPASSRLS
+                            # admin that sees the tenant row. Reachable only if
+                            # tenant resolution fails for a non-deletion reason
+                            # (e.g. tenants-table RLS hiding the row in a
+                            # non-admin session) or a future soft-delete/FK
+                            # change. The edge is advisory, so consume it rather
+                            # than wedge the channel behind a row that can never
+                            # resolve.
                             await outbox.mark_processed(db=db, outbox_id=msg.id)
                             processed += 1
                             continue
