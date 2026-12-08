@@ -1,0 +1,521 @@
+"""CO-TXN-5 (HIGH-1): worker batches must COMMIT their good rows durably.
+
+The older ``test_batch_savepoint_poisoning`` tests run on the shared
+``db_session`` fixture, whose outer transaction is never really committed
+(``session.commit()`` only releases a savepoint). They therefore cannot see
+the failure that matters in production: with asyncpg a COMMIT on an aborted
+transaction silently becomes a ROLLBACK, so one swallowed SQL error loses the
+whole batch, good rows included.
+
+Every test here drives one batch site on its OWN engine (NullPool, like the
+real workers), lets the site perform its real commit, and then verifies the
+final state on a FRESH connection. One item of three raises a real SQL error
+through the batch's own session; the other two must be durable and the bad
+one must have recorded its failure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+from uuid import UUID
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
+
+import contact_ops.agents.dedup.agent as dedup_agent_module
+from contact_ops.agents.dedup.agent import DedupAgent
+from contact_ops.agents.dedup.cluster_repair import Edge
+from contact_ops.agents.dedup.tie_breaker import TieBreakerResult
+from contact_ops.agents.dlq import DeadLetterQueue
+from contact_ops.agents.graph_sync.worker import drain_edge_events, drain_pending_outbox
+from contact_ops.agents.outbox import EventOutbox
+
+pytestmark = pytest.mark.asyncio
+
+MISSING_TABLE = "contact_ops_co_txn5_durable_missing"
+SQL_ERROR = text(f"SELECT * FROM {MISSING_TABLE}")  # noqa: S608 -- constant, no input
+
+
+@contextlib.asynccontextmanager
+async def _own_engine(db_engine: Any) -> AsyncIterator[Any]:
+    # Pass the URL object, not str(): str(url) masks the password as '***'.
+    engine = create_async_engine(db_engine.url, poolclass=NullPool)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+async def _seed_tenant(engine: Any, tag: str) -> UUID:
+    tid = uuid.uuid4()
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                """
+                INSERT INTO tenants (id, slug, kind, display_name, owner_user_id,
+                    hipaa_mode, qdrant_namespace, garage_bucket_prefix, graph_name)
+                VALUES (:id, :slug, 'brand', :name, :id, false, :ns, :bkt, :graph)
+                """
+            ),
+            {
+                "id": tid,
+                "slug": f"co-txn5-d-{tag}-{tid.hex[:8]}",
+                "name": f"CO-TXN-5 durable {tag}",
+                "ns": f"co-txn5-d-{tid.hex[:12]}-ns",
+                "bkt": f"co-txn5-d-{tid.hex[:12]}-bkt",
+                "graph": f"contact_ops__{tid.hex}",
+            },
+        )
+    return tid
+
+
+async def _cleanup_tenant(engine: Any, tid: UUID, *tables: str) -> None:
+    """Best-effort removal of rows this test committed (throwaway test DB)."""
+    # Table names come from this file's literals, never from input.
+    for stmt in tables:
+        with contextlib.suppress(Exception):
+            async with engine.begin() as conn:
+                await conn.execute(text(stmt), {"t": tid})
+    with contextlib.suppress(Exception):
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": tid})
+
+
+# ---------------------------------------------------------------------------
+# Site 1: DeadLetterQueue.replay
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_replay_good_rows_are_durable_after_commit(db_engine):
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlq")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-{tid}"},
+                    )
+                ).scalar_one()
+
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-d-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError(f"parked {i}"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(3)
+                ]
+                await seed.commit()
+
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    if entry.id == ids[1]:
+                        await session.execute(SQL_ERROR)
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            assert (result.replayed, result.still_failing) == (2, 1)
+
+            # FRESH connection: what actually persisted.
+            async with engine.connect() as fresh:
+                rows = {
+                    r["id"]: r
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, resolved_at, retry_count, error "
+                                "FROM agent_action_dlq WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            for good in (ids[0], ids[2]):
+                assert rows[good]["resolved_at"] is not None
+            assert rows[ids[1]]["resolved_at"] is None
+            assert rows[ids[1]]["retry_count"] == 1
+            # Original SQL error text, never the 25P02 that followed it.
+            assert MISSING_TABLE in rows[ids[1]]["error"]
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Site 2: drain_pending_outbox (graph_sync_outbox)
+# ---------------------------------------------------------------------------
+
+
+class _SqlFailingGraphClient:
+    """FalkorDB stand-in: the write for ``bad_entity`` raises a real SQL error
+    through the drain's own session."""
+
+    def __init__(self, session: AsyncSession, bad_entity: str) -> None:
+        self._session = session
+        self._bad = bad_entity
+        self.queries: list[dict[str, Any]] = []
+
+    async def query(self, tenant_graph: Any, cypher: str, params: Any = None, **kw: Any):
+        if str((params or {}).get("id")) == self._bad:
+            await self._session.execute(SQL_ERROR)
+        self.queries.append(params or {})
+
+    async def close(self) -> None:
+        return None
+
+
+async def _seed_graph_rows(engine: Any, tid: UUID, attempts: list[int]):
+    row_ids: list[UUID] = []
+    entity_ids: list[UUID] = []
+    async with engine.begin() as conn:
+        for i, att in enumerate(attempts):
+            rid, eid = uuid.uuid4(), uuid.uuid4()
+            payload = {
+                "id": str(eid),
+                "tenant_id": str(tid),
+                "display_name": f"Durable {i}",
+                "given_name": f"D{i}",
+                "family_name": "Txn5",
+                "primary_email": None,
+                "primary_phone": None,
+                "linkedin_url": None,
+                "updated_at": "2026-12-07T00:00:00Z",
+                "confidence": 1.0,
+                "provenance_event_id": None,
+            }
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO graph_sync_outbox (id, entity_kind, entity_id, op,
+                        payload, tenant_id, graph_name, attempts, status, created_at)
+                    VALUES (:id, 'person', :eid, 'upsert', CAST(:p AS jsonb), :t,
+                        :g, :a, 'pending', now() + make_interval(secs => :i))
+                    """
+                ),
+                {
+                    "id": rid,
+                    "eid": eid,
+                    "p": json.dumps(payload),
+                    "t": tid,
+                    "g": f"co_txn5_d_{i}",
+                    "a": att,
+                    "i": i,
+                },
+            )
+            row_ids.append(rid)
+            entity_ids.append(eid)
+    return row_ids, entity_ids
+
+
+async def test_drain_pending_outbox_good_rows_durable_bad_row_recorded(db_engine):
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "gso")
+        try:
+            row_ids, entity_ids = await _seed_graph_rows(engine, tid, [0, 4, 0])
+            async with AsyncSession(engine) as session:
+                client = _SqlFailingGraphClient(session, str(entity_ids[1]))
+                processed = await drain_pending_outbox(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 2
+
+            async with engine.connect() as fresh:
+                rows = {
+                    r["id"]: r
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, status, attempts, last_error "
+                                "FROM graph_sync_outbox WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+                dlq_rows = (
+                    await fresh.execute(
+                        text("SELECT outbox_id, last_error FROM graph_sync_dlq "
+                             "WHERE tenant_id = :t"),
+                        {"t": tid},
+                    )
+                ).mappings().all()
+            for good in (row_ids[0], row_ids[2]):
+                assert rows[good]["status"] == "sent"
+                assert rows[good]["attempts"] == 1
+                assert rows[good]["last_error"] is None
+            bad = rows[row_ids[1]]
+            # attempts 4 -> 5 crosses the ceiling: promoted to the DLQ.
+            assert bad["status"] == "dlq"
+            assert bad["attempts"] == 5
+            assert [d["outbox_id"] for d in dlq_rows] == [row_ids[1]]
+        finally:
+            await _cleanup_tenant(
+                engine,
+                tid,
+                "DELETE FROM graph_sync_dlq WHERE tenant_id = :t",
+                "DELETE FROM graph_sync_outbox WHERE tenant_id = :t",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Site 3: drain_edge_events (event_outbox, as the contact_ops_app role)
+# ---------------------------------------------------------------------------
+
+
+async def test_drain_edge_events_good_messages_durable_as_app_role(db_engine):
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "edge")
+        channel = "graph.sync_edge"
+        edge_ids = [f"co-txn5-durable-edge-{uuid.uuid4().hex[:8]}" for _ in range(3)]
+        try:
+            outbox = EventOutbox(engine=engine)
+            ids: list[int] = []
+            async with engine.begin() as conn:
+                for eid in edge_ids:
+                    ids.append(
+                        await outbox.publish(
+                            db=conn,
+                            channel=channel,
+                            payload={
+                                "cypher_template": "MATCH (n {id: $id}) RETURN n",
+                                "params": {"id": eid},
+                            },
+                            tenant_id=tid,
+                        )
+                    )
+
+            async with AsyncSession(engine) as session:
+                # Transaction-local role + tenant GUC, set once before the
+                # batch; the drain's single commit ends the transaction.
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
+                client = _SqlFailingGraphClient(session, edge_ids[1])
+                processed = await drain_edge_events(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 2
+
+            async with engine.connect() as fresh:
+                done = {
+                    r["id"]: r["done"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, processed_at IS NOT NULL AS done "
+                                "FROM event_outbox WHERE id = ANY(:ids)"
+                            ),
+                            {"ids": ids},
+                        )
+                    ).mappings()
+                }
+            assert [done[i] for i in ids] == [True, False, True]
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM event_outbox WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Site 4: DedupAgent._run_tie_breaker
+# ---------------------------------------------------------------------------
+
+
+class _Ctx:
+    cost_guard = None
+
+    def __init__(self, tid: UUID, db: AsyncSession) -> None:
+        self.tenant_id = tid
+        self.db = db
+
+
+async def test_dedup_tie_breaker_good_edges_durable_after_commit(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dedup")
+        pids = [uuid.uuid4() for _ in range(6)]
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tid)}
+                )
+                for i, pid in enumerate(pids):
+                    await conn.execute(
+                        text(
+                            "INSERT INTO persons (id, canonical_owner_tenant_id, "
+                            "given_name, family_name, display_name) "
+                            "VALUES (:id, :t, :g, 'Txn5', :d)"
+                        ),
+                        {"id": pid, "t": tid, "g": f"D{i}", "d": f"Durable {i}"},
+                    )
+            edges = [
+                Edge(person_a_id=pids[0], person_b_id=pids[1], score=0.5, weight_bits=1.0),
+                Edge(person_a_id=pids[2], person_b_id=pids[3], score=0.5, weight_bits=1.0),
+                Edge(person_a_id=pids[4], person_b_id=pids[5], score=0.5, weight_bits=1.0),
+            ]
+
+            async with AsyncSession(engine) as session:
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tid)}
+                )
+
+                async def fake_tie_breaker(**kw: Any) -> TieBreakerResult:
+                    a = UUID(str(kw["person_a"]["id"]))
+                    # A write of the pair's own, then (for pair 2) a SQL error.
+                    await session.execute(
+                        text("UPDATE persons SET headline = 'tb-done' WHERE id = :id"),
+                        {"id": a},
+                    )
+                    if a == pids[2]:
+                        await session.execute(SQL_ERROR)
+                    return TieBreakerResult(
+                        verdict="SAME_PERSON",
+                        reason="test",
+                        model="test-model",
+                        raw_response="SAME_PERSON",
+                        bit_nudge=2.0,
+                    )
+
+                monkeypatch.setattr(dedup_agent_module, "run_tie_breaker", fake_tie_breaker)
+                agent = DedupAgent()
+                results = [
+                    await agent._run_tie_breaker(
+                        edge=e, tenant_id=tid, ctx=_Ctx(tid, session), db=session  # type: ignore[arg-type]
+                    )
+                    for e in edges
+                ]
+                await session.commit()
+
+            assert [r is not None for r in results] == [True, False, True]
+            async with engine.connect() as fresh:
+                heads = {
+                    r["id"]: r["headline"]
+                    for r in (
+                        await fresh.execute(
+                            text("SELECT id, headline FROM persons "
+                                 "WHERE canonical_owner_tenant_id = :t"),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            assert heads[pids[0]] == "tb-done"
+            assert heads[pids[2]] is None  # failed pair rolled back to its savepoint
+            assert heads[pids[4]] == "tb-done"
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM persons WHERE canonical_owner_tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Site 5: EventOutbox.subscribe sweep
+# ---------------------------------------------------------------------------
+
+
+async def test_outbox_sweep_good_messages_durable_after_commit(db_engine):
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "sweep")
+        channel = f"co-txn5.durable.{uuid.uuid4().hex[:8]}"
+        try:
+            sweep = EventOutbox(engine=engine, sweeper_interval_s=10.0)
+            ids: list[int] = []
+            async with engine.begin() as conn:
+                for i in range(3):
+                    ids.append(
+                        await sweep.publish(
+                            db=conn, channel=channel, payload={"i": i}, tenant_id=tid
+                        )
+                    )
+                await conn.execute(
+                    text(
+                        "UPDATE event_outbox SET created_at = now() - interval "
+                        "'60 seconds' WHERE id = ANY(:ids)"
+                    ),
+                    {"ids": ids},
+                )
+
+            real_mark = sweep.mark_processed
+
+            async def flaky_mark(*, db: AsyncSession, outbox_id: int) -> None:
+                if outbox_id == ids[1]:
+                    # The handler has no access to the sweep's session, so the
+                    # SQL fault is injected on the bookkeeping call, which does.
+                    await db.execute(SQL_ERROR)
+                await real_mark(db=db, outbox_id=outbox_id)
+
+            sweep.mark_processed = flaky_mark  # type: ignore[method-assign]
+            handled: list[int] = []
+
+            async def handler(msg: Any) -> None:
+                handled.append(msg.id)
+
+            stop = asyncio.Event()
+            sub = asyncio.create_task(
+                sweep.subscribe(
+                    channel=channel,
+                    consumer_id="co-txn5-durable",
+                    handler=handler,
+                    stop_event=stop,
+                )
+            )
+            for _ in range(400):
+                if len(handled) >= 3:
+                    break
+                await asyncio.sleep(0.05)
+            stop.set()
+            await asyncio.wait_for(sub, timeout=30)
+            assert handled == ids
+
+            async with engine.connect() as fresh:
+                done = {
+                    r["id"]: r["done"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, processed_at IS NOT NULL AS done "
+                                "FROM event_outbox WHERE id = ANY(:ids)"
+                            ),
+                            {"ids": ids},
+                        )
+                    ).mappings()
+                }
+            assert [done[i] for i in ids] == [True, False, True]
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM event_outbox WHERE tenant_id = :t"
+            )
