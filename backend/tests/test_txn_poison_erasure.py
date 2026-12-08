@@ -19,8 +19,6 @@ from sqlalchemy.pool import NullPool
 from contact_ops.mcp.tools import compliance, tenancy
 from contact_ops.services import compliance_erasure
 from tests.test_compliance_e2e import _seed_ledger_event
-from tests.txn_poison_helpers import committed_db as _committed_db
-from tests.txn_poison_helpers import committed_db_template as _committed_db_template
 from tests.txn_poison_helpers import (
     FakeExternalStores,
     context,
@@ -29,6 +27,8 @@ from tests.txn_poison_helpers import (
     seed_person,
     seed_tenant,
 )
+from tests.txn_poison_helpers import committed_db as _committed_db
+from tests.txn_poison_helpers import committed_db_template as _committed_db_template
 
 committed_db = _committed_db
 committed_db_template = _committed_db_template
@@ -270,11 +270,12 @@ _REAL_PURGE_EXTERNAL = compliance_erasure._purge_external_best_effort
 async def test_failed_erase_commit_purges_no_external_store_for_that_person(
     committed_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(a) The external purge runs only AFTER a person's SQL erase is durable
-    (its savepoint released). When that erase fails (the person DELETE is
-    poisoned), the savepoint rolls back and the external purge is never run for
-    that person -- so no external data is lost on the retry. The other person,
-    whose erase committed, still gets its external purge + receipt.
+    """(a) The external purge runs only AFTER the outer commit made a
+    person's SQL erase durable. When that erase fails (the person DELETE is
+    poisoned), its savepoint rolls back, it never reaches the commit, and the
+    external purge is never run for that person -- so no external data is lost
+    on the retry. The other person, whose erase committed, still gets its
+    external purge + receipt.
     """
     calls: list[str] = []
     real = compliance_erasure._purge_external_best_effort
@@ -444,7 +445,7 @@ async def test_success_writes_one_ok_receipt_per_person(
 # ---------------------------------------------------------------------------
 
 
-class _CommitFails(RuntimeError):
+class _CommitFailsError(RuntimeError):
     pass
 
 
@@ -454,7 +455,7 @@ def _fail_next_commit(db, monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
     async def failing_commit() -> None:
         attempts.append(1)
-        raise _CommitFails("forced outer commit failure")
+        raise _CommitFailsError("forced outer commit failure")
 
     monkeypatch.setattr(db, "commit", failing_commit)
     return attempts
@@ -492,7 +493,7 @@ async def test_high1_erase_tenant_outer_commit_failure_purges_nothing(
     req = compliance.EraseTenantAccountInput(
         confirmation_phrase="ERASE ENTIRE TENANT ACCOUNT PERMANENTLY"
     )
-    with pytest.raises(_CommitFails):
+    with pytest.raises(_CommitFailsError):
         await compliance.erase_tenant_account(context(db, tid), req)
     monkeypatch.undo()
     await db.rollback()
@@ -529,7 +530,7 @@ async def test_high1_offboard_outer_commit_failure_purges_nothing(
     monkeypatch.setattr(tenancy, "_purge_tenant_external_best_effort", teardown)
     attempts = _fail_next_commit(db, monkeypatch)
 
-    with pytest.raises(_CommitFails):
+    with pytest.raises(_CommitFailsError):
         await tenancy.offboard_tenant(
             context(db, tid),
             tenancy.OffboardTenantInput(
@@ -770,7 +771,7 @@ async def test_med2_failed_receipt_is_repurged_until_clean(
     db = committed_db
     tid = await seed_tenant(db)
     pid = await seed_person(db, tid, "Store Down Person")
-    other = await seed_person(db, tid, "Store Up Person")
+    clean = await seed_person(db, tid, "Store Up Person")
     await db.commit()
 
     # Garage is down for pid on the first pass only.
@@ -796,6 +797,7 @@ async def test_med2_failed_receipt_is_repurged_until_clean(
     # Only the open one (all_ok=false receipt) is re-purged; the clean one is not.
     assert outcomes == {str(pid): True}
     assert calls == [str(pid)]
+    assert await _receipt_all_ok(db, tid, clean)
     receipts = await read_scalar(
         db,
         "SELECT array_agg((payload->'after'->>'all_ok')::boolean ORDER BY proposed_at) "

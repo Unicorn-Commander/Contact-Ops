@@ -33,7 +33,13 @@ from contact_ops.mcp.tools.tenancy import (
 _PHRASE = "OFFBOARD TENANT PERMANENTLY"
 
 
-def _ctx(db, *, tenant_id: uuid.UUID, role: str = "ADMIN", scopes: str = "tenant:write person:delete") -> MCPContext:
+def _ctx(
+    db,
+    *,
+    tenant_id: uuid.UUID,
+    role: str = "ADMIN",
+    scopes: str = "tenant:write person:delete",
+) -> MCPContext:
     return MCPContext(
         tenant_id=tenant_id,
         user_id=str(uuid.uuid4()),
@@ -123,9 +129,9 @@ async def test_offboard_end_to_end_and_idempotent(db_session, seeded_tenants, mo
         "contact_ops.services.garage_lifecycle.delete_tenant_buckets",
         _fake_delete_buckets,
     )
-    # R2-1: erase_tenant_account runs a per-person external purge after each
-    # person's SQL erase; keep this e2e hermetic by stubbing it (the tenant
-    # teardown below is the real external path under test).
+    # offboard runs a per-person external purge after its erase commit; keep
+    # this e2e hermetic by stubbing it (the tenant teardown below is the real
+    # external path under test).
     from unittest.mock import AsyncMock
 
     from contact_ops.services import compliance_erasure
@@ -156,7 +162,10 @@ async def test_offboard_end_to_end_and_idempotent(db_session, seeded_tenants, mo
         text("SELECT count(*) FROM persons WHERE id = :p"), {"p": str(pid)}
     ) == 0
     assert await db_session.scalar(
-        text("SELECT status FROM user_tenant_membership WHERE user_uc_uid='member-1' AND tenant_id=:t"),
+        text(
+            "SELECT status FROM user_tenant_membership "
+            "WHERE user_uc_uid='member-1' AND tenant_id=:t"
+        ),
         {"t": str(tid)},
     ) == "revoked"
     dep, retention = (
@@ -171,7 +180,10 @@ async def test_offboard_end_to_end_and_idempotent(db_session, seeded_tenants, mo
 
     # action_event appended.
     assert await db_session.scalar(
-        text("SELECT count(*) FROM action_event WHERE aggregate_id=:t AND event_type='tenant.offboard'"),
+        text(
+            "SELECT count(*) FROM action_event "
+            "WHERE aggregate_id=:t AND event_type='tenant.offboard'"
+        ),
         {"t": str(tid)},
     ) == 1
 
@@ -193,6 +205,9 @@ async def test_offboard_end_to_end_and_idempotent(db_session, seeded_tenants, mo
     assert second.memberships_revoked == 0
     assert garage_calls == []
     assert await db_session.scalar(
-        text("SELECT count(*) FROM action_event WHERE aggregate_id=:t AND event_type='tenant.offboard'"),
+        text(
+            "SELECT count(*) FROM action_event "
+            "WHERE aggregate_id=:t AND event_type='tenant.offboard'"
+        ),
         {"t": str(tid)},
     ) == 1

@@ -299,8 +299,9 @@ async def erase_tenant_account(
     COMMITS that, and only then does the best-effort external-store purge
     (Garage/Qdrant/FalkorDB) with a durable per-person receipt. A person whose
     SQL erase or outside purge failed is listed in ``failed_person_ids``
-    (PARTIAL). Guarded by the strongest literal confirmation phrase. This is irreversible regardless of the
-    engine flag — there is no tombstone/grace for a whole-account erasure.
+    (PARTIAL). Guarded by the strongest literal confirmation phrase. This is
+    irreversible regardless of the engine flag — there is no tombstone/grace for
+    a whole-account erasure.
     """
     require_role(ctx, "ADMIN")
     require_scopes(ctx, ("person:delete",))

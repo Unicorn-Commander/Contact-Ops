@@ -320,7 +320,10 @@ async def _sweep_async(settings: Settings) -> dict[str, int]:
                     try:
                         async with session_maker() as session:
 
-                            async def _rebind(session: AsyncSession = session) -> None:
+                            async def _rebind(
+                                session: AsyncSession = session,
+                                tenant_id: str = tenant_id,
+                            ) -> None:
                                 await bind_session_context(
                                     session,
                                     tenant_id,
