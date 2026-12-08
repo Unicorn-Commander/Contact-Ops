@@ -1150,6 +1150,124 @@ async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
 
 
 # ---------------------------------------------------------------------------
+# CO-TXN-5-FU2 LOW-2: two commit violations in one batch are both handled
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_replay_two_commit_violations_both_handled(db_engine):
+    """Two violating replay_fn COMMITs in the same batch must both be caught
+    and counted as still failing, with no double counting.
+
+    Violation 1 (item 1) ends the transaction without a Connection-level
+    event the replay loop sees before its check, so the visibility recount
+    fallback runs. Violation 2 (item 3) fires after the first commit: the
+    same fallback branch applies (``ended`` is empty and the transaction is
+    already gone), and it re-checks every id still pending. Every resolution
+    written after the first commit matches 0 rows (the commit dropped the
+    transaction-local tenant GUC, so RLS hides the rows), so all four items
+    end up still failing and nothing is counted replayed.
+    """
+    from sqlalchemy import event as sa_event
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlq2v")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-2v-{tid}"},
+                    )
+                ).scalar_one()
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-d2v-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError("parked"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(4)
+                ]
+                await seed.commit()
+
+            # A session whose every connection runs AS the app role, like a
+            # direct login: SET ROLE (not SET LOCAL ROLE) survives the
+            # callbacks' COMMITs, so only the transaction-local GUC is lost.
+            app_engine = create_async_engine(db_engine.url, poolclass=NullPool)
+
+            @sa_event.listens_for(app_engine.sync_engine, "connect")
+            def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
+                cur = dbapi_conn.cursor()
+                cur.execute("SET ROLE contact_ops_app")
+                cur.close()
+
+            try:
+                async with AsyncSession(app_engine) as session:
+                    await session.execute(
+                        text("SELECT set_config('app.tenant_id', :t, true)"),
+                        {"t": str(tid)},
+                    )
+
+                    async def replay_fn(entry: Any) -> None:
+                        if entry.id in (ids[0], ids[2]):
+                            await session.commit()  # the contract violation
+
+                    result = await DeadLetterQueue(db=session).replay(
+                        dlq_ids=ids, replay_fn=replay_fn
+                    )
+                    await session.commit()
+            finally:
+                await app_engine.dispose()
+
+            # Both violators are reported as still failing, and nothing is
+            # double counted: every item is still failing exactly once.
+            assert result.replayed == 0
+            assert result.still_failing == 4
+            assert any(str(ids[0]) in e and "must not commit" in e for e in result.errors)
+            assert any(str(ids[2]) in e and "must not commit" in e for e in result.errors)
+
+            async with engine.connect() as fresh:
+                resolved = {
+                    r["id"]: r["resolved_at"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, resolved_at FROM agent_action_dlq "
+                                "WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            assert resolved[ids[0]] is None  # violator 1
+            assert resolved[ids[1]] is None  # resolution matched 0 rows
+            assert resolved[ids[2]] is None  # violator 2
+            assert resolved[ids[3]] is None  # resolution matched 0 rows
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
 # CO-TXN-5-FU R2 MED-2: replay recount under the production RLS posture
 # ---------------------------------------------------------------------------
 
