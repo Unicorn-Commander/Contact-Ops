@@ -1436,9 +1436,10 @@ async def offboard_tenant(
     # so the retry finds every person (and every outside object) still there.
     await ctx.db.commit()
 
-    # (1c) Per-person outside purges + durable person.erase.external receipts.
-    outcomes = await compliance_erasure.purge_external_after_commit(
-        ctx.db, erase["external_purges"], rebind=lambda: rebind_tool_session(ctx)
+    # (1c) Per-person outside purges + durable person.erase.external receipts,
+    # for this run's erasures and any an earlier run (or a crash) left open.
+    outcomes = await compliance_erasure.reconcile_external_purges(
+        ctx.db, str(ctx.tenant_id), rebind=lambda: rebind_tool_session(ctx)
     )
     failed_person_ids = list(erase["failed_person_ids"])
     failed_person_ids += [pid for pid, ok in outcomes.items() if not ok]

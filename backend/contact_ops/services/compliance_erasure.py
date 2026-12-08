@@ -13,9 +13,12 @@ Erasure is two-phase:
    DELETEs the person row so Postgres ``ON DELETE CASCADE`` removes the child
    PII rows. :func:`purge_person` performs the SQL part ONLY and returns the
    external purge spec; each caller runs the external purge (Garage / Qdrant /
-   FalkorDB) AFTER its own outer commit succeeds, so a rolled-back SQL erase
-   never loses the external data. A missing or unhealthy external store must
-   never fail a purge.
+   FalkorDB) AFTER its own outer commit succeeds
+   (:func:`purge_external_after_commit`), so a rolled-back SQL erase never
+   loses the external data. A missing or unhealthy external store must never
+   fail a purge. The ``person.erase`` event carries ``external_pending`` until
+   a ``person.erase.external`` receipt with ``all_ok`` closes it;
+   :func:`reconcile_external_purges` re-purges anything left open.
 
 HASH-CHAIN RULE (lawful Art.17 exception): when anonymizing a ledger event we
 redact the PII inside ``actor`` / ``payload->before`` / ``payload->after`` but
@@ -366,18 +369,19 @@ async def purge_person(
       3. anonymize the ledger events for this person;
       4. count the CASCADE child rows BEFORE deleting the person;
       5. delete the person row (Postgres cascades the children);
-      6. best-effort external purge (Garage / Qdrant / FalkorDB) — every error
-         is swallowed to a warning.
+      6. append the ``person.erase`` event, carrying ``external_pending`` and
+         the ids-only outside-purge spec.
+
+    Touches nothing outside Postgres: the caller commits, then runs
+    :func:`purge_external_after_commit` with the returned spec.
 
     Returns ``{"person_id", "cascade_summary": {table: count}, "ledger_anonymized",
-    "external": {...}}`` with REAL counts.
+    "external_purge": {"tenant_id", "person_id"}}`` with REAL counts.
     """
     pid_str = str(person_id)
     cascade_summary: dict[str, int] = {}
-
-    tenant_slug = await db.scalar(
-        text("SELECT slug FROM tenants WHERE id = :tid"), {"tid": tenant_id}
-    )
+    # ids only, no content: what the outside purge needs, and all it needs.
+    external_purge = {"tenant_id": str(tenant_id), "person_id": pid_str}
 
     # (1) Pre-clear the FK-RESTRICT orphan so the person delete can proceed.
     res = await db.execute(
@@ -467,7 +471,11 @@ async def purge_person(
     deleted = res.first()
     cascade_summary["persons"] = 1 if deleted is not None else 0
 
-    # (6) Record the erasure itself as a fresh (un-redacted) ledger event.
+    # (6) Record the erasure itself as a fresh (un-redacted) ledger event. It
+    # commits WITH the SQL erase and carries the durable outside-purge marker:
+    # external_pending + the ids-only spec. A person.erase.external receipt
+    # with all_ok closes it; until then reconcile_external_purges re-purges
+    # (so a crash between this commit and the outside purge is recoverable).
     await _emit_erase_event(
         db,
         tenant_id=tenant_id,
@@ -477,6 +485,8 @@ async def purge_person(
             "phase": "purge",
             "cascade_summary": cascade_summary,
             "ledger_anonymized": ledger_anonymized,
+            "external_pending": True,
+            "external_purge": external_purge,
         },
     )
 
@@ -489,19 +499,13 @@ async def purge_person(
     )
 
     # SQL part complete. The external stores are purged by the CALLER, only
-    # after its own outer commit succeeds, so a rolled-back erase (savepoint
-    # or outer txn) never loses external data. The spec carries ids/keys only
-    # (tenant slug, person id) -- no raw content -- and the purge is
-    # idempotent, so a later retry of a failed external purge is safe.
+    # after its own outer commit succeeds (purge_external_after_commit), so a
+    # rolled-back erase (savepoint or outer txn) never loses external data.
     return {
         "person_id": pid_str,
         "cascade_summary": cascade_summary,
         "ledger_anonymized": ledger_anonymized,
-        "external_purge": {
-            "tenant_id": str(tenant_id),
-            "person_id": pid_str,
-            "tenant_slug": str(tenant_slug) if tenant_slug is not None else None,
-        },
+        "external_purge": external_purge,
     }
 
 
@@ -520,8 +524,9 @@ async def erase_tenant_account(db: AsyncSession, tenant_id: str) -> dict:
     SQL ONLY. Nothing outside Postgres is touched here: a released savepoint is
     not a commit, and the caller's outer commit can still fail. The result
     carries ``external_purges`` (one ids-only spec per person whose SQL erase
-    succeeded); the caller commits, and only then hands that list to
-    :func:`purge_external_after_commit`.
+    succeeded, the same spec each ``person.erase`` event records); the caller
+    commits, and only then runs :func:`reconcile_external_purges` (or hands
+    the list to :func:`purge_external_after_commit`).
 
     Returns counts, failed person ids, the purge specs, and a COMPLETE or
     PARTIAL status (PARTIAL = a person's SQL erase failed). The same SQL
@@ -644,6 +649,73 @@ async def purge_external_after_commit(
             outcomes[person_id] = False
     await rebind()
     return outcomes
+
+
+async def reconcile_external_purges(
+    db: AsyncSession,
+    tenant_id: str,
+    *,
+    rebind: Callable[[], Awaitable[None]],
+    limit: int | None = None,
+) -> dict[str, bool]:
+    """Finish every outside purge still open for ``tenant_id``.
+
+    An open purge is a committed ``person.erase`` event with
+    ``external_pending`` whose person has no ``person.erase.external`` receipt
+    with ``all_ok`` at or after it: the process died between the erase commit
+    and the outside purge, the receipt write failed, or a store failed. Each
+    one is re-purged through :func:`purge_external_after_commit` (the purge is
+    idempotent: deleting what is already gone is a no-op) and gets a new
+    receipt; the ledger is append-only, so nothing is updated in place.
+
+    ``db`` must be the RLS-subject session; ``rebind`` binds it to
+    ``tenant_id``. Commits per person.
+
+    Scheduling (not wired in this change): a Celery beat entry next to
+    ``retention-sweep`` that enumerates tenants exactly as
+    ``agents.retention_sweep._enumerate_tenant_ids`` does, opens one app-role
+    session per tenant and calls this with a bound ``rebind``; hourly is ample.
+    The tenant-wide tools (``offboard_tenant``, ``erase_tenant_account``) also
+    call it right after their own erase commit, so a retry closes what an
+    earlier run left open.
+
+    Returns ``{person_id: all_ok}`` for the purges it attempted.
+    """
+    await rebind()
+    rows = (
+        await db.execute(
+            text(
+                """
+                SELECT DISTINCT ON (e.aggregate_id) e.aggregate_id
+                FROM action_event e
+                WHERE e.tenant_id = :tid
+                  AND e.event_type = 'person.erase'
+                  AND (e.payload->'after'->>'external_pending')::boolean IS TRUE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM action_event r
+                      WHERE r.tenant_id = e.tenant_id
+                        AND r.event_type = 'person.erase.external'
+                        AND r.aggregate_id = e.aggregate_id
+                        AND r.proposed_at >= e.proposed_at
+                        AND (r.payload->'after'->>'all_ok')::boolean IS TRUE
+                  )
+                ORDER BY e.aggregate_id, e.proposed_at
+                LIMIT :limit
+                """
+            ),
+            {"tid": str(tenant_id), "limit": limit},
+        )
+    ).all()
+    # Read-only selection: end it so each purge runs in its own short txn.
+    await db.rollback()
+    specs = [{"tenant_id": str(tenant_id), "person_id": str(row[0])} for row in rows]
+    if specs:
+        logger.info(
+            "compliance.reconcile_external_purges",
+            tenant_id=str(tenant_id),
+            pending=len(specs),
+        )
+    return await purge_external_after_commit(db, specs, rebind=rebind)
 
 
 # ---------------------------------------------------------------------------
@@ -945,6 +1017,7 @@ __all__ = [
     "anonymize_subject_action_events",
     "erase_tenant_account",
     "purge_external_after_commit",
+    "reconcile_external_purges",
     "_purge_external_best_effort",
     "_emit_erase_external_receipt",
 ]

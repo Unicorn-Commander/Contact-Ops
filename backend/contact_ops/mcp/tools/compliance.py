@@ -311,10 +311,10 @@ async def erase_tenant_account(
     # Durable point: the SQL erasures commit BEFORE any outside store is
     # touched. If this commit fails, nothing outside Postgres was purged.
     await ctx.db.commit()
-    outcomes = await compliance_erasure.purge_external_after_commit(
-        ctx.db,
-        result["external_purges"],
-        rebind=lambda: rebind_tool_session(ctx),
+    # Purge every open outside purge for the tenant: this run's erasures plus
+    # any an earlier run (or a crash) left open, each with a durable receipt.
+    outcomes = await compliance_erasure.reconcile_external_purges(
+        ctx.db, str(ctx.tenant_id), rebind=lambda: rebind_tool_session(ctx)
     )
     failed = list(result["failed_person_ids"])
     failed += [pid for pid, ok in outcomes.items() if not ok]

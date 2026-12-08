@@ -14,7 +14,8 @@ The actual deletion is delegated to the async
 ``contact_ops.services.compliance_erasure.purge_person`` — the single
 purge codepath shared with the Art.17 MCP tool (pre-clears the no-cascade
 orphans, anonymizes the action_event ledger in place, lets CASCADE clean
-the children, best-effort external store purge). This module NEVER inlines
+the children); after that commits, ``purge_external_after_commit`` does the
+best-effort external store purge + receipt. This module NEVER inlines
 the delete logic; it only *selects* candidates and *drives* the purge.
 
 Shape copied from ``contact_ops.agents.inbox_snooze_flipper``: a sync
@@ -248,8 +249,7 @@ async def _sweep_async(settings: Settings) -> dict[str, int]:
     if not shadow:
         try:
             from contact_ops.services.compliance_erasure import (
-                _emit_erase_external_receipt,
-                _purge_external_best_effort,
+                purge_external_after_commit,
             )
             from contact_ops.services.compliance_erasure import (
                 purge_person as _purge_person,
@@ -318,40 +318,37 @@ async def _sweep_async(settings: Settings) -> dict[str, int]:
                 # failure can't poison the rest of the tenant's batch.
                 for person_id in candidates:
                     try:
-                        spec: dict[str, Any] | None = None
                         async with session_maker() as session:
-                            await bind_session_context(
-                                session,
-                                tenant_id,
-                                "service:retention-sweep",
-                                settings,
-                            )
+
+                            async def _rebind(session: AsyncSession = session) -> None:
+                                await bind_session_context(
+                                    session,
+                                    tenant_id,
+                                    "service:retention-sweep",
+                                    settings,
+                                )
+
+                            await _rebind()
                             summary = await purge_person(session, tenant_id, person_id)
                             await session.commit()
-                            spec = summary["external_purge"]
-                        # External purge only after the SQL erase is durable;
-                        # its receipt event commits in a second short txn.
-                        # A receipt failure re-raises and counts this person
-                        # failed (the SQL erase stands; the retry re-purges the
-                        # external stores -- the purge is idempotent).
-                        async with session_maker() as session:
-                            await bind_session_context(
-                                session,
-                                tenant_id,
-                                "service:retention-sweep",
-                                settings,
+                            # Outside purge only after the SQL erase is durable;
+                            # its receipt commits in its own short txn. A purge
+                            # or receipt that fails leaves the person.erase
+                            # event's external_pending open, and
+                            # reconcile_external_purges re-purges it later (the
+                            # person is gone, so this sweep never sees it again).
+                            outcomes = await purge_external_after_commit(
+                                session, [summary["external_purge"]], rebind=_rebind
                             )
-                            external = await _purge_external_best_effort(
-                                session, spec["tenant_id"], spec["person_id"]
+                        if all(outcomes.values()):
+                            totals["purged"] += 1
+                        else:
+                            totals["failed"] += 1
+                            logger.warning(
+                                "retention_external_purge_pending",
+                                tenant_id=tenant_id,
+                                person_id=person_id,
                             )
-                            await _emit_erase_external_receipt(
-                                session,
-                                tenant_id=spec["tenant_id"],
-                                person_id=spec["person_id"],
-                                external=external,
-                            )
-                            await session.commit()
-                        totals["purged"] += 1
                     except Exception:  # noqa: BLE001 — log + continue the batch
                         totals["failed"] += 1
                         logger.exception(

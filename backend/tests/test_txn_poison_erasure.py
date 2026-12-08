@@ -686,3 +686,183 @@ async def test_med1_erase_subject_receipt_failure_is_not_a_tool_error(
         )
         == 1
     )
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-FU-1 MED-2: a crash between the erase commit and the outside purge is
+# recoverable. person.erase carries external_pending + the ids-only spec in the
+# SAME transaction as the erase; a person.erase.external receipt with all_ok
+# closes it; reconcile_external_purges re-purges whatever is still open.
+# ---------------------------------------------------------------------------
+
+
+async def _erase_payload(db, tid, pid) -> dict[str, Any] | None:
+    return await read_scalar(
+        db,
+        "SELECT payload->'after' FROM action_event WHERE tenant_id=:t "
+        "AND aggregate_id=:p AND event_type='person.erase'",
+        t=tid,
+        p=str(pid),
+    )
+
+
+def _superuser_rebind(db, tid):
+    from contact_ops.core.database import bind_session_context
+
+    async def rebind() -> None:
+        await bind_session_context(db, str(tid), "service:test")
+
+    return rebind
+
+
+async def test_med2_marker_commits_with_the_erase_and_only_with_it(
+    committed_db, external_stores: FakeExternalStores
+) -> None:
+    db = committed_db
+    tid = await seed_tenant(db)
+    kept = await seed_person(db, tid, "Marker Rolled Back")
+    gone = await seed_person(db, tid, "Marker Committed")
+    await db.commit()
+
+    await compliance_erasure.purge_person(db, tid, str(kept))
+    await db.rollback()
+    assert await _erase_payload(db, tid, kept) is None
+
+    await compliance_erasure.purge_person(db, tid, str(gone))
+    await db.commit()
+    after = await _erase_payload(db, tid, gone)
+    assert after["external_pending"] is True
+    assert after["external_purge"] == {"tenant_id": str(tid), "person_id": str(gone)}
+    assert external_stores.qdrant_deleted == []
+
+
+async def test_med2_crash_after_commit_is_reconciled_once(
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
+) -> None:
+    db = committed_db
+    tid = await seed_tenant(db)
+    pid = await seed_person(db, tid, "Crash Window Person")
+    await db.commit()
+
+    # The erase commits, then the process "dies" before any outside purge.
+    await compliance_erasure.purge_person(db, tid, str(pid))
+    await db.commit()
+    assert external_stores.qdrant_deleted == []
+
+    rebind = _superuser_rebind(db, tid)
+    first = await compliance_erasure.reconcile_external_purges(db, tid, rebind=rebind)
+    assert first == {str(pid): True}
+    assert external_stores.qdrant_deleted == [str(pid)]
+    assert external_stores.falkor_deleted == [str(pid)]
+    assert await _receipt_all_ok(db, tid, pid)
+
+    # Closed: a second pass purges nothing and writes no new receipt.
+    second = await compliance_erasure.reconcile_external_purges(db, tid, rebind=rebind)
+    assert second == {}
+    assert external_stores.qdrant_deleted == [str(pid)]
+    # The erase event itself is untouched (append-only ledger).
+    assert (await _erase_payload(db, tid, pid))["external_pending"] is True
+
+
+async def test_med2_failed_receipt_is_repurged_until_clean(
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
+) -> None:
+    db = committed_db
+    tid = await seed_tenant(db)
+    pid = await seed_person(db, tid, "Store Down Person")
+    other = await seed_person(db, tid, "Store Up Person")
+    await db.commit()
+
+    # Garage is down for pid on the first pass only.
+    monkeypatch.setattr(
+        compliance_erasure,
+        "_purge_external_best_effort",
+        _FailingStorePurge("garage", str(pid)),
+    )
+    req = compliance.EraseTenantAccountInput(
+        confirmation_phrase="ERASE ENTIRE TENANT ACCOUNT PERMANENTLY"
+    )
+    result = await compliance.erase_tenant_account(context(db, tid), req)
+    await db.commit()
+    assert result.status == "PARTIAL" and result.failed_person_ids == [pid]
+
+    monkeypatch.setattr(
+        compliance_erasure, "_purge_external_best_effort", _REAL_PURGE_EXTERNAL
+    )
+    calls = _count_purges(monkeypatch)
+    outcomes = await compliance_erasure.reconcile_external_purges(
+        db, tid, rebind=_superuser_rebind(db, tid)
+    )
+    # Only the open one (all_ok=false receipt) is re-purged; the clean one is not.
+    assert outcomes == {str(pid): True}
+    assert calls == [str(pid)]
+    receipts = await read_scalar(
+        db,
+        "SELECT array_agg((payload->'after'->>'all_ok')::boolean ORDER BY proposed_at) "
+        "FROM action_event WHERE tenant_id=:t AND aggregate_id=:p "
+        "AND event_type='person.erase.external'",
+        t=tid,
+        p=str(pid),
+    )
+    assert receipts == [False, True]
+
+
+async def test_med2_retention_sweep_purges_after_commit_and_leaves_failures_open(
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
+) -> None:
+    """The sweep's real purge path: SQL commit, then purge + receipt; a purge
+    that cannot complete counts failed and stays open for the reconciler."""
+    from unittest.mock import MagicMock
+
+    from contact_ops.agents import retention_sweep
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    ok_pid = await seed_person(db, tid, "Sweep Ok")
+    bad_pid = await seed_person(db, tid, "Sweep Receipt Fails")
+    await db.commit()
+
+    real_receipt = compliance_erasure._emit_erase_external_receipt
+
+    async def receipt(db_, *, tenant_id, person_id, external):
+        if str(person_id) == str(bad_pid):
+            raise RuntimeError("fictional receipt failure")
+        await real_receipt(db_, tenant_id=tenant_id, person_id=person_id, external=external)
+
+    monkeypatch.setattr(compliance_erasure, "_emit_erase_external_receipt", receipt)
+    monkeypatch.setattr(
+        retention_sweep, "_enumerate_tenant_ids", AsyncMock(return_value=[str(tid)])
+    )
+    monkeypatch.setattr(
+        retention_sweep,
+        "_candidate_rows_for_tenant",
+        AsyncMock(return_value=[(str(ok_pid), "tombstone"), (str(bad_pid), "tombstone")]),
+    )
+    sweep_engine = create_async_engine(db.bind.url, poolclass=NullPool)
+    monkeypatch.setattr(
+        retention_sweep, "create_async_engine", MagicMock(return_value=sweep_engine)
+    )
+    settings = MagicMock(
+        RETENTION_SWEEP_SHADOW=False,
+        RETENTION_SWEEP_BATCH_LIMIT=10,
+        RETENTION_TTL_SOURCE_SLUGS="",
+        TENANT_GUC_NAME="app.tenant_id",
+        UC_UID_GUC_NAME="app.uc_uid",
+    )
+    monkeypatch.setattr(retention_sweep, "_ttl_scope", lambda _s: ["fictional"])
+
+    totals = await retention_sweep._sweep_async(settings)
+
+    assert totals["purged"] == 1 and totals["failed"] == 1
+    # Both SQL erasures stand; both people's stores were purged once.
+    assert await read_scalar(
+        db, "SELECT count(*) FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
+    ) == 0
+    assert sorted(external_stores.qdrant_deleted) == sorted([str(ok_pid), str(bad_pid)])
+    assert await _receipt_all_ok(db, tid, ok_pid)
+
+    monkeypatch.setattr(compliance_erasure, "_emit_erase_external_receipt", real_receipt)
+    outcomes = await compliance_erasure.reconcile_external_purges(
+        db, tid, rebind=_superuser_rebind(db, tid)
+    )
+    assert outcomes == {str(bad_pid): True}
