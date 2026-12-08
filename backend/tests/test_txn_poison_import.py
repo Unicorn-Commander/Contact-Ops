@@ -336,6 +336,75 @@ async def test_parent_error_uses_reason_code(committed_db):
     assert result.stats.created == 0 and result.stats.errors == 1
     assert result.errors == [f"{item.source_record_id}: ROW_WRITE_FAILED"]
 
+async def test_row_error_reason_code_has_no_raw_exception(committed_db):
+    """CO-TXN-FU-1 R1: row import errors carry a reason code, not the raw exception text.
+
+    The forced PG error message is 'division by zero'. The job error_log must
+    carry the ROW_WRITE_FAILED reason code and NOT the raw exception message.
+    """
+    db = committed_db
+    tid = await seed_tenant(db)
+    writer = MCPImporterWriter(
+        ctx=context(db, tid),
+        dry_run=False,
+        provenance=ProvenanceContext("google_csv", "https://example.com"),
+    )
+    item = record()
+    with fail_sql(db.bind, "INSERT INTO persons"):
+        result = await writer.write_records([item])
+    assert result.stats.errors == 1
+    for entry in result.errors:
+        assert "division by zero" not in entry, (
+            f"raw exception text leaked into error_log: {entry}"
+        )
+    assert result.errors == [f"{item.source_record_id}: ROW_WRITE_FAILED"]
+
+
+async def test_audit_commit_failure_counts_as_imported_not_error(committed_db, monkeypatch):
+    """CO-TXN-FU-1 R2: an audit-commit failure counts the person as imported, not as an error.
+
+    The app commit is already durable at the point the audit commit fails.
+    The person IS created in the DB. The stats must reflect created=1, errors=0.
+    The AUDIT_PENDING entry in result.errors is informational, not a row failure.
+    """
+    db = committed_db
+    tid = await seed_tenant(db)
+    async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+        await audit.execute(
+            text(
+                "CREATE TEMP TABLE audit_commit_guard "
+                "(value int UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+            )
+        )
+        await audit.execute(text("INSERT INTO audit_commit_guard VALUES (1), (1)"))
+        writer = MCPImporterWriter(
+            ctx=context(db, tid, audit),
+            dry_run=False,
+            provenance=ProvenanceContext("google_csv", "https://example.com"),
+        )
+
+        async def no_facts(*args, **kwargs):
+            pass
+
+        monkeypatch.setattr(writer, "_record_person_facts", no_facts)
+        item = record().model_copy(update={"employments": [], "identifiers": [], "addresses": []})
+        result = await writer.write_records([item])
+        # The person is counted as imported (created), NOT as an error.
+        assert result.stats.created == 1, "person must be counted as created/imported"
+        assert result.stats.errors == 0, "audit-commit failure must not count as a row error"
+        # R2-3 (d): the pending audit is surfaced under audit_pending with the
+        # AUDIT_PENDING reason code, and the row is NOT flagged as a write
+        # failure (ROW_WRITE_FAILED is for a rolled-back app commit).
+        assert result.audit_pending, "the pending audit must be recorded"
+        assert all(entry["reason_code"] == "AUDIT_PENDING" for entry in result.audit_pending)
+        assert all("ROW_WRITE_FAILED" not in err for err in result.errors)
+        # The person IS in the database.
+        pid = await read_scalar(
+            db, "SELECT id FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
+        )
+        assert pid is not None, "person must be committed to the DB"
+        await db.rollback()
+
 
 async def test_audit_retry_after_lost_ack_is_idempotent(committed_db, monkeypatch):
     from contact_ops.importers.audit_outbox import drain_audit_outbox
