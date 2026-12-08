@@ -203,7 +203,9 @@ async def test_outbox_sweep_sql_error_does_not_poison_batch(db_engine, db_sessio
     channel = "co-txn5.sweep"
     handled: list[int] = []
 
-    sweep_engine = create_async_engine(str(db_engine.url), poolclass=NullPool)
+    # Pass the URL object, not str(): str(url) renders the password as
+    # '***' in SQLAlchemy 2.x, which breaks any engine built from it.
+    sweep_engine = create_async_engine(db_engine.url, poolclass=NullPool)
     sweep = EventOutbox(engine=sweep_engine, sweeper_interval_s=10.0)
     ids: list[int] = []
 
@@ -494,7 +496,9 @@ async def test_drain_edge_events_sql_error_does_not_poison_batch(db_engine):
     # A dedicated NullPool engine so we can SET LOCAL ROLE contact_ops_app on
     # the connection the drain uses (the db_session fixture's connection is
     # a superuser and would bypass RLS, masking the real tenant context).
-    drain_engine = create_async_engine(str(db_engine.url), poolclass=NullPool)
+    # Pass the URL object, not str(): str(url) renders the password as
+    # '***' in SQLAlchemy 2.x, which breaks any engine built from it.
+    drain_engine = create_async_engine(db_engine.url, poolclass=NullPool)
     outbox = EventOutbox(engine=drain_engine)
     try:
         # Seed the tenant + outbox rows as superuser (committed) so the app
