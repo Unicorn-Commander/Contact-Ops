@@ -139,3 +139,39 @@ async def test_partial_offboard_preserves_access_and_retryability(committed_db, 
         )
         is not None
     )
+
+
+async def test_external_purge_runs_after_erase_event_write(
+    committed_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CO-TXN-FU-1 R3: external purges must run AFTER the erase event write.
+
+    A failed event write (savepoint rollback) must leave external data in
+    place for the retry. The ordering is: SQL cleanup -> event write ->
+    external purge.
+    """
+    calls: list[str] = []
+    _real_emit = compliance_erasure._emit_erase_event
+
+    async def fake_emit_erase_event(db, *, tenant_id, event_type, aggregate_id, scope, aggregate_type="person"):
+        calls.append("emit_erase_event")
+        return await _real_emit(db, tenant_id=tenant_id, event_type=event_type, aggregate_id=aggregate_id, scope=scope, aggregate_type=aggregate_type)
+
+    async def fake_purge_external(db, tenant_id, person_id):
+        calls.append("purge_external")
+        return {}
+
+    monkeypatch.setattr(compliance_erasure, "_emit_erase_event", fake_emit_erase_event)
+    monkeypatch.setattr(compliance_erasure, "_purge_external_best_effort", fake_purge_external)
+
+    db = committed_db
+    tid = await seed_tenant(db)
+    pid = await seed_person(db, tid, "External Order Person")
+    await _seed_ledger_event(db, pid, tid, "External Order")
+    await db.commit()
+
+    summary = await compliance_erasure.purge_person(db, tid, str(pid))
+    await db.commit()
+
+    assert summary["person_id"] == str(pid)
+    assert calls == ["emit_erase_event", "purge_external"]

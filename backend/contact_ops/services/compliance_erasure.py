@@ -459,20 +459,9 @@ async def purge_person(
     deleted = res.first()
     cascade_summary["persons"] = 1 if deleted is not None else 0
 
-    # (6) Best-effort external purge — never fail the legal purge on an
-    # external-store hiccup. Each writer is lazy-imported + fully guarded.
-    external = await _purge_external_best_effort(db, tenant_id, person_id)
-
-    logger.info(
-        "compliance.purge_person",
-        tenant_id=tenant_id,
-        person_id=person_id,
-        cascade_summary=cascade_summary,
-        ledger_anonymized=ledger_anonymized,
-        external=external,
-    )
-
-    # Record the erasure itself as a fresh (un-redacted) ledger event.
+    # (6) Record the erasure itself as a fresh (un-redacted) ledger event.
+    # The external purge runs AFTER this write so that a failed event write
+    # (savepoint rollback) leaves the external data in place for the retry.
     await _emit_erase_event(
         db,
         tenant_id=tenant_id,
@@ -482,8 +471,23 @@ async def purge_person(
             "phase": "purge",
             "cascade_summary": cascade_summary,
             "ledger_anonymized": ledger_anonymized,
-            "external": external,
         },
+    )
+
+    # (7) Best-effort external purge — never fail the legal purge on an
+    # external-store hiccup. Each writer is lazy-imported + fully guarded.
+    # Runs after the event write: if the event write fails the savepoint
+    # rolls back but the external data is untouched, so the retry can purge
+    # it. The purge is idempotent (deletes are safe to re-run).
+    external = await _purge_external_best_effort(db, tenant_id, person_id)
+
+    logger.info(
+        "compliance.purge_person",
+        tenant_id=tenant_id,
+        person_id=person_id,
+        cascade_summary=cascade_summary,
+        ledger_anonymized=ledger_anonymized,
+        external=external,
     )
 
     return {
