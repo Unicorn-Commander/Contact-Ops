@@ -14,10 +14,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import event, text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -423,7 +424,9 @@ class DeadLetterQueue:
             ),
             {"id": str(entry_id), "note": resolution_note[:1024]},
         )
-        return int(result.rowcount or 0)
+        # An UPDATE statement yields a CursorResult; rowcount is the number
+        # of rows the policy-visible UPDATE actually matched.
+        return int(cast("CursorResult[Any]", result).rowcount or 0)
 
     async def _bump_retry_count(
         self,
