@@ -100,30 +100,36 @@ async def _record_row_failure(
     """Bump attempts / set last_error / status, promoting to the DLQ at the
     retry ceiling. Must run on a usable session (outside any SAVEPOINT that
     may have just been rolled back by a 25P02 abort).
+
+    The attempts/status UPDATE and the DLQ promotion each run in their own
+    SAVEPOINT: if the DLQ insert fails persistently the attempts bump still
+    lands, so the failure is recorded rather than retried silently forever.
     """
     attempts = row.attempts + 1
     decision = decide_retry(attempts)
-    await db.execute(
-        text(
-            """
-            UPDATE graph_sync_outbox
-            SET attempts = :attempts,
-                last_attempt_at = :now,
-                last_error = :error,
-                status = :status
-            WHERE id = :id
-            """
-        ),
-        {
-            "id": row.id,
-            "attempts": attempts,
-            "now": datetime.now(UTC),
-            "error": str(exc)[:2000],
-            "status": decision.next_status,
-        },
-    )
+    async with db.begin_nested():
+        await db.execute(
+            text(
+                """
+                UPDATE graph_sync_outbox
+                SET attempts = :attempts,
+                    last_attempt_at = :now,
+                    last_error = :error,
+                    status = :status
+                WHERE id = :id
+                """
+            ),
+            {
+                "id": row.id,
+                "attempts": attempts,
+                "now": datetime.now(UTC),
+                "error": str(exc)[:2000],
+                "status": decision.next_status,
+            },
+        )
     if decision.promote_to_dlq:
-        await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+        async with db.begin_nested():
+            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
     logger.warning(
         "graph_sync_row_failed",
         outbox_id=str(row.id),
@@ -157,12 +163,17 @@ async def _process_row_with_savepoint(
     if failure is None:
         return True
     try:
-        async with db.begin_nested():
-            await _record_row_failure(db=db, row=row, exc=failure)
-    except Exception:
-        # Bookkeeping itself failed (rolled back to its savepoint): the row
-        # stays pending and is retried by the next drain; later rows go on.
-        logger.warning("graph_sync_row_bookkeeping_failed", outbox_id=str(row.id))
+        # _record_row_failure opens its own savepoints (attempts bump, then
+        # DLQ promotion), so a failed promotion cannot undo the bump.
+        await _record_row_failure(db=db, row=row, exc=failure)
+    except Exception as bookkeeping_exc:
+        # Bookkeeping itself failed (rolled back to its savepoint): later rows
+        # go on and the next drain retries this one.
+        logger.warning(
+            "graph_sync_row_bookkeeping_failed",
+            outbox_id=str(row.id),
+            error_type=type(bookkeeping_exc).__name__,
+        )
     return False
 
 
@@ -373,26 +384,6 @@ async def _mark_row_sent(*, db: AsyncSession, row: GraphOutboxRow) -> None:
         ),
         {"id": row.id, "now": datetime.now(UTC)},
     )
-
-
-async def process_outbox_row(
-    *,
-    db: AsyncSession,
-    client: FalkorDBGraphClient,
-    row: GraphOutboxRow,
-) -> bool:
-    """Process one row WITHOUT a savepoint (batch loops use
-    ``_process_row_with_savepoint``). Failures are recorded by the single
-    ``_record_row_failure``; callers must not run this on a session that a
-    swallowed SQL error may have left aborted.
-    """
-    try:
-        await _apply_row(db=db, client=client, row=row)
-    except Exception as exc:
-        await _record_row_failure(db=db, row=row, exc=exc)
-        return False
-    await _mark_row_sent(db=db, row=row)
-    return True
 
 
 async def promote_to_dlq(

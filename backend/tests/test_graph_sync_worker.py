@@ -8,17 +8,36 @@ import pytest
 from contact_ops.agents.graph_sync.falkordb_client import GraphQueryResult
 from contact_ops.agents.graph_sync.worker import (
     GraphOutboxRow,
-    process_outbox_row,
+    _process_row_with_savepoint,
     promote_to_dlq,
 )
 
 
+class _FakeSavepoint:
+    def __init__(self, db: "FakeDB") -> None:
+        self.db = db
+
+    async def __aenter__(self) -> "_FakeSavepoint":
+        self.db.savepoints_opened += 1
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:  # type: ignore[no-untyped-def]
+        if exc_type is not None:
+            self.db.savepoints_rolled_back += 1
+        return False
+
+
 class FakeDB:
     def __init__(self) -> None:
+        self.savepoints_opened = 0
+        self.savepoints_rolled_back = 0
         self.statements: list[tuple[str, dict]] = []
         # Keep the executable text() objects so tests can inspect their
         # bindparam type declarations, not just the rendered SQL string.
         self.executables: list[tuple[object, dict]] = []
+
+    def begin_nested(self) -> _FakeSavepoint:
+        return _FakeSavepoint(self)
 
     async def execute(self, statement, params=None):  # type: ignore[no-untyped-def]
         self.statements.append((str(statement), params or {}))
@@ -84,19 +103,24 @@ def _bound(params: dict, db: FakeDB, column: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_process_outbox_row_marks_sent() -> None:
+async def test_savepoint_wrapper_marks_sent() -> None:
     db = FakeDB()
     client = FakeClient()
-    assert await process_outbox_row(db=db, client=client, row=_row())
+    assert await _process_row_with_savepoint(db=db, client=client, row=_row())
+    assert db.savepoints_opened == 1 and db.savepoints_rolled_back == 0
     assert client.queries
     assert any("status = 'sent'" in statement for statement, _ in db.statements)
 
 
 @pytest.mark.asyncio
-async def test_process_outbox_row_promotes_after_five_failures() -> None:
+async def test_savepoint_wrapper_promotes_after_five_failures() -> None:
     db = FakeDB()
     client = FakeClient(fail=True)
-    assert not await process_outbox_row(db=db, client=client, row=_row(attempts=4))
+    assert not await _process_row_with_savepoint(
+        db=db, client=client, row=_row(attempts=4)
+    )
+    # the apply savepoint rolled back; bookkeeping ran in its own savepoints
+    assert db.savepoints_rolled_back == 1
     assert any("INSERT INTO graph_sync_dlq" in statement for statement, _ in db.statements)
 
 
@@ -124,8 +148,9 @@ async def test_promote_to_dlq_binds_payload_as_jsonb_not_python_dict() -> None:
     assert json.loads(bound["payload"]) == row.payload
 
 
+@pytest.mark.asyncio
 async def test_failure_bookkeeping_has_a_single_implementation(monkeypatch) -> None:
-    """process_outbox_row and the savepoint wrapper share _record_row_failure."""
+    """The savepoint wrapper delegates failure bookkeeping to _record_row_failure."""
     from contact_ops.agents.graph_sync import worker
 
     calls: list[Exception] = []
@@ -134,7 +159,27 @@ async def test_failure_bookkeeping_has_a_single_implementation(monkeypatch) -> N
         calls.append(exc)
 
     monkeypatch.setattr(worker, "_record_row_failure", spy)
-    assert not await process_outbox_row(
+    assert not await _process_row_with_savepoint(
         db=FakeDB(), client=FakeClient(fail=True), row=_row()
     )
-    assert len(calls) == 1
+    assert len(calls) == 1 and "falkor down" in str(calls[0])
+
+
+@pytest.mark.asyncio
+async def test_dlq_promotion_failure_keeps_attempts_bump() -> None:
+    """LOW-1: a failing DLQ insert rolls back only its own savepoint."""
+
+    class DlqFailingDB(FakeDB):
+        async def execute(self, statement, params=None):  # type: ignore[no-untyped-def]
+            if "INSERT INTO graph_sync_dlq" in str(statement):
+                raise RuntimeError("dlq insert failed")
+            await super().execute(statement, params)
+
+    db = DlqFailingDB()
+    assert not await _process_row_with_savepoint(
+        db=db, client=FakeClient(fail=True), row=_row(attempts=4)
+    )
+    updates = [p for s, p in db.statements if "UPDATE graph_sync_outbox" in s]
+    assert updates and updates[0]["attempts"] == 5
+    # apply savepoint + promotion savepoint rolled back; the bump savepoint did not
+    assert db.savepoints_opened == 3 and db.savepoints_rolled_back == 2
