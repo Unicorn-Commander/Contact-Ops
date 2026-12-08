@@ -331,6 +331,15 @@ async def test_drain_pending_outbox_good_rows_durable_bad_row_recorded(db_engine
         try:
             row_ids, entity_ids = await _seed_graph_rows(engine, tid, [0, 4, 0])
             async with AsyncSession(engine) as session:
+                # Scope the drain to this test's tenant: as contact_ops_app
+                # with the tenant GUC set, RLS limits the claim to rows this
+                # test seeded, so another test's rows cannot change the
+                # processed count.
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
                 client = _SqlFailingGraphClient(session, str(entity_ids[1]))
                 processed = await drain_pending_outbox(
                     db=session, client=client, batch_size=10  # type: ignore[arg-type]
@@ -899,12 +908,23 @@ async def test_dlq_promotion_failure_demotes_row_to_pending_for_retry(
 
             monkeypatch.setattr(worker_module, "promote_to_dlq", flaky_promote)
 
-            async with AsyncSession(engine) as session:
-                client = _SqlFailingGraphClient(session, str(entity_ids[0]))
-                processed = await drain_pending_outbox(
-                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
-                )
-            assert processed == 0
+            async def drain_once() -> int:
+                async with AsyncSession(engine) as session:
+                    # Scope the drain to this test's tenant: as contact_ops_app
+                    # with the tenant GUC set, RLS limits the claim to the row
+                    # this test seeded, so another test's rows cannot change
+                    # the processed count.
+                    await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                    await session.execute(
+                        text("SELECT set_config('app.tenant_id', :t, true)"),
+                        {"t": str(tid)},
+                    )
+                    client = _SqlFailingGraphClient(session, str(entity_ids[0]))
+                    return await drain_pending_outbox(
+                        db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                    )
+
+            assert await drain_once() == 0
 
             async with engine.connect() as fresh:
                 bad = (
@@ -929,12 +949,7 @@ async def test_dlq_promotion_failure_demotes_row_to_pending_for_retry(
 
             # Second drain: the row is claimed again and the (now working)
             # promotion parks it in the DLQ with an entry.
-            async with AsyncSession(engine) as session:
-                client = _SqlFailingGraphClient(session, str(entity_ids[0]))
-                processed = await drain_pending_outbox(
-                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
-                )
-            assert processed == 0
+            assert await drain_once() == 0
 
             async with engine.connect() as fresh:
                 bad = (
@@ -995,6 +1010,15 @@ async def test_dlq_promotion_failure_is_bounded_and_alertable(
 
             async def drain_once() -> int:
                 async with AsyncSession(engine) as session:
+                    # Scope the drain to this test's tenant: as contact_ops_app
+                    # with the tenant GUC set, RLS limits the claim to the row
+                    # this test seeded, so another test's rows cannot change
+                    # the processed count.
+                    await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                    await session.execute(
+                        text("SELECT set_config('app.tenant_id', :t, true)"),
+                        {"t": str(tid)},
+                    )
                     client = _SqlFailingGraphClient(session, str(entity_ids[0]))
                     return await drain_pending_outbox(
                         db=session, client=client, batch_size=10  # type: ignore[arg-type]
