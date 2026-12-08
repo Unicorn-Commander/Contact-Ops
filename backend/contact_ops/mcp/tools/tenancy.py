@@ -45,6 +45,7 @@ from contact_ops.mcp.rbac import (
     require_tenant_access,
 )
 from contact_ops.mcp.registry import MCPContext
+from contact_ops.mcp.session_context import rebind_tool_session
 from contact_ops.mcp.tools.common import ToolOutput, register, stable_hash
 from contact_ops.models import (
     Organization,
@@ -1401,6 +1402,10 @@ async def offboard_tenant(
 
     tenant = await _load_tenant(ctx, ctx.tenant_id)
     slug = tenant.slug
+    # Read before any commit below: a commit expires (or, with
+    # expire_on_commit=False, strands) the loaded row, and a lazy refresh
+    # outside the greenlet is a MissingGreenlet.
+    graph_name = tenant.graph_name
 
     # Durable idempotency: an already-offboarded tenant short-circuits to a no-op
     # so a retry (or a second operator) can never double-purge or re-emit.
@@ -1462,10 +1467,14 @@ async def offboard_tenant(
     # the per-person external purges (already run, idempotent) stay valid and
     # no whole-tenant bucket/graph is dropped until the SQL is durable.
     await ctx.db.commit()
+    # The commit ended the transaction that carried the tenant GUC; re-bind it
+    # and reload the tenant row before stamping it (FORCE RLS on the app role).
+    await rebind_tool_session(ctx)
+    await ctx.db.refresh(tenant)
 
     # (3) Best-effort external teardown — whole buckets + whole graph.
     external = await _purge_tenant_external_best_effort(
-        slug=slug, graph_name=tenant.graph_name
+        slug=slug, graph_name=graph_name
     )
 
     # (4) Stamp the tenant offboarded (deprecated + retention marker). Reassign a
