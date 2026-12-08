@@ -949,3 +949,90 @@ async def test_dlq_promotion_failure_demotes_row_to_pending_for_retry(
                 "DELETE FROM graph_sync_outbox WHERE tenant_id = :t",
             )
 
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU L2: a replay_fn rollback must not leave undone items counted
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
+    """replay_fn rolls the session back on item 2: item 1's resolution is
+    undone with it, so it must not be counted as replayed. Item 3, replayed
+    after the rollback, still counts."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqrb")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-rb-{tid}"},
+                    )
+                ).scalar_one()
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-drb-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError("parked"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(3)
+                ]
+                await seed.commit()
+
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    if entry.id == ids[1]:
+                        await session.rollback()  # the contract violation
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            # Item 1 was undone by the rollback: counted as still failing,
+            # not replayed. Item 3 replayed after the rollback and survives.
+            assert result.replayed == 1
+            assert result.still_failing == 2
+            assert any("undone by session rollback" in e for e in result.errors)
+
+            async with engine.connect() as fresh:
+                resolved = {
+                    r["id"]: r["resolved_at"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, resolved_at FROM agent_action_dlq "
+                                "WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            assert resolved[ids[0]] is None  # undone by the rollback
+            assert resolved[ids[1]] is None  # the violator
+            assert resolved[ids[2]] is not None
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+

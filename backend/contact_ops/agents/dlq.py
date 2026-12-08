@@ -190,7 +190,10 @@ class DeadLetterQueue:
         Each call runs in a SAVEPOINT of ``self.db``. ``replay_fn`` must NOT
         commit or roll back the session: that would release the savepoint and
         every earlier item with it. A violation is detected and the entry is
-        counted as still failing.
+        counted as still failing. If the callback rolled the session back,
+        the earlier items' resolutions were undone with it, so the replayed
+        count is re-derived from what is actually resolved: only items whose
+        replay survived count as replayed.
         """
         if not dlq_ids:
             return ReplayResult(0, 0, 0, [])
@@ -200,6 +203,7 @@ class DeadLetterQueue:
         still_failing = 0
         skipped = 0
         errors: list[str] = []
+        replayed_ids: list[UUID] = []
 
         for entry in entries:
             if not entry.replayable:
@@ -224,7 +228,22 @@ class DeadLetterQueue:
                         resolution_note="replayed via DLQ.replay",
                     )
                 replayed += 1
+                replayed_ids.append(entry.id)
             except Exception as exc:
+                if self.db.get_transaction() is None:
+                    # The callback ended the session's transaction. Its
+                    # earlier items survived only if the callback committed;
+                    # after a rollback their resolutions are gone, so count
+                    # as replayed only what is actually resolved now.
+                    undone = await self._undone_replays(replayed_ids)
+                    if undone:
+                        replayed -= len(undone)
+                        still_failing += len(undone)
+                        errors.extend(
+                            f"{i}: replay undone by session rollback"
+                            for i in undone
+                        )
+                        replayed_ids = [i for i in replayed_ids if i not in undone]
                 still_failing += 1
                 errors.append(f"{entry.id}: {exc}")
                 try:
@@ -243,6 +262,31 @@ class DeadLetterQueue:
             skipped_unreplayable=skipped,
             errors=errors,
         )
+
+    async def _undone_replays(self, replayed_ids: list[UUID]) -> list[UUID]:
+        """Ids among ``replayed_ids`` whose resolution is not visible now.
+
+        Called after ``replay_fn`` ended the session's transaction: if it
+        rolled back, the earlier ``_mark_resolved`` writes are gone and those
+        items never really replayed. A read failure keeps the counts as-is
+        (conservative: never under-report a violation we cannot confirm).
+        """
+        if not replayed_ids:
+            return []
+        try:
+            result = await self.db.execute(
+                text(
+                    "SELECT id FROM agent_action_dlq "
+                    "WHERE id = ANY(CAST(:ids AS uuid[])) "
+                    "  AND resolved_at IS NOT NULL"
+                ),
+                {"ids": [str(i) for i in replayed_ids]},
+            )
+            resolved = {UUID(str(row[0])) for row in result.fetchall()}
+        except Exception:
+            logger.warning("dlq_replay_recount_failed ids=%s", len(replayed_ids))
+            return []
+        return [i for i in replayed_ids if i not in resolved]
 
     async def mark_unreplayable(
         self,
