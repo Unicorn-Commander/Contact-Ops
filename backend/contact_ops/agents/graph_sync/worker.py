@@ -325,10 +325,18 @@ async def drain_edge_events(
                             )
                         tenant_graph = graph_cache[msg.tenant_id]
                         if tenant_graph is None:
-                            # Tenant deleted (row is CASCADE-orphaned or
-                            # mid-teardown): the edge is advisory, so consume
-                            # it rather than wedge the channel behind a row
-                            # that can never resolve.
+                            # Defensive branch, unreachable via tenant deletion
+                            # today: event_outbox.tenant_id is NOT NULL
+                            # REFERENCES tenants ON DELETE CASCADE, claim_batch
+                            # holds a FOR UPDATE row lock the cascade must wait
+                            # for, and the production drain runs as a BYPASSRLS
+                            # admin that sees the tenant row. Reachable only if
+                            # tenant resolution fails for a non-deletion reason
+                            # (e.g. tenants-table RLS hiding the row in a
+                            # non-admin session) or a future soft-delete/FK
+                            # change. The edge is advisory, so consume it rather
+                            # than wedge the channel behind a row that can never
+                            # resolve.
                             await outbox.mark_processed(db=db, outbox_id=msg.id)
                             processed += 1
                             continue

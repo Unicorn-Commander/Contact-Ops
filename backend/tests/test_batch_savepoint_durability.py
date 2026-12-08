@@ -1273,11 +1273,16 @@ async def test_dlq_replay_recount_is_correct_under_app_role_rls_posture(db_engin
 async def test_drain_edge_events_tenant_gone_row_processed_once(
     db_engine, monkeypatch: pytest.MonkeyPatch
 ):
-    """A queued row whose tenant was deleted is marked processed exactly
-    once: no crash, no retry loop. event_outbox.tenant_id is ON DELETE
-    CASCADE, so a deleted tenant's rows usually vanish with it; this path
-    covers a row claimed mid-teardown, simulated by making tenant resolution
-    return None (the drain's own tenant-gone branch)."""
+    """A queued row whose tenant is gone is marked processed exactly
+    once: no crash, no retry loop.
+
+    Defensive test for a branch unreachable via tenant deletion today:
+    event_outbox.tenant_id is NOT NULL REFERENCES tenants ON DELETE CASCADE,
+    claim_batch locks the row FOR UPDATE (the cascade waits for it), and the
+    production drain runs as a BYPASSRLS admin that sees the tenant row. The
+    branch guards a future change (soft delete, FK removal, a non-admin drain
+    session where tenants-table RLS hides the tenant). Tenant resolution is
+    made to return None to exercise the drain's tenant-gone path."""
     from contact_ops.agents.graph_sync import worker
 
     async with _own_engine(db_engine) as engine:
