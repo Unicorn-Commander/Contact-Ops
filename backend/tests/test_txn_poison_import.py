@@ -360,6 +360,45 @@ async def test_row_error_reason_code_has_no_raw_exception(committed_db):
     assert result.errors == [f"{item.source_record_id}: ROW_WRITE_FAILED"]
 
 
+async def test_audit_commit_failure_counts_as_imported_not_error(committed_db, monkeypatch):
+    """CO-TXN-FU-1 R2: an audit-commit failure counts the person as imported, not as an error.
+
+    The app commit is already durable at the point the audit commit fails.
+    The person IS created in the DB. The stats must reflect created=1, errors=0.
+    The AUDIT_PENDING entry in result.errors is informational, not a row failure.
+    """
+    db = committed_db
+    tid = await seed_tenant(db)
+    async with AsyncSession(db.bind, expire_on_commit=False) as audit:
+        await audit.execute(
+            text(
+                "CREATE TEMP TABLE audit_commit_guard "
+                "(value int UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+            )
+        )
+        await audit.execute(text("INSERT INTO audit_commit_guard VALUES (1), (1)"))
+        writer = MCPImporterWriter(
+            ctx=context(db, tid, audit),
+            dry_run=False,
+            provenance=ProvenanceContext("google_csv", "https://example.com"),
+        )
+
+        async def no_facts(*args, **kwargs):
+            pass
+
+        monkeypatch.setattr(writer, "_record_person_facts", no_facts)
+        item = record().model_copy(update={"employments": [], "identifiers": [], "addresses": []})
+        result = await writer.write_records([item])
+        # The person is counted as imported (created), NOT as an error.
+        assert result.stats.created == 1, "person must be counted as created/imported"
+        assert result.stats.errors == 0, "audit-commit failure must not count as a row error"
+        # The person IS in the database.
+        pid = await read_scalar(
+            db, "SELECT id FROM persons WHERE canonical_owner_tenant_id=:t", t=tid
+        )
+        assert pid is not None, "person must be committed to the DB"
+        await db.rollback()
+
 
 async def test_audit_retry_after_lost_ack_is_idempotent(committed_db, monkeypatch):
     from contact_ops.importers.audit_outbox import drain_audit_outbox
