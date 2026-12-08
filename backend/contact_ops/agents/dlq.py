@@ -274,15 +274,19 @@ class DeadLetterQueue:
         if not replayed_ids:
             return []
         try:
-            result = await self.db.execute(
-                text(
-                    "SELECT id FROM agent_action_dlq "
-                    "WHERE id = ANY(CAST(:ids AS uuid[])) "
-                    "  AND resolved_at IS NOT NULL"
-                ),
-                {"ids": [str(i) for i in replayed_ids]},
-            )
-            resolved = {UUID(str(row[0])) for row in result.fetchall()}
+            # Own SAVEPOINT: a SQL error here without one would leave the
+            # autobegun transaction aborted (25P02) and poison every later
+            # item and the batch's COMMIT.
+            async with self.db.begin_nested():
+                result = await self.db.execute(
+                    text(
+                        "SELECT id FROM agent_action_dlq "
+                        "WHERE id = ANY(CAST(:ids AS uuid[])) "
+                        "  AND resolved_at IS NOT NULL"
+                    ),
+                    {"ids": [str(i) for i in replayed_ids]},
+                )
+                resolved = {UUID(str(row[0])) for row in result.fetchall()}
         except Exception:
             logger.warning("dlq_replay_recount_failed ids=%s", len(replayed_ids))
             return []
