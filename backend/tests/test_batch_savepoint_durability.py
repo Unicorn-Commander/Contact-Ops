@@ -173,6 +173,88 @@ async def test_dlq_replay_good_rows_are_durable_after_commit(db_engine):
             )
 
 
+async def test_dlq_replay_failed_bookkeeping_does_not_poison_later_rows(db_engine):
+    """The retry-count bump is itself a SQL statement; if it errors it must not
+    abort the transaction for the rest of the batch either."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqb")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-b-{tid}"},
+                    )
+                ).scalar_one()
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-db-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError("parked"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(3)
+                ]
+                await seed.commit()
+
+            async with AsyncSession(engine) as session:
+                dlq = DeadLetterQueue(db=session)
+                real_bump = dlq._bump_retry_count
+
+                async def flaky_bump(*, entry_id: UUID, error: BaseException) -> None:
+                    if entry_id == ids[0]:
+                        await session.execute(SQL_ERROR)
+                    await real_bump(entry_id=entry_id, error=error)
+
+                dlq._bump_retry_count = flaky_bump  # type: ignore[method-assign]
+
+                async def replay_fn(entry: Any) -> None:
+                    if entry.id == ids[0]:
+                        raise RuntimeError("replay failed")
+
+                await dlq.replay(dlq_ids=ids, replay_fn=replay_fn)
+                await session.commit()
+
+            async with engine.connect() as fresh:
+                resolved = {
+                    r["id"]: r["resolved_at"]
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, resolved_at FROM agent_action_dlq "
+                                "WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            assert resolved[ids[0]] is None
+            assert resolved[ids[1]] is not None
+            assert resolved[ids[2]] is not None
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Site 2: drain_pending_outbox (graph_sync_outbox)
 # ---------------------------------------------------------------------------

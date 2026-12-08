@@ -204,6 +204,8 @@ class DeadLetterQueue:
                 # Per-item SAVEPOINT: an aborted PostgreSQL transaction (25P02)
                 # from a failed replay would poison every later item in this
                 # batch, so roll the item back to the savepoint and continue.
+                # replay_fn must not commit: a commit inside the savepoint
+                # would defeat it.
                 async with self.db.begin_nested():
                     await replay_fn(entry)
                     await self._mark_resolved(
@@ -215,12 +217,13 @@ class DeadLetterQueue:
                 still_failing += 1
                 errors.append(f"{entry.id}: {exc}")
                 try:
-                    await self._bump_retry_count(entry_id=entry.id, error=exc)
+                    # Own SAVEPOINT: swallowing a SQL error here without one
+                    # would leave the transaction aborted (25P02) and lose
+                    # every later item and the batch's COMMIT.
+                    async with self.db.begin_nested():
+                        await self._bump_retry_count(entry_id=entry.id, error=exc)
                 except Exception:
-                    # A committing replay_fn (or a second DB error) can abort
-                    # the outer transaction; the entry stays pending and the
-                    # next drain retries it. Never let bookkeeping raise here
-                    # and drop the remaining items of the batch.
+                    # The entry stays pending; the next drain retries it.
                     logger.warning("dlq_retry_bump_failed entry_id=%s", str(entry.id))
 
         return ReplayResult(
