@@ -104,6 +104,9 @@ async def _record_row_failure(
     The attempts/status UPDATE and the DLQ promotion each run in their own
     SAVEPOINT: if the DLQ insert fails persistently the attempts bump still
     lands, so the failure is recorded rather than retried silently forever.
+    A failed DLQ promotion demotes the row back to 'pending': a row parked
+    with status 'dlq' and no DLQ entry is retried by nothing and alerted by
+    neither DLQ query, so the next drain must pick it up again.
     """
     attempts = row.attempts + 1
     decision = decide_retry(attempts)
@@ -128,8 +131,36 @@ async def _record_row_failure(
             },
         )
     if decision.promote_to_dlq:
-        async with db.begin_nested():
-            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+        try:
+            async with db.begin_nested():
+                await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
+        except Exception as promote_exc:
+            # The DLQ insert failed: undo the 'dlq' status (its savepoint
+            # committed before the promotion ran) so the next drain retries
+            # the row instead of stranding it with no DLQ entry.
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        text(
+                            """
+                            UPDATE graph_sync_outbox
+                            SET status = 'pending'
+                            WHERE id = :id
+                            """
+                        ),
+                        {"id": row.id},
+                    )
+            except Exception as demote_exc:
+                logger.error(
+                    "graph_sync_dlq_demote_failed",
+                    outbox_id=str(row.id),
+                    error=str(demote_exc),
+                )
+            logger.warning(
+                "graph_sync_dlq_promotion_failed",
+                outbox_id=str(row.id),
+                error=str(promote_exc),
+            )
     logger.warning(
         "graph_sync_row_failed",
         outbox_id=str(row.id),
@@ -167,8 +198,11 @@ async def _process_row_with_savepoint(
         # DLQ promotion), so a failed promotion cannot undo the bump.
         await _record_row_failure(db=db, row=row, exc=failure)
     except Exception as bookkeeping_exc:
-        # Bookkeeping itself failed (rolled back to its savepoint): later rows
-        # go on and the next drain retries this one.
+        # Bookkeeping itself failed (rolled back to its savepoint): the row
+        # keeps whatever status its last committed write left (pending when
+        # even the attempts bump failed), so later rows go on and the next
+        # drain retries this one. A failed DLQ promotion never reaches here:
+        # _record_row_failure demotes the row back to 'pending' itself.
         logger.warning(
             "graph_sync_row_bookkeeping_failed",
             outbox_id=str(row.id),

@@ -851,3 +851,101 @@ async def test_dlq_replay_fn_that_commits_is_reported_not_silent(db_engine):
             await _cleanup_tenant(
                 engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
             )
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU L1: a failed DLQ promotion must not strand the row
+# ---------------------------------------------------------------------------
+
+
+async def test_dlq_promotion_failure_demotes_row_to_pending_for_retry(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """The 5th attempt fails AND the DLQ insert fails: the row must go back
+    to 'pending' (the next drain retries it), not sit with status 'dlq' and
+    no DLQ entry, which nothing would retry and neither alert would fire.
+    The second drain (promotion works) must promote it for real."""
+    import contact_ops.agents.graph_sync.worker as worker_module
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "promfail")
+        try:
+            row_ids, entity_ids = await _seed_graph_rows(engine, tid, [4])
+            promote_calls = 0
+            real_promote = worker_module.promote_to_dlq
+
+            async def flaky_promote(*, db: Any, row: Any, error: str, attempts: int) -> None:
+                nonlocal promote_calls
+                promote_calls += 1
+                if promote_calls == 1:
+                    raise RuntimeError("DLQ insert failed (injected)")
+                await real_promote(db=db, row=row, error=error, attempts=attempts)
+
+            monkeypatch.setattr(worker_module, "promote_to_dlq", flaky_promote)
+
+            async with AsyncSession(engine) as session:
+                client = _SqlFailingGraphClient(session, str(entity_ids[0]))
+                processed = await drain_pending_outbox(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 0
+
+            async with engine.connect() as fresh:
+                bad = (
+                    await fresh.execute(
+                        text(
+                            "SELECT status, attempts FROM graph_sync_outbox "
+                            "WHERE id = :id"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).mappings().one()
+                dlq_count = (
+                    await fresh.execute(
+                        text("SELECT count(*) FROM graph_sync_dlq WHERE outbox_id = :id"),
+                        {"id": row_ids[0]},
+                    )
+                ).scalar_one()
+            # Demoted, not stranded: pending with the attempts bump kept.
+            assert bad["status"] == "pending"
+            assert bad["attempts"] == 5
+            assert dlq_count == 0
+
+            # Second drain: the row is claimed again and the (now working)
+            # promotion parks it in the DLQ with an entry.
+            async with AsyncSession(engine) as session:
+                client = _SqlFailingGraphClient(session, str(entity_ids[0]))
+                processed = await drain_pending_outbox(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 0
+
+            async with engine.connect() as fresh:
+                bad = (
+                    await fresh.execute(
+                        text(
+                            "SELECT status, attempts FROM graph_sync_outbox "
+                            "WHERE id = :id"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).mappings().one()
+                dlq_rows = (
+                    await fresh.execute(
+                        text(
+                            "SELECT outbox_id FROM graph_sync_dlq "
+                            "WHERE outbox_id = :id"
+                        ),
+                        {"id": row_ids[0]},
+                    )
+                ).mappings().all()
+            assert bad["status"] == "dlq"
+            assert bad["attempts"] == 6
+            assert [d["outbox_id"] for d in dlq_rows] == [row_ids[0]]
+        finally:
+            await _cleanup_tenant(
+                engine,
+                tid,
+                "DELETE FROM graph_sync_dlq WHERE tenant_id = :t",
+                "DELETE FROM graph_sync_outbox WHERE tenant_id = :t",
+            )
+
