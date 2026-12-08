@@ -868,6 +868,7 @@ async def test_dlq_replay_fn_that_commits_is_reported_not_silent(db_engine):
                 engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
             )
 
+
 # ---------------------------------------------------------------------------
 # CO-TXN-5-FU L1: a failed DLQ promotion must not strand the row
 # ---------------------------------------------------------------------------
@@ -1052,3 +1053,94 @@ async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
                 engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
             )
 
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU L5: a queued edge whose tenant is gone is consumed once
+# ---------------------------------------------------------------------------
+
+
+async def test_drain_edge_events_tenant_gone_row_processed_once(
+    db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """A queued row whose tenant was deleted is marked processed exactly
+    once: no crash, no retry loop. event_outbox.tenant_id is ON DELETE
+    CASCADE, so a deleted tenant's rows usually vanish with it; this path
+    covers a row claimed mid-teardown, simulated by making tenant resolution
+    return None (the drain's own tenant-gone branch)."""
+    from contact_ops.agents.graph_sync import worker
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "gone")
+        channel = "graph.sync_edge"
+        edge_id = f"co-txn5-gone-{uuid.uuid4().hex[:8]}"
+        try:
+            outbox = EventOutbox(engine=engine)
+            async with engine.begin() as conn:
+                ids = [
+                    await outbox.publish(
+                        db=conn,
+                        channel=channel,
+                        payload={
+                            "cypher_template": "MATCH (n {id: $id}) RETURN n",
+                            "params": {"id": edge_id},
+                        },
+                        tenant_id=tid,
+                    )
+                ]
+
+            async def gone_tenant(*, db: Any, tenant_id: UUID) -> None:
+                return None  # tenant deleted
+
+            monkeypatch.setattr(worker, "_resolve_tenant_graph", gone_tenant)
+
+            async with AsyncSession(engine) as session:
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
+                client = _SqlFailingGraphClient(session, "unused")
+                processed = await drain_edge_events(
+                    db=session, client=client, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 1
+            assert client.queries == []  # no graph write for a gone tenant
+
+            async with engine.connect() as fresh:
+                first = (
+                    await fresh.execute(
+                        text(
+                            "SELECT processed_at FROM event_outbox WHERE id = ANY(:ids)"
+                        ),
+                        {"ids": ids},
+                    )
+                ).mappings().one()
+            assert first["processed_at"] is not None
+
+            # Second drain: nothing left to claim, no retry loop.
+            async with AsyncSession(engine) as session:
+                await session.execute(text("SET LOCAL ROLE contact_ops_app"))
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tid)},
+                )
+                client2 = _SqlFailingGraphClient(session, "unused")
+                processed = await drain_edge_events(
+                    db=session, client=client2, batch_size=10  # type: ignore[arg-type]
+                )
+            assert processed == 0
+
+            async with engine.connect() as fresh:
+                second = (
+                    await fresh.execute(
+                        text(
+                            "SELECT processed_at FROM event_outbox WHERE id = ANY(:ids)"
+                        ),
+                        {"ids": ids},
+                    )
+                ).mappings().one()
+            assert second["processed_at"] == first["processed_at"]
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM event_outbox WHERE tenant_id = :t"
+            )
