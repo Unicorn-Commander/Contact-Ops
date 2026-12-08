@@ -381,40 +381,15 @@ async def process_outbox_row(
     client: FalkorDBGraphClient,
     row: GraphOutboxRow,
 ) -> bool:
-    """Process one row WITHOUT a savepoint (batch loops use the savepoint
-    wrapper above); failures are recorded via ``_record_row_failure``."""
+    """Process one row WITHOUT a savepoint (batch loops use
+    ``_process_row_with_savepoint``). Failures are recorded by the single
+    ``_record_row_failure``; callers must not run this on a session that a
+    swallowed SQL error may have left aborted.
+    """
     try:
         await _apply_row(db=db, client=client, row=row)
     except Exception as exc:
-        attempts = row.attempts + 1
-        decision = decide_retry(attempts)
-        await db.execute(
-            text(
-                """
-                UPDATE graph_sync_outbox
-                SET attempts = :attempts,
-                    last_attempt_at = :now,
-                    last_error = :error,
-                    status = :status
-                WHERE id = :id
-                """
-            ),
-            {
-                "id": row.id,
-                "attempts": attempts,
-                "now": datetime.now(UTC),
-                "error": str(exc)[:2000],
-                "status": decision.next_status,
-            },
-        )
-        if decision.promote_to_dlq:
-            await promote_to_dlq(db=db, row=row, error=str(exc), attempts=attempts)
-        logger.warning(
-            "graph_sync_row_failed",
-            outbox_id=str(row.id),
-            attempts=attempts,
-            error=str(exc),
-        )
+        await _record_row_failure(db=db, row=row, exc=exc)
         return False
     await _mark_row_sent(db=db, row=row)
     return True

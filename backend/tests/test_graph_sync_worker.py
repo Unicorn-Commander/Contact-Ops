@@ -122,3 +122,19 @@ async def test_promote_to_dlq_binds_payload_as_jsonb_not_python_dict() -> None:
     bound = _bound(params, db, "payload")
     assert isinstance(bound["payload"], str)
     assert json.loads(bound["payload"]) == row.payload
+
+
+async def test_failure_bookkeeping_has_a_single_implementation(monkeypatch) -> None:
+    """process_outbox_row and the savepoint wrapper share _record_row_failure."""
+    from contact_ops.agents.graph_sync import worker
+
+    calls: list[Exception] = []
+
+    async def spy(*, db, row, exc):  # type: ignore[no-untyped-def]
+        calls.append(exc)
+
+    monkeypatch.setattr(worker, "_record_row_failure", spy)
+    assert not await process_outbox_row(
+        db=FakeDB(), client=FakeClient(fail=True), row=_row()
+    )
+    assert len(calls) == 1
