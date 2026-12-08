@@ -20,14 +20,11 @@ from __future__ import annotations
 import json
 import uuid
 from typing import Any
-from uuid import UUID
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
-from contact_ops.agents.dedup.agent import DedupAgent
-from contact_ops.agents.dedup.cluster_repair import Edge
 from contact_ops.agents.dlq import DeadLetterQueue
 from contact_ops.agents.graph_sync.worker import (
     drain_edge_events,
@@ -45,15 +42,6 @@ SQL_ERROR = text("SELECT * FROM contact_ops_co_txn5_missing_table")
 
 async def _raise_sql_error() -> None:
     raise RuntimeError("never reached; the SELECT below raises 25P02")
-
-
-class _FakeCtx:
-    """Minimal AgentContext for DedupAgent._run_tie_breaker."""
-
-    def __init__(self) -> None:
-        self.cost_guard = None
-        self.tenant_id: uuid.UUID | None = None
-        self.db = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
