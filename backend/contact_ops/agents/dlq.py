@@ -278,9 +278,17 @@ class DeadLetterQueue:
                     pending_ids.append(entry.id)
                 except Exception as exc:
                     if not ended and self.db.get_transaction() is None:
-                        # The transaction ended without a Connection-level
-                        # COMMIT/ROLLBACK event (raw SQL): fall back to the
-                        # visibility recount (best effort under RLS).
+                        # First violation: no Connection-level event fired for
+                        # it (the transaction ended by raw SQL, not via
+                        # session.commit/rollback), so the primary signal is
+                        # unavailable; fall back to the visibility recount
+                        # (best effort under RLS).
+                        # Second and later violations in the same batch:
+                        # ``ended`` was cleared on entry, no new event fired
+                        # for this violation either, and ``get_transaction()``
+                        # is still None because the FIRST violator already
+                        # ended the transaction. The same recount fallback
+                        # applies, and it re-checks every id still pending.
                         undone_ids = await self._undone_replays(pending_ids)
                         for undone in undone_ids:
                             replayed -= 1
