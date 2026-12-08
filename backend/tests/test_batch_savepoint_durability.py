@@ -19,8 +19,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from uuid import UUID
 
@@ -1285,6 +1286,143 @@ async def test_dlq_replay_two_commit_violations_both_handled(db_engine):
             assert resolved[ids[1]] is None  # resolution matched 0 rows
             assert resolved[ids[2]] is None  # violator 2
             assert resolved[ids[3]] is None  # resolution matched 0 rows
+        finally:
+            await _cleanup_tenant(
+                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            )
+
+
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU2 LOW-7: the retry-count bump must land under RLS, not vanish
+# ---------------------------------------------------------------------------
+
+
+class _WarningCapture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextlib.contextmanager
+def _capture_warning() -> Iterator[list[logging.LogRecord]]:
+    handler = _WarningCapture()
+    target = logging.getLogger("contact_ops.agents.dlq")
+    target.addHandler(handler)
+    old_level = target.level
+    target.setLevel(logging.WARNING)
+    try:
+        yield handler.records
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(old_level)
+
+
+async def test_dlq_retry_bump_lands_under_app_role_rls(db_engine):
+    """The violator's _bump_retry_count runs after its replay_fn COMMIT
+    dropped the transaction-local tenant GUC, so under RLS the first UPDATE
+    matches 0 rows. The bump must re-bind the GUC for the row's own tenant
+    and retry once, so the retry count lands instead of being lost silently.
+    """
+    from sqlalchemy import event as sa_event
+
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "bumprls")
+        try:
+            async with engine.begin() as conn:
+                aid = (
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO action_event (
+                                event_type, tenant_id, aggregate_type, aggregate_id,
+                                payload, actor, actor_type, evidence, status,
+                                content_hash, idempotency_key, reversibility_class
+                            ) VALUES (
+                                'test.co_txn5_durable', :t, 'person'::entity_kind,
+                                gen_random_uuid(), '{}'::jsonb,
+                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                                '{}'::jsonb, 'proposed'::event_status,
+                                E'\\\\xdeadbeef', :key, 'reversible'
+                            ) RETURNING event_id
+                            """
+                        ),
+                        {"t": tid, "key": f"co-txn5-durable-bump-{tid}"},
+                    )
+                ).scalar_one()
+            async with AsyncSession(engine) as seed:
+                dlq = DeadLetterQueue(db=seed)
+                ids = [
+                    await dlq.park(
+                        original_action_event_id=uuid.UUID(str(aid)),
+                        agent_slug=f"co-txn5-bump-{i}",
+                        tenant_id=tid,
+                        error=RuntimeError("parked"),
+                        retry_count=0,
+                        payload={"i": i},
+                    )
+                    for i in range(2)
+                ]
+                await seed.commit()
+
+            # A session whose every connection runs AS the app role, like a
+            # direct login: SET ROLE (not SET LOCAL ROLE) survives the
+            # callback's COMMIT, so only the transaction-local GUC is lost.
+            app_engine = create_async_engine(db_engine.url, poolclass=NullPool)
+
+            @sa_event.listens_for(app_engine.sync_engine, "connect")
+            def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
+                cur = dbapi_conn.cursor()
+                cur.execute("SET ROLE contact_ops_app")
+                cur.close()
+
+            try:
+                async with AsyncSession(app_engine) as session:
+                    await session.execute(
+                        text("SELECT set_config('app.tenant_id', :t, true)"),
+                        {"t": str(tid)},
+                    )
+
+                    async def replay_fn(entry: Any) -> None:
+                        if entry.id == ids[0]:
+                            # Fail AND drop the GUC: the commit ends the
+                            # transaction, so the bump runs without the
+                            # tenant GUC bound (RLS hides the row).
+                            raise RuntimeError("still bad")
+
+                    with _capture_warning() as warnings:
+                        result = await DeadLetterQueue(db=session).replay(
+                            dlq_ids=ids, replay_fn=replay_fn
+                        )
+                    await session.commit()
+            finally:
+                await app_engine.dispose()
+
+            assert result.replayed == 1
+            assert result.still_failing == 1
+            # The bump must NOT have been lost silently: no no-match warning.
+            assert not any(
+                "dlq_retry_bump_no_match" in r.message for r in warnings
+            )
+
+            async with engine.connect() as fresh:
+                counts = {
+                    r["id"]: (r["retry_count"], r["resolved_at"])
+                    for r in (
+                        await fresh.execute(
+                            text(
+                                "SELECT id, retry_count, resolved_at "
+                                "FROM agent_action_dlq WHERE tenant_id = :t"
+                            ),
+                            {"t": tid},
+                        )
+                    ).mappings()
+                }
+            # The bump landed (retry_count 0 -> 1) despite the missing GUC.
+            assert counts[ids[0]] == (1, None)
+            assert counts[ids[1]][1] is not None
         finally:
             await _cleanup_tenant(
                 engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"

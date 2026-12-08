@@ -442,7 +442,40 @@ class DeadLetterQueue:
         entry_id: UUID,
         error: BaseException,
     ) -> None:
-        await self.db.execute(
+        rowcount = await self._bump_retry_count_once(
+            entry_id=entry_id, error=error
+        )
+        if rowcount != 1:
+            # The UPDATE matched no row: the session's tenant GUC is gone
+            # (e.g. a violating callback's COMMIT dropped the
+            # transaction-local setting) and RLS now hides the row. Re-bind
+            # the GUC for the row's own tenant and retry once; the entry
+            # carries its tenant_id from _fetch_by_ids.
+            tenant_id = await self._fetch_tenant_id(entry_id)
+            if tenant_id is not None:
+                await self.db.execute(
+                    text("SELECT set_config('app.tenant_id', :t, true)"),
+                    {"t": str(tenant_id)},
+                )
+                rowcount = await self._bump_retry_count_once(
+                    entry_id=entry_id, error=error
+                )
+        if rowcount != 1:
+            # Still no match: the row is not visible to this role at all
+            # (RLS-bound session, wrong tenant, or the row is gone). Log the
+            # id only, never the row's payload; the entry stays pending and
+            # the next drain retries it.
+            logger.warning(
+                "dlq_retry_bump_no_match entry_id=%s", str(entry_id)
+            )
+
+    async def _bump_retry_count_once(
+        self,
+        *,
+        entry_id: UUID,
+        error: BaseException,
+    ) -> int:
+        result = await self.db.execute(
             text(
                 """
                 UPDATE agent_action_dlq
@@ -454,3 +487,30 @@ class DeadLetterQueue:
             ),
             {"id": str(entry_id), "error": str(error)[:8192]},
         )
+        # An UPDATE statement yields a CursorResult; rowcount is the number
+        # of rows the policy-visible UPDATE actually matched.
+        return int(cast("CursorResult[Any]", result).rowcount or 0)
+
+    async def _fetch_tenant_id(self, entry_id: UUID) -> UUID | None:
+        """The row's tenant_id, or None if the row is not visible to this role.
+
+        Read without a tenant GUC bound so the lookup is not itself RLS-gated
+        by a stale or missing GUC; returns None on any read failure.
+        """
+        try:
+            result = await self.db.execute(
+                text(
+                    "SELECT tenant_id FROM agent_action_dlq "
+                    "WHERE id = CAST(:id AS uuid)"
+                ),
+                {"id": str(entry_id)},
+            )
+            value = result.scalar_one_or_none()
+        except Exception:
+            return None
+        if value is None:
+            return None
+        try:
+            return UUID(str(value))
+        except (ValueError, TypeError):
+            return None
