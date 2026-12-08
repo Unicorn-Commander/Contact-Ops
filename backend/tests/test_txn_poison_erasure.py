@@ -18,11 +18,24 @@ from contact_ops.services import compliance_erasure
 from tests.test_compliance_e2e import _seed_ledger_event
 from tests.txn_poison_helpers import committed_db as _committed_db
 from tests.txn_poison_helpers import committed_db_template as _committed_db_template
-from tests.txn_poison_helpers import context, fail_sql, read_scalar, seed_person, seed_tenant
+from tests.txn_poison_helpers import (
+    FakeExternalStores,
+    context,
+    fail_sql,
+    read_scalar,
+    seed_person,
+    seed_tenant,
+)
 
 committed_db = _committed_db
 committed_db_template = _committed_db_template
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def external_stores(monkeypatch: pytest.MonkeyPatch) -> FakeExternalStores:
+    """Every test here runs the external purge against in-memory stores."""
+    return FakeExternalStores().install(monkeypatch)
 
 
 async def seed_people(db, monkeypatch):
@@ -214,7 +227,17 @@ async def _receipt_event(db, tid, pid, store: str | None = None) -> dict[str, An
 
 
 async def _receipt_all_ok(db, tid, pid) -> bool:
-    return await _receipt_event(db, tid, pid)["qdrant"]["status"] == "ok"
+    """The receipt's own all_ok flag (not one store's status)."""
+    return bool(
+        await read_scalar(
+            db,
+            "SELECT (payload->'after'->>'all_ok')::boolean FROM action_event "
+            "WHERE tenant_id=:t AND aggregate_id=:p "
+            "AND event_type='person.erase.external'",
+            t=tid,
+            p=str(pid),
+        )
+    )
 
 
 def _external_clean(external: dict[str, Any]) -> bool:
@@ -360,7 +383,7 @@ async def test_one_store_failure_is_isolated_and_durable(
 
 
 async def test_success_writes_one_ok_receipt_per_person(
-    committed_db, monkeypatch: pytest.MonkeyPatch
+    committed_db, monkeypatch: pytest.MonkeyPatch, external_stores: FakeExternalStores
 ) -> None:
     """(c) Success: each store purges exactly once per person and one
     person.erase.external ok event lands per person.
@@ -407,3 +430,6 @@ async def test_success_writes_one_ok_receipt_per_person(
     )
     assert receipt_count == 2
     assert await _receipt_all_ok(db, tid, p1)
+    # The in-memory stores saw exactly one purge per person (no network).
+    assert sorted(external_stores.qdrant_deleted) == sorted([str(p1), str(p2)])
+    assert sorted(external_stores.falkor_deleted) == sorted([str(p1), str(p2)])

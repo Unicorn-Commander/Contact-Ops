@@ -164,3 +164,59 @@ def fail_sql(engine, needle, *, occurrence=1):
 async def read_scalar(db, sql, **params):
     async with db.bind.connect() as other:
         return await other.scalar(text(sql), params)
+
+
+class FakeExternalStores:
+    """In-memory Qdrant / Garage / FalkorDB doubles for the erasure purge.
+
+    The real ``_purge_external_best_effort`` lazy-imports these three backends.
+    Without doubles a test reaches for the configured hosts (``unicorn-falkordb``
+    and friends): no network in tests, and an unresolvable host turns every
+    purge into ``external_purge_failed``, which is what made CI red.
+    """
+
+    def __init__(self) -> None:
+        self.qdrant_deleted: list[str] = []
+        self.garage_deleted: list[tuple[str, str]] = []
+        self.falkor_deleted: list[str] = []
+        self.objects: dict[str, list[str]] = {}
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> "FakeExternalStores":
+        from contact_ops.agents.graph_sync import falkordb_client
+        from contact_ops.services import qdrant_voice, storage
+
+        stores = self
+
+        class _Voice:
+            async def delete_by_person_id(self, *, person_id):
+                stores.qdrant_deleted.append(str(person_id))
+                return 0
+
+        class _Storage:
+            def photo_bucket(self, slug):
+                return f"contact-ops-photos-{slug}"
+
+            def voice_bucket(self, slug):
+                return f"contact-ops-voice-samples-{slug}"
+
+            async def list_keys(self, *, bucket, prefix):
+                return [k for k in stores.objects.get(bucket, []) if k.startswith(prefix)]
+
+            async def delete(self, *, bucket, key):
+                stores.objects.get(bucket, []).remove(key)
+                stores.garage_deleted.append((bucket, key))
+
+        class _Falkor:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def query(self, graph, cypher, params):
+                stores.falkor_deleted.append(str(params["pid"]))
+
+            async def close(self):
+                return None
+
+        monkeypatch.setattr(qdrant_voice, "get_voice_service", lambda: _Voice())
+        monkeypatch.setattr(storage, "get_storage_service", lambda: _Storage())
+        monkeypatch.setattr(falkordb_client, "FalkorDBGraphClient", _Falkor)
+        return self
