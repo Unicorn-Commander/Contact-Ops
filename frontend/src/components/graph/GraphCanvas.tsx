@@ -196,6 +196,7 @@ export function GraphCanvas({
   const [FG3D, setFG3D] = useState<any>(null);
   const [threeModule, setThreeModule] = useState<typeof import("three") | null>(null);
   useEffect(() => {
+    if (effectiveMode !== "3d") return;
     let alive = true;
     // 3d-force-graph will use window.THREE when it exists. Loading the same
     // module instance first keeps custom node geometry compatible with the
@@ -213,7 +214,7 @@ export function GraphCanvas({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [effectiveMode]);
 
   useEffect(() => {
     if (!wrapElement) return;
