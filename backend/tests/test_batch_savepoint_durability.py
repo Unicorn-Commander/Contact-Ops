@@ -1276,6 +1276,54 @@ async def test_dlq_replay_raw_commit_keeps_earlier_item_and_stops(db_engine):
             await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
+async def test_dlq_replay_raw_commit_under_app_role_reports_outcome_unknown(
+    db_engine,
+):
+    """R2-2: app role + tenant GUC, [good, violator(raw COMMIT), good]. The
+    raw COMMIT made item 1 durable, but the recount cannot see it (the GUC is
+    gone under FORCE RLS), so it must NOT be reported "undone by session
+    rollback"; it is reported "outcome unknown (raw-SQL transaction end)"
+    and is not counted replayed."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqrawapp")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "rawapp", 3)
+            app_engine = _make_app_role_engine(db_engine)
+            called: list[UUID] = []
+            try:
+                async with AsyncSession(app_engine) as session:
+                    await session.execute(
+                        text("SELECT set_config('app.tenant_id', :t, true)"),
+                        {"t": str(tid)},
+                    )
+
+                    async def replay_fn(entry: Any) -> None:
+                        called.append(entry.id)
+                        if entry.id == ids[1]:
+                            await session.execute(text("COMMIT"))
+
+                    result = await DeadLetterQueue(db=session).replay(
+                        dlq_ids=ids, replay_fn=replay_fn
+                    )
+                    await session.commit()
+            finally:
+                await app_engine.dispose()
+
+            assert called == [ids[0], ids[1]]
+            assert (result.replayed, result.still_failing) == (0, 3)
+            assert not any("undone" in e for e in result.errors)
+            assert any(
+                str(ids[0]) in e
+                and "outcome unknown (raw-SQL transaction end)" in e
+                for e in result.errors
+            )
+            state = await _dlq_state(engine, tid)
+            assert state[ids[0]][1] is True  # durable, as the report says
+            assert state[ids[1]][1] is False and state[ids[2]][1] is False
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
 async def test_dlq_replay_caller_rollback_after_raw_violation(db_engine):
     """P2 (MED-D): [violator(raw COMMIT), good, good] and then the CALLER
     rolls back. After a raw violation no write may escape the caller's

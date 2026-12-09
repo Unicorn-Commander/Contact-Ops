@@ -234,8 +234,9 @@ class DeadLetterQueue:
         or ROLLED BACK (they were undone) is told apart by Connection-level
         ``commit``/``rollback`` events on this session's own connection,
         which fire only for real transaction ends, never for the per-item
-        SAVEPOINTs. Raw SQL fires no event; there the visibility recount is
-        a best-effort fallback (a no-op under RLS once the GUC is gone). A
+        SAVEPOINTs. Raw SQL fires no event; there a GUC-less session uses a
+        visibility recount, and an RLS-bound session (tenant GUC set) reports
+        the earlier items "outcome unknown (raw-SQL transaction end)". A
         resolution UPDATE that matches 0 rows is counted as still failing,
         never as replayed. Items are processed in ``dlq_ids`` order.
         """
@@ -359,17 +360,26 @@ class DeadLetterQueue:
                     )
                     if raw_violation:
                         # The callback ended the session's transaction via raw
-                        # SQL (no Connection event fired). The visibility
-                        # recount is the fallback for undoing earlier items'
-                        # resolutions (best-effort; a no-op under RLS once the
-                        # tenant GUC is gone).
-                        undone_ids = await self._undone_replays(pending_ids)
+                        # SQL (no Connection event fired), so whether earlier
+                        # items' resolutions survived is not known from
+                        # events. Without a tenant GUC (batch_tenant None) the
+                        # visibility recount is a reliable read of them. Under
+                        # an RLS-bound session the GUC is gone after the
+                        # transaction end, the recount would see 0 rows and
+                        # report durable work as undone, so those items are
+                        # reported "outcome unknown" instead.
+                        if batch_tenant is None:
+                            undone_ids = await self._undone_replays(pending_ids)
+                            undone_note = "replay undone by session rollback"
+                        else:
+                            undone_ids = list(pending_ids)
+                            undone_note = (
+                                "replay outcome unknown (raw-SQL transaction end)"
+                            )
                         for undone in undone_ids:
                             replayed -= 1
                             still_failing += 1
-                            errors.append(
-                                f"{undone}: replay undone by session rollback"
-                            )
+                            errors.append(f"{undone}: {undone_note}")
                         pending_ids = [i for i in pending_ids if i not in undone_ids]
                     if raw_violation or event_violation or savepoint_violation:
                         still_failing += 1
@@ -465,9 +475,10 @@ class DeadLetterQueue:
         SQL): if it rolled back, the earlier ``_mark_resolved`` writes are
         gone and those items never really replayed. A read failure keeps the
         counts as-is (conservative: never under-report a violation we cannot
-        confirm). Under an RLS-bound session this is only best effort (the
-        lost tenant GUC hides rows either way); the Connection events are
-        the primary, posture-independent signal.
+        confirm). Only valid for a session WITHOUT a tenant GUC: under an
+        RLS-bound session the GUC is gone after the transaction end, so this
+        read sees 0 rows and would report durable work as undone; ``replay``
+        does not call it there and reports "outcome unknown" instead.
         """
         if not replayed_ids:
             return []
