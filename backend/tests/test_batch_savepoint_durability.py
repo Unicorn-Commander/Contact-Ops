@@ -1254,12 +1254,17 @@ async def test_dlq_replay_raw_commit_keeps_earlier_item_and_stops(db_engine):
                     if entry.id == ids[1]:
                         await session.execute(text("COMMIT"))
 
-                result = await DeadLetterQueue(db=session).replay(
-                    dlq_ids=ids, replay_fn=replay_fn
-                )
+                with _capture_warning() as warnings:
+                    result = await DeadLetterQueue(db=session).replay(
+                        dlq_ids=ids, replay_fn=replay_fn
+                    )
                 await session.commit()
 
             assert called == [ids[0], ids[1]]
+            # R2-5: the `continue` after a raw violation pins "no further
+            # write": the retry bump is not even attempted (an attempt would
+            # fail on SAVEPOINT with 25P01 and log dlq_retry_bump_failed).
+            assert not any("dlq_retry_bump" in r.getMessage() for r in warnings)
             assert (result.replayed, result.still_failing) == (1, 2)
             assert not any("undone" in e for e in result.errors)
             assert any(
