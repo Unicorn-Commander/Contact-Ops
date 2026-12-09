@@ -85,10 +85,13 @@ jobs:
       # inside an nginx image when the runner has Docker, otherwise falls back
       # to the zero-dep config checks.
       - run: bash scripts/check-nginx-api-proxy.sh
-      # Guard: nginx owns the public X-Frame-Options (DENY) /
-      # X-Content-Type-Options values and hides the backend's upstream copies
+      # Guard: nginx owns the public X-Frame-Options (SAMEORIGIN) /
+      # X-Content-Type-Options / Content-Security-Policy (frame-ancestors
+      # 'self') values and hides the backend's upstream copies
       # (proxy_hide_header), so no route emits the pair twice; the obsolete
-      # X-XSS-Protection is gone. Zero-dep grep checks; runs `nginx -t` inside
-      # an nginx image when the runner has Docker, else falls back to the
-      # zero-dep checks.
+      # X-XSS-Protection is gone. Per-location check: a location that defines
+      # its own add_header drops the server-level ones (nginx inheritance),
+      # so it must re-carry the full triple. Zero-dep grep checks; runs
+      # `nginx -t` inside an nginx image when the runner has Docker, else
+      # falls back to the zero-dep checks.
       - run: bash scripts/check-nginx-security-headers.sh
