@@ -221,12 +221,12 @@ async def test_dlq_replay_failed_bookkeeping_does_not_poison_later_rows(db_engin
                 real_bump = dlq._bump_retry_count
 
                 async def flaky_bump(
-                    *, entry_id: UUID, error: BaseException, batch_tenant: str
+                    *, entry_id: UUID, error: BaseException, rebind_tenant: str
                 ) -> None:
                     if entry_id == ids[0]:
                         await session.execute(SQL_ERROR)
                     await real_bump(
-                        entry_id=entry_id, error=error, batch_tenant=batch_tenant
+                        entry_id=entry_id, error=error, rebind_tenant=rebind_tenant
                     )
 
                 dlq._bump_retry_count = flaky_bump  # type: ignore[method-assign]
@@ -823,66 +823,6 @@ async def test_drain_edge_events_tenant_lookup_error_does_not_poison_batch(
 # ---------------------------------------------------------------------------
 
 
-async def test_dlq_replay_fn_that_commits_is_reported_not_silent(db_engine):
-    async with _own_engine(db_engine) as engine:
-        tid = await _seed_tenant(engine, "dlqc")
-        try:
-            async with engine.begin() as conn:
-                aid = (
-                    await conn.execute(
-                        text(
-                            """
-                            INSERT INTO action_event (
-                                event_type, tenant_id, aggregate_type, aggregate_id,
-                                payload, actor, actor_type, evidence, status,
-                                content_hash, idempotency_key, reversibility_class
-                            ) VALUES (
-                                'test.co_txn5_durable', :t, 'person'::entity_kind,
-                                gen_random_uuid(), '{}'::jsonb,
-                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
-                                '{}'::jsonb, 'proposed'::event_status,
-                                E'\\\\xdeadbeef', :key, 'reversible'
-                            ) RETURNING event_id
-                            """
-                        ),
-                        {"t": tid, "key": f"co-txn5-durable-c-{tid}"},
-                    )
-                ).scalar_one()
-            async with AsyncSession(engine) as seed:
-                dlq = DeadLetterQueue(db=seed)
-                ids = [
-                    await dlq.park(
-                        original_action_event_id=uuid.UUID(str(aid)),
-                        agent_slug=f"co-txn5-dc-{i}",
-                        tenant_id=tid,
-                        error=RuntimeError("parked"),
-                        retry_count=0,
-                        payload={"i": i},
-                    )
-                    for i in range(3)
-                ]
-                await seed.commit()
-
-            async with AsyncSession(engine) as session:
-
-                async def replay_fn(entry: Any) -> None:
-                    if entry.id == ids[0]:
-                        await session.commit()  # the contract violation
-
-                result = await DeadLetterQueue(db=session).replay(
-                    dlq_ids=ids, replay_fn=replay_fn
-                )
-                await session.commit()
-
-            assert result.still_failing == 1
-            assert any("must not commit" in e for e in result.errors)
-            assert result.replayed == 2
-        finally:
-            await _cleanup_tenant(
-                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
-            )
-
-
 # ---------------------------------------------------------------------------
 # CO-TXN-5-FU L1: a failed DLQ promotion must not strand the row
 # ---------------------------------------------------------------------------
@@ -1095,53 +1035,141 @@ async def test_dlq_promotion_failure_is_bounded_and_alertable(
 # CO-TXN-5-FU L2: a replay_fn rollback must not leave undone items counted
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# CO-TXN-5-FU2b: stop-batch policy shared helpers
+# ---------------------------------------------------------------------------
 
-async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
-    """replay_fn rolls the session back on item 2: item 1's resolution is
-    undone with it, so it must not be counted as replayed. Item 3, replayed
-    after the rollback, still counts."""
+
+async def _seed_dlq_batch(engine: Any, tid: UUID, tag: str, n: int) -> list[UUID]:
+    """Park ``n`` DLQ rows for ``tid`` (committed) and return their ids."""
+    async with engine.begin() as conn:
+        aid = (
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO action_event (
+                        event_type, tenant_id, aggregate_type, aggregate_id,
+                        payload, actor, actor_type, evidence, status,
+                        content_hash, idempotency_key, reversibility_class
+                    ) VALUES (
+                        'test.co_txn5_durable', :t, 'person'::entity_kind,
+                        gen_random_uuid(), '{}'::jsonb,
+                        '{"sub":"test"}'::jsonb, 'agent'::actor_type,
+                        '{}'::jsonb, 'proposed'::event_status,
+                        E'\\\\xdeadbeef', :key, 'reversible'
+                    ) RETURNING event_id
+                    """
+                ),
+                {"t": tid, "key": f"co-txn5-fu2b-{tag}-{tid}"},
+            )
+        ).scalar_one()
+    async with AsyncSession(engine) as seed:
+        dlq = DeadLetterQueue(db=seed)
+        ids = [
+            await dlq.park(
+                original_action_event_id=uuid.UUID(str(aid)),
+                agent_slug=f"co-txn5-fu2b-{tag}-{i}",
+                tenant_id=tid,
+                error=RuntimeError("parked"),
+                retry_count=0,
+                payload={"i": i},
+            )
+            for i in range(n)
+        ]
+        await seed.commit()
+    return ids
+
+
+async def _dlq_state(engine: Any, tid: UUID) -> dict[UUID, tuple[int, bool]]:
+    """Fresh-connection view: id -> (retry_count, resolved)."""
+    async with engine.connect() as fresh:
+        return {
+            r["id"]: (r["retry_count"], r["resolved_at"] is not None)
+            for r in (
+                await fresh.execute(
+                    text(
+                        "SELECT id, retry_count, resolved_at "
+                        "FROM agent_action_dlq WHERE tenant_id = :t"
+                    ),
+                    {"t": tid},
+                )
+            ).mappings()
+        }
+
+
+_DLQ_CLEANUP = "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+
+
+def _make_app_role_engine(db_engine: Any) -> Any:
+    """Engine whose every connection runs AS contact_ops_app (SET ROLE, not
+    SET LOCAL ROLE), like a direct login: it survives a callback's COMMIT, so
+    only the transaction-local tenant GUC is lost."""
+    from sqlalchemy import event as sa_event
+
+    app_engine = create_async_engine(db_engine.url, poolclass=NullPool)
+
+    @sa_event.listens_for(app_engine.sync_engine, "connect")
+    def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
+        cur = dbapi_conn.cursor()
+        cur.execute("SET ROLE contact_ops_app")
+        cur.close()
+
+    return app_engine
+
+
+async def test_dlq_replay_fn_that_commits_stops_the_batch(db_engine):
+    """[violator, good, good]: the violator's session.commit() ends the
+    batch. Both good items get the SAME outcome: reported still failing, their
+    replay_fn never called, nothing resolved. (MED-B/MED-D policy.)"""
     async with _own_engine(db_engine) as engine:
-        tid = await _seed_tenant(engine, "dlqrb")
+        tid = await _seed_tenant(engine, "dlqc")
         try:
-            async with engine.begin() as conn:
-                aid = (
-                    await conn.execute(
-                        text(
-                            """
-                            INSERT INTO action_event (
-                                event_type, tenant_id, aggregate_type, aggregate_id,
-                                payload, actor, actor_type, evidence, status,
-                                content_hash, idempotency_key, reversibility_class
-                            ) VALUES (
-                                'test.co_txn5_durable', :t, 'person'::entity_kind,
-                                gen_random_uuid(), '{}'::jsonb,
-                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
-                                '{}'::jsonb, 'proposed'::event_status,
-                                E'\\\\xdeadbeef', :key, 'reversible'
-                            ) RETURNING event_id
-                            """
-                        ),
-                        {"t": tid, "key": f"co-txn5-durable-rb-{tid}"},
-                    )
-                ).scalar_one()
-            async with AsyncSession(engine) as seed:
-                dlq = DeadLetterQueue(db=seed)
-                ids = [
-                    await dlq.park(
-                        original_action_event_id=uuid.UUID(str(aid)),
-                        agent_slug=f"co-txn5-drb-{i}",
-                        tenant_id=tid,
-                        error=RuntimeError("parked"),
-                        retry_count=0,
-                        payload={"i": i},
-                    )
-                    for i in range(3)
-                ]
-                await seed.commit()
-
+            ids = await _seed_dlq_batch(engine, tid, "c", 3)
+            called: list[UUID] = []
             async with AsyncSession(engine) as session:
 
                 async def replay_fn(entry: Any) -> None:
+                    called.append(entry.id)
+                    if entry.id == ids[0]:
+                        await session.commit()  # the contract violation
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            assert called == [ids[0]]
+            assert (result.replayed, result.still_failing) == (0, 3)
+            assert any(
+                str(ids[0]) in e and "must not commit or roll back the session" in e
+                for e in result.errors
+            )
+            for good in ids[1:]:
+                assert any(
+                    str(good) in e and "not replayed" in e for e in result.errors
+                )
+            state = await _dlq_state(engine, tid)
+            assert all(not resolved for _, resolved in state.values())
+            # The violator's own retry bump landed; the stopped items got none.
+            assert state[ids[0]][0] == 1
+            assert state[ids[1]][0] == 0 and state[ids[2]][0] == 0
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
+async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
+    """[good, violator(session.rollback), good]: the rollback undoes item 1's
+    resolution, so it is not counted replayed; the batch stops, so item 3 is
+    still failing and its replay_fn is never called."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqrb")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "rb", 3)
+            called: list[UUID] = []
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    called.append(entry.id)
                     if entry.id == ids[1]:
                         await session.rollback()  # the contract violation
 
@@ -1150,146 +1178,182 @@ async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
                 )
                 await session.commit()
 
-            # Item 1 was undone by the rollback: counted as still failing,
-            # not replayed. Item 3 replayed after the rollback and survives.
-            assert result.replayed == 1
-            assert result.still_failing == 2
+            assert (result.replayed, result.still_failing) == (0, 3)
+            assert called == [ids[0], ids[1]]
+            assert (result.replayed, result.still_failing) == (0, 3)
             assert any(
-                "replay_fn must not commit or roll back the session" in e
+                str(ids[0]) in e and "undone by session rollback" in e
                 for e in result.errors
             )
-
-            async with engine.connect() as fresh:
-                resolved = {
-                    r["id"]: r["resolved_at"]
-                    for r in (
-                        await fresh.execute(
-                            text(
-                                "SELECT id, resolved_at FROM agent_action_dlq "
-                                "WHERE tenant_id = :t"
-                            ),
-                            {"t": tid},
-                        )
-                    ).mappings()
-                }
-            assert resolved[ids[0]] is None  # undone by the rollback
-            assert resolved[ids[1]] is None  # the violator
-            assert resolved[ids[2]] is not None
-        finally:
-            await _cleanup_tenant(
-                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            assert any(
+                str(ids[1]) in e and "must not commit or roll back" in e
+                for e in result.errors
             )
+            assert any(
+                str(ids[2]) in e and "not replayed" in e for e in result.errors
+            )
+            state = await _dlq_state(engine, tid)
+            assert all(not resolved for _, resolved in state.values())
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
-# ---------------------------------------------------------------------------
-# CO-TXN-5-FU2 LOW-2: two commit violations in one batch are both handled
-# ---------------------------------------------------------------------------
-
-
-async def test_dlq_replay_two_commit_violations_both_handled(db_engine):
-    """Two violating replay_fn COMMITs in the same batch must both be caught
-    and counted as still failing, with no double counting.
-
-    The callbacks end the session's transaction with raw SQL (``COMMIT``
-    through the session's own DBAPI connection): a raw-SQL commit fires NO
-    Connection-level event, so for BOTH violations the replay loop falls
-    back to the visibility recount. Each violator (items 1 and 3) has a
-    SUCCESSFUL item immediately before it (items 2 and 4) on the same
-    superuser session, so the recount has something to undo: item 2's
-    resolution (committed and still visible, superuser, no GUC) is undone
-    by item 1's raw commit plus the implicit rollback, and item 4's by
-    item 3's. Both violators are reported under the "must not commit"
-    message. All four items end up still failing exactly once and nothing
-    is counted replayed.
-    """
-
+async def test_dlq_replay_raw_rollback_recount_undoes_earlier_item(db_engine):
+    """[good, violator(raw ROLLBACK), good] (MED-A). Raw SQL fires no
+    Connection event, so the visibility recount is the ONLY thing that can
+    tell item 1's resolution was undone. Without it item 1 stays counted
+    replayed while the database says it is not."""
     async with _own_engine(db_engine) as engine:
-        tid = await _seed_tenant(engine, "dlq2v")
+        tid = await _seed_tenant(engine, "dlqrawrb")
         try:
-            async with engine.begin() as conn:
-                aid = (
-                    await conn.execute(
-                        text(
-                            """
-                            INSERT INTO action_event (
-                                event_type, tenant_id, aggregate_type, aggregate_id,
-                                payload, actor, actor_type, evidence, status,
-                                content_hash, idempotency_key, reversibility_class
-                            ) VALUES (
-                                'test.co_txn5_durable', :t, 'person'::entity_kind,
-                                gen_random_uuid(), '{}'::jsonb,
-                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
-                                '{}'::jsonb, 'proposed'::event_status,
-                                E'\\\\xdeadbeef', :key, 'reversible'
-                            ) RETURNING event_id
-                            """
-                        ),
-                        {"t": tid, "key": f"co-txn5-durable-2v-{tid}"},
-                    )
-                ).scalar_one()
-            async with AsyncSession(engine) as seed:
-                dlq = DeadLetterQueue(db=seed)
-                ids = [
-                    await dlq.park(
-                        original_action_event_id=uuid.UUID(str(aid)),
-                        agent_slug=f"co-txn5-d2v-{i}",
-                        tenant_id=tid,
-                        error=RuntimeError("parked"),
-                        retry_count=0,
-                        payload={"i": i},
-                    )
-                    for i in range(4)
-                ]
-                await seed.commit()
-
+            ids = await _seed_dlq_batch(engine, tid, "rawrb", 3)
+            called: list[UUID] = []
             async with AsyncSession(engine) as session:
-                # Raw SQL on the session's own DBAPI connection: this
-                # COMMIT ends the session's transaction without a
-                # Connection-level event (raw SQL fires none), so the
-                # replay loop's primary signal is unavailable for BOTH
-                # violations and the visibility recount is the path that
-                # runs. The session is the test superuser with no tenant
-                # GUC, so the recount's SELECT still sees the rows.
-                raw_commit = text("COMMIT")  # noqa: S608 -- constant
 
                 async def replay_fn(entry: Any) -> None:
-                    if entry.id in (ids[0], ids[2]):
-                        await session.execute(raw_commit)  # the violation
+                    called.append(entry.id)
+                    if entry.id == ids[1]:
+                        await session.execute(text("ROLLBACK"))
 
                 result = await DeadLetterQueue(db=session).replay(
                     dlq_ids=ids, replay_fn=replay_fn
                 )
                 await session.commit()
 
-            # Both violators are reported as still failing. The good items
-            # (2 and 4) are processed after their respective violators, so
-            # their resolutions are not undone: they are counted replayed.
-            assert result.replayed == 2
-            assert result.still_failing == 2
-            assert any(str(ids[0]) in e and "must not commit" in e for e in result.errors)
-            assert any(str(ids[2]) in e and "must not commit" in e for e in result.errors)
-
-            async with engine.connect() as fresh:
-                resolved = {
-                    r["id"]: r["resolved_at"]
-                    for r in (
-                        await fresh.execute(
-                            text(
-                                "SELECT id, resolved_at FROM agent_action_dlq "
-                                "WHERE tenant_id = :t"
-                            ),
-                            {"t": tid},
-                        )
-                    ).mappings()
-                }
-            assert resolved[ids[0]] is None  # violator 1
-            assert resolved[ids[1]] is not None  # good item 2 (processed after violator 1)
-            assert resolved[ids[2]] is None  # violator 2
-            assert resolved[ids[3]] is not None  # good item 4 (processed after violator 2)
-        finally:
-            await _cleanup_tenant(
-                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            assert called == [ids[0], ids[1]]
+            assert any(
+                str(ids[0]) in e and "undone by session rollback" in e
+                for e in result.errors
             )
+            assert any(
+                str(ids[1]) in e and "must not commit or roll back" in e
+                for e in result.errors
+            )
+            assert any(
+                str(ids[2]) in e and "not replayed" in e for e in result.errors
+            )
+            state = await _dlq_state(engine, tid)
+            assert all(not resolved for _, resolved in state.values())
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
+async def test_dlq_replay_raw_commit_keeps_earlier_item_and_stops(db_engine):
+    """[good, violator(raw COMMIT), good]: the raw COMMIT made item 1 durable,
+    so it stays counted. The violator and the never-called item 3 are still
+    failing."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqrawc")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "rawc", 3)
+            called: list[UUID] = []
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    called.append(entry.id)
+                    if entry.id == ids[1]:
+                        await session.execute(text("COMMIT"))
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            assert called == [ids[0], ids[1]]
+            assert (result.replayed, result.still_failing) == (1, 2)
+            assert not any("undone" in e for e in result.errors)
+            assert any(
+                str(ids[1]) in e and "must not commit or roll back" in e
+                for e in result.errors
+            )
+            assert any(
+                str(ids[2]) in e and "not replayed" in e for e in result.errors
+            )
+            state = await _dlq_state(engine, tid)
+            assert state[ids[0]][1] is True
+            assert state[ids[1]][1] is False and state[ids[2]][1] is False
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
+async def test_dlq_replay_caller_rollback_after_raw_violation(db_engine):
+    """P2 (MED-D): [violator(raw COMMIT), good, good] and then the CALLER
+    rolls back. After a raw violation no write may escape the caller's
+    transaction: nothing is resolved and no retry count moved."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqp2")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "p2", 3)
+            called: list[UUID] = []
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    called.append(entry.id)
+                    if entry.id == ids[0]:
+                        await session.execute(text("COMMIT"))
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.rollback()  # the caller's own decision
+
+            assert called == [ids[0]]
+            assert (result.replayed, result.still_failing) == (0, 3)
+            state = await _dlq_state(engine, tid)
+            assert state == dict.fromkeys(ids, (0, False))
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
+async def test_dlq_replay_processes_items_in_dlq_ids_order(db_engine):
+    """The processing order is the caller's dlq_ids order, not heap order:
+    the stop-batch policy decides which items run based on position."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqord")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "ord", 4)
+            wanted = [ids[2], ids[0], ids[3], ids[1]]
+            called: list[UUID] = []
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    called.append(entry.id)
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=wanted, replay_fn=replay_fn
+                )
+                await session.commit()
+            assert called == wanted
+            assert result.replayed == 4
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
+async def test_dlq_replay_guc_less_session_with_two_tenants(db_engine):
+    """MED-C: a GUC-less (admin, no tenant bound) session holding entries of
+    two tenants must replay all of them. The old runtime assert crashed the
+    whole call with AssertionError before any item ran."""
+    async with _own_engine(db_engine) as engine:
+        tid_a = await _seed_tenant(engine, "dlqmta")
+        tid_b = await _seed_tenant(engine, "dlqmtb")
+        try:
+            ids_a = await _seed_dlq_batch(engine, tid_a, "mta", 1)
+            ids_b = await _seed_dlq_batch(engine, tid_b, "mtb", 1)
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    return None
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=[*ids_a, *ids_b], replay_fn=replay_fn
+                )
+                await session.commit()
+            assert (result.replayed, result.still_failing) == (2, 0)
+            for tid in (tid_a, tid_b):
+                assert all(r for _, r in (await _dlq_state(engine, tid)).values())
+        finally:
+            await _cleanup_tenant(engine, tid_a, _DLQ_CLEANUP)
+            await _cleanup_tenant(engine, tid_b, _DLQ_CLEANUP)
 
 
 # ---------------------------------------------------------------------------
@@ -1328,64 +1392,16 @@ def _capture_warning() -> Iterator[list[logging.LogRecord]]:
 
 async def test_dlq_retry_bump_lands_under_app_role_rls(db_engine):
     """The violator's replay_fn COMMITs (the real contract violation) and
-    then raises: the commit ends the transaction and drops the
-    transaction-local tenant GUC, so when _bump_retry_count runs the first
-    UPDATE matches 0 rows under RLS. The bump must re-bind the batch's
-    captured tenant and retry once, so the retry count lands instead of
-    being lost silently.
-    """
-    from sqlalchemy import event as sa_event
-
+    then raises: the commit drops the transaction-local tenant GUC, so the
+    first bump UPDATE matches 0 rows under RLS. The bump must re-bind the
+    batch's captured tenant and retry once, so the retry count lands. The
+    batch then stops: item 2 is not replayed."""
     async with _own_engine(db_engine) as engine:
         tid = await _seed_tenant(engine, "bumprls")
         try:
-            async with engine.begin() as conn:
-                aid = (
-                    await conn.execute(
-                        text(
-                            """
-                            INSERT INTO action_event (
-                                event_type, tenant_id, aggregate_type, aggregate_id,
-                                payload, actor, actor_type, evidence, status,
-                                content_hash, idempotency_key, reversibility_class
-                            ) VALUES (
-                                'test.co_txn5_durable', :t, 'person'::entity_kind,
-                                gen_random_uuid(), '{}'::jsonb,
-                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
-                                '{}'::jsonb, 'proposed'::event_status,
-                                E'\\\\xdeadbeef', :key, 'reversible'
-                            ) RETURNING event_id
-                            """
-                        ),
-                        {"t": tid, "key": f"co-txn5-durable-bump-{tid}"},
-                    )
-                ).scalar_one()
-            async with AsyncSession(engine) as seed:
-                dlq = DeadLetterQueue(db=seed)
-                ids = [
-                    await dlq.park(
-                        original_action_event_id=uuid.UUID(str(aid)),
-                        agent_slug=f"co-txn5-bump-{i}",
-                        tenant_id=tid,
-                        error=RuntimeError("parked"),
-                        retry_count=0,
-                        payload={"i": i},
-                    )
-                    for i in range(2)
-                ]
-                await seed.commit()
-
-            # A session whose every connection runs AS the app role, like a
-            # direct login: SET ROLE (not SET LOCAL ROLE) survives the
-            # callback's COMMIT, so only the transaction-local GUC is lost.
-            app_engine = create_async_engine(db_engine.url, poolclass=NullPool)
-
-            @sa_event.listens_for(app_engine.sync_engine, "connect")
-            def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
-                cur = dbapi_conn.cursor()
-                cur.execute("SET ROLE contact_ops_app")
-                cur.close()
-
+            ids = await _seed_dlq_batch(engine, tid, "bump", 2)
+            app_engine = _make_app_role_engine(db_engine)
+            called: list[UUID] = []
             try:
                 async with AsyncSession(app_engine) as session:
                     await session.execute(
@@ -1394,12 +1410,8 @@ async def test_dlq_retry_bump_lands_under_app_role_rls(db_engine):
                     )
 
                     async def replay_fn(entry: Any) -> None:
+                        called.append(entry.id)
                         if entry.id == ids[0]:
-                            # COMMIT first (the real contract violation,
-                            # ending the transaction and dropping the
-                            # transaction-local tenant GUC), THEN raise:
-                            # the bump now runs without the GUC bound, so
-                            # under RLS the row is hidden from it.
                             await session.commit()
                             raise RuntimeError("still bad")
 
@@ -1411,99 +1423,28 @@ async def test_dlq_retry_bump_lands_under_app_role_rls(db_engine):
             finally:
                 await app_engine.dispose()
 
-            assert result.replayed == 1
-            assert result.still_failing == 1
-            # The bump must NOT have been lost silently: no no-match warning.
-            # r.getMessage(): record.message is the raw (unformatted) format
-            # string, which never contains the interpolated entry id.
+            assert called == [ids[0]]
+            assert (result.replayed, result.still_failing) == (0, 2)
+            # r.getMessage(): record.message is the raw format string.
             assert not any(
                 "dlq_retry_bump_no_match" in r.getMessage() for r in warnings
             )
-
-            async with engine.connect() as fresh:
-                counts = {
-                    r["id"]: (r["retry_count"], r["resolved_at"])
-                    for r in (
-                        await fresh.execute(
-                            text(
-                                "SELECT id, retry_count, resolved_at "
-                                "FROM agent_action_dlq WHERE tenant_id = :t"
-                            ),
-                            {"t": tid},
-                        )
-                    ).mappings()
-                }
-            # The bump landed (retry_count 0 -> 1) despite the missing GUC.
-            assert counts[ids[0]] == (1, None)
-            assert counts[ids[1]][1] is not None
+            state = await _dlq_state(engine, tid)
+            assert state[ids[0]] == (1, False)  # the bump landed
+            assert state[ids[1]] == (0, False)  # stopped: no write at all
         finally:
-            await _cleanup_tenant(
-                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
-            )
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
 async def test_dlq_retry_bump_rebind_does_not_outlive_the_item(db_engine):
-    """LOW-1/Flash LOW-4: the bump's GUC re-bind must be scoped to the item.
-
-    After item 1's commit-then-raise violation, the tenant GUC is gone. The
-    bump re-binds the batch's captured tenant to land, then restores the
-    prior (empty) state. A later replay_fn in the same batch (item 2, which
-    succeeds) must still see the post-violation GUC state, exactly as the
-    LOW-2 / R2 MED-2 tests expect from an unmodified session: with no GUC
-    bound, RLS hides every row, so item 2's resolution UPDATE matches 0
-    rows and item 2 ends up still failing (not replayed, not double
-    counted). If the re-bind leaked past item 1, item 2 would resolve and
-    the assertions below would fail.
-    """
-    from sqlalchemy import event as sa_event
-
+    """The bump's GUC re-bind is scoped to the bookkeeping statement: after
+    replay() returns, the session's tenant GUC is back to the post-violation
+    (empty) state, not left bound to the batch tenant."""
     async with _own_engine(db_engine) as engine:
         tid = await _seed_tenant(engine, "bumpscope")
         try:
-            async with engine.begin() as conn:
-                aid = (
-                    await conn.execute(
-                        text(
-                            """
-                            INSERT INTO action_event (
-                                event_type, tenant_id, aggregate_type, aggregate_id,
-                                payload, actor, actor_type, evidence, status,
-                                content_hash, idempotency_key, reversibility_class
-                            ) VALUES (
-                                'test.co_txn5_durable', :t, 'person'::entity_kind,
-                                gen_random_uuid(), '{}'::jsonb,
-                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
-                                '{}'::jsonb, 'proposed'::event_status,
-                                E'\\\\xdeadbeef', :key, 'reversible'
-                            ) RETURNING event_id
-                            """
-                        ),
-                        {"t": tid, "key": f"co-txn5-durable-bs-{tid}"},
-                    )
-                ).scalar_one()
-            async with AsyncSession(engine) as seed:
-                dlq = DeadLetterQueue(db=seed)
-                ids = [
-                    await dlq.park(
-                        original_action_event_id=uuid.UUID(str(aid)),
-                        agent_slug=f"co-txn5-bs-{i}",
-                        tenant_id=tid,
-                        error=RuntimeError("parked"),
-                        retry_count=0,
-                        payload={"i": i},
-                    )
-                    for i in range(2)
-                ]
-                await seed.commit()
-
-            app_engine = create_async_engine(db_engine.url, poolclass=NullPool)
-
-            @sa_event.listens_for(app_engine.sync_engine, "connect")
-            def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
-                cur = dbapi_conn.cursor()
-                cur.execute("SET ROLE contact_ops_app")
-                cur.close()
-
+            ids = await _seed_dlq_batch(engine, tid, "bs", 2)
+            app_engine = _make_app_role_engine(db_engine)
             try:
                 async with AsyncSession(app_engine) as session:
                     await session.execute(
@@ -1513,138 +1454,57 @@ async def test_dlq_retry_bump_rebind_does_not_outlive_the_item(db_engine):
                     gucs_seen: list[str | None] = []
 
                     async def replay_fn(entry: Any) -> None:
-                        # Read the GUC as a plain SELECT on the session's own
-                        # live connection (the same way the test's final
-                        # fresh-connection checks read state), not through a
-                        # session API that may not surface the transaction's
-                        # live state: a connection that committed or closed
-                        # under a session call fails with no rows at all.
                         conn = await session.connection()
                         gucs_seen.append(
                             (
                                 await conn.execute(
-                                    text(
-                                        "SELECT current_setting('app.tenant_id', true)"
-                                    )
+                                    text("SELECT current_setting('app.tenant_id', true)")
                                 )
                             ).scalar_one()
                         )
                         if entry.id == ids[0]:
-                            # Commit first (dropping the transaction-local
-                            # GUC), then raise: the bump below must re-bind
-                            # the batch's tenant only for itself.
                             await session.commit()
                             raise RuntimeError("still bad")
 
                     result = await DeadLetterQueue(db=session).replay(
                         dlq_ids=ids, replay_fn=replay_fn
                     )
+                    guc_after = (
+                        await session.execute(
+                            text("SELECT current_setting('app.tenant_id', true)")
+                        )
+                    ).scalar_one()
                     await session.commit()
             finally:
                 await app_engine.dispose()
 
-            # Item 1: GUC bound (pre-violation), then the commit dropped it
-            # (restored to the default empty string, which current_setting
-            # reports as '' not None).
-            assert gucs_seen == [str(tid), ""]
-            # Item 2's resolution sees the re-bound GUC (scoped to item 2's
-            # own savepoint), so it succeeds and is counted replayed.
-            assert result.replayed == 1
-            assert result.still_failing == 1
-
-            async with engine.connect() as fresh:
-                counts = {
-                    r["id"]: (r["retry_count"], r["resolved_at"])
-                    for r in (
-                        await fresh.execute(
-                            text(
-                                "SELECT id, retry_count, resolved_at "
-                                "FROM agent_action_dlq WHERE tenant_id = :t"
-                            ),
-                            {"t": tid},
-                        )
-                    ).mappings()
-                }
-            # Item 1's bump still landed (re-bound, then restored). Item 2
-            # was replayed (resolved).
-            assert counts[ids[0]] == (1, None)
-            assert counts[ids[1]][1] is not None
+            assert gucs_seen == [str(tid)]  # item 2's replay_fn never ran
+            assert (result.replayed, result.still_failing) == (0, 2)
+            # The re-bind was restored: the session is not left bound.
+            assert guc_after == ""
+            state = await _dlq_state(engine, tid)
+            assert state[ids[0]] == (1, False)
+            assert state[ids[1]] == (0, False)
         finally:
-            await _cleanup_tenant(
-                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
-            )
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
 # ---------------------------------------------------------------------------
-# CO-TXN-5-FU R2 MED-2: replay recount under the production RLS posture
+# CO-TXN-5-FU R2 MED-2: replay accounting under the production RLS posture
 # ---------------------------------------------------------------------------
 
 
 async def test_dlq_replay_recount_is_correct_under_app_role_rls_posture(db_engine):
-    """The replay accounting must match what COMMITTED under the production
-    posture: a session running AS contact_ops_app (SET ROLE at connect,
-    session-level, so the role survives a COMMIT exactly like a direct login)
-    with the transaction-local app.tenant_id GUC.
-
-    A replay_fn that COMMITs on item 2 drops the GUC; from then on RLS hides
-    this tenant's rows from the session. Item 1's resolution was committed
-    (counts as replayed); item 3's resolution UPDATE matches 0 rows (counts
-    as still failing). The old visibility-based recount reported the inverse:
-    item 1 "undone by session rollback" (it was committed) and item 3 counted
-    as replayed (its UPDATE matched nothing).
-    """
-    from sqlalchemy import event as sa_event
-
+    """Under the production posture (app role + transaction-local GUC) a
+    violator's COMMIT drops the GUC. [good, violator, good]: item 1's
+    resolution was COMMITTED (counts as replayed, never "undone"); the
+    violator and the never-called item 3 are still failing."""
     async with _own_engine(db_engine) as engine:
         tid = await _seed_tenant(engine, "rlsreplay")
         try:
-            async with engine.begin() as conn:
-                aid = (
-                    await conn.execute(
-                        text(
-                            """
-                            INSERT INTO action_event (
-                                event_type, tenant_id, aggregate_type, aggregate_id,
-                                payload, actor, actor_type, evidence, status,
-                                content_hash, idempotency_key, reversibility_class
-                            ) VALUES (
-                                'test.co_txn5_durable', :t, 'person'::entity_kind,
-                                gen_random_uuid(), '{}'::jsonb,
-                                '{"sub":"test"}'::jsonb, 'agent'::actor_type,
-                                '{}'::jsonb, 'proposed'::event_status,
-                                E'\\\\xdeadbeef', :key, 'reversible'
-                            ) RETURNING event_id
-                            """
-                        ),
-                        {"t": tid, "key": f"co-txn5-durable-rls-{tid}"},
-                    )
-                ).scalar_one()
-            async with AsyncSession(engine) as seed:
-                dlq = DeadLetterQueue(db=seed)
-                ids = [
-                    await dlq.park(
-                        original_action_event_id=uuid.UUID(str(aid)),
-                        agent_slug=f"co-txn5-drls-{i}",
-                        tenant_id=tid,
-                        error=RuntimeError("parked"),
-                        retry_count=0,
-                        payload={"i": i},
-                    )
-                    for i in range(3)
-                ]
-                await seed.commit()
-
-            # A session whose every connection runs AS the app role, like a
-            # direct login: SET ROLE (not SET LOCAL ROLE) survives the
-            # callback's COMMIT, so only the transaction-local GUC is lost.
-            app_engine = create_async_engine(db_engine.url, poolclass=NullPool)
-
-            @sa_event.listens_for(app_engine.sync_engine, "connect")
-            def _as_app_role(dbapi_conn: Any, _record: Any) -> None:
-                cur = dbapi_conn.cursor()
-                cur.execute("SET ROLE contact_ops_app")
-                cur.close()
-
+            ids = await _seed_dlq_batch(engine, tid, "rls", 3)
+            app_engine = _make_app_role_engine(db_engine)
+            called: list[UUID] = []
             try:
                 async with AsyncSession(app_engine) as session:
                     await session.execute(
@@ -1653,6 +1513,7 @@ async def test_dlq_replay_recount_is_correct_under_app_role_rls_posture(db_engin
                     )
 
                     async def replay_fn(entry: Any) -> None:
+                        called.append(entry.id)
                         if entry.id == ids[1]:
                             await session.commit()  # the contract violation
 
@@ -1663,33 +1524,18 @@ async def test_dlq_replay_recount_is_correct_under_app_role_rls_posture(db_engin
             finally:
                 await app_engine.dispose()
 
-            assert result.replayed == 1
-            assert result.still_failing == 2
-            # Item 1 was COMMITTED, never "undone": the old code said otherwise.
+            assert called == [ids[0], ids[1]]
+            assert (result.replayed, result.still_failing) == (1, 2)
             assert not any("undone" in e for e in result.errors)
-            # Item 3's resolution matched 0 rows under RLS: it must be reported.
-            assert any(str(ids[2]) in e and "0 rows" in e for e in result.errors)
-
-            async with engine.connect() as fresh:
-                resolved = {
-                    r["id"]: r["resolved_at"]
-                    for r in (
-                        await fresh.execute(
-                            text(
-                                "SELECT id, resolved_at FROM agent_action_dlq "
-                                "WHERE tenant_id = :t"
-                            ),
-                            {"t": tid},
-                        )
-                    ).mappings()
-                }
-            assert resolved[ids[0]] is not None  # committed by the violator
-            assert resolved[ids[1]] is None  # the violator itself
-            assert resolved[ids[2]] is None  # UPDATE matched 0 rows
-        finally:
-            await _cleanup_tenant(
-                engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
+            assert any(
+                str(ids[2]) in e and "not replayed" in e for e in result.errors
             )
+            state = await _dlq_state(engine, tid)
+            assert state[ids[0]][1] is True  # committed by the violator
+            assert state[ids[1]][1] is False
+            assert state[ids[2]][1] is False
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
 # ---------------------------------------------------------------------------
