@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { getCommunityHubIds, getCommunityLayoutTargets, seedCommunityPositions } from "./communityLayout";
+import {
+  getCommunityHubIds,
+  getCommunityLayoutTargets,
+  getCommunityOrganizationHubIds,
+  seedCommunityPositions
+} from "./communityLayout";
 
 describe("community layout targets", () => {
   it("keeps five communities deterministic, inside the frame, and apart", () => {
@@ -34,5 +39,6 @@ describe("community layout targets", () => {
     expect(positions.get("a")).toBeDefined();
     expect(Math.hypot(positions.get("a")!.x - one.x, positions.get("a")!.y - one.y)).toBeLessThan(50);
     expect([...getCommunityHubIds(nodes, 1)]).toEqual(["b", "d"]);
+    expect([...getCommunityOrganizationHubIds(nodes, 1)]).toEqual(["c"]);
   });
 });

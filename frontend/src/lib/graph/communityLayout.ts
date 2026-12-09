@@ -127,6 +127,33 @@ export function getCommunityHubIds(
   return hubs;
 }
 
+/** Pick deterministic, high-degree organization anchors for the quiet overview labels. */
+export function getCommunityOrganizationHubIds(
+  nodes: readonly CommunityLayoutNode[],
+  perCommunity = 1
+): Set<string> {
+  const byCommunity = new Map<string, CommunityLayoutNode[]>();
+  for (const node of nodes) {
+    if (!node.cluster || !isOrganization(node)) continue;
+    const members = byCommunity.get(node.cluster) ?? [];
+    members.push(node);
+    byCommunity.set(node.cluster, members);
+  }
+
+  const hubs = new Set<string>();
+  for (const members of byCommunity.values()) {
+    [...members]
+      .sort(
+        (left, right) =>
+          (right.degree ?? right.val ?? 0) - (left.degree ?? left.val ?? 0) ||
+          left.id.localeCompare(right.id)
+      )
+      .slice(0, Math.max(0, perCommunity))
+      .forEach((node) => hubs.add(node.id));
+  }
+  return hubs;
+}
+
 /** d3-force-compatible x pull, kept local so the 2D and 3D engines share the
  * exact same community behavior without introducing a second force runtime. */
 export function forceX(target: (node: ForceNode) => number, strength: number): CommunityForce {

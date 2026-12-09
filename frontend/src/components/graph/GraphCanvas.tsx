@@ -6,7 +6,7 @@ import { Box, Network } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { MonoNumeric, Spinner } from "@/design-system";
 import { forceConfig } from "@/lib/graph/forceConfig";
-import { colorForNode, edgeChannel, isProposeOnlyRelationship } from "@/lib/graph/colorScheme";
+import { colorForCluster, colorForNode, edgeChannel, isProposeOnlyRelationship } from "@/lib/graph/colorScheme";
 import { avatarColor } from "@/lib/avatar";
 import { avatarNodeRadius, drawAvatarNode2d, paintAvatarPointerArea2d } from "@/lib/graph/avatarNode";
 import { hasFiniteLinkPositions } from "@/lib/graph/graphGeometry";
@@ -16,6 +16,7 @@ import {
   forceY as communityForceY,
   getCommunityHubIds,
   getCommunityLayoutTargets,
+  getCommunityOrganizationHubIds,
   seedCommunityPositions,
   type CommunityLayoutNode,
   type ForceNode
@@ -37,6 +38,16 @@ type ScreenLabel = {
   side: LabelPlacement["side"];
   highlight: boolean;
   primary: boolean;
+};
+
+type ScreenCommunityTag = {
+  id: string;
+  name: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  color: string;
 };
 
 type LayoutGraphNode = GraphNode & {
@@ -197,6 +208,25 @@ function colorWithAlpha(color: string, alpha: number) {
     return `rgba(${channels.join(", ")}, ${Math.max(0, Math.min(1, alpha))})`;
   }
   return normalized;
+}
+
+function canvasRoundRect(
+  ctx: CanvasRenderingContext2D,
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+  radius: number
+) {
+  const right = left + width;
+  const bottom = top + height;
+  ctx.beginPath();
+  ctx.moveTo(left + radius, top);
+  ctx.arcTo(right, top, right, bottom, radius);
+  ctx.arcTo(right, bottom, left, bottom, radius);
+  ctx.arcTo(left, bottom, left, top, radius);
+  ctx.arcTo(left, top, right, top, radius);
+  ctx.closePath();
 }
 
 export function GraphCanvas({
@@ -413,8 +443,16 @@ export function GraphCanvas({
   );
 
   const communityHubIds = useMemo(
-    () => getCommunityHubIds(data.nodes as CommunityLayoutNode[], 3),
+    () => getCommunityHubIds(data.nodes as CommunityLayoutNode[], 2),
     [data.nodes]
+  );
+  const communityOrganizationHubIds = useMemo(
+    () => getCommunityOrganizationHubIds(data.nodes as CommunityLayoutNode[], 1),
+    [data.nodes]
+  );
+  const restingLabelIds = useMemo(
+    () => new Set([...communityHubIds, ...communityOrganizationHubIds]),
+    [communityHubIds, communityOrganizationHubIds]
   );
 
   const configureCommunityForces = useCallback(
@@ -625,8 +663,8 @@ export function GraphCanvas({
       if (node.id === selectedNodeId) return 0;
       if (node.id === hoveredNodeId) return 1;
       if (rootPersonId && node.id === rootPersonId) return 2;
-      if (isOrganizationKind(node.kind)) return 3;
-      if (communityHubIds.has(node.id)) return 4;
+      if (communityHubIds.has(node.id)) return 3;
+      if (isOrganizationKind(node.kind)) return 4;
       if (incidentNodeIds.includes(node.id)) return 5;
       return 10;
     },
@@ -635,8 +673,8 @@ export function GraphCanvas({
 
   const labelNodes = useMemo(() => {
     if (hasInteractionFocus) return data.nodes;
-    return data.nodes.filter((node) => isOrganizationKind(node.kind) || communityHubIds.has(node.id));
-  }, [communityHubIds, data.nodes, hasInteractionFocus]);
+    return data.nodes.filter((node) => restingLabelIds.has(node.id));
+  }, [data.nodes, hasInteractionFocus, restingLabelIds]);
 
   const projectedLabels = useMemo<ScreenLabel[]>(() => {
     const instance = graphRef.current;
@@ -658,6 +696,7 @@ export function GraphCanvas({
           return null;
         }
         const organization = isOrganizationKind(node.kind);
+        const hubOffset = communityHubIds.has(node.id) ? 16 : 0;
         return {
           id: node.id,
           name: node.name,
@@ -666,7 +705,7 @@ export function GraphCanvas({
           y: projected.y,
           width: Math.min(180, (organization ? 7.2 : 5.9) * node.name.length + 18),
           height: organization ? 22 : 18,
-          radius: organization ? 10 : Math.max(7, avatarNodeRadius(node) * 0.9),
+          radius: (organization ? 10 : Math.max(7, avatarNodeRadius(node) * 0.9)) + hubOffset,
           priority: labelPriority(node),
           highlight: node.id === selectedNodeId || node.id === hoveredNodeId,
           primary: node.id === selectedNodeId
@@ -685,7 +724,7 @@ export function GraphCanvas({
       highlight: label.id === selectedNodeId || label.id === hoveredNodeId,
       primary: label.id === selectedNodeId
     }));
-  }, [engineTick, hoveredNodeId, labelNodes, labelPriority, selectedNodeId, size.height, size.width]);
+  }, [communityHubIds, engineTick, hoveredNodeId, labelNodes, labelPriority, selectedNodeId, size.height, size.width]);
 
   const highlightedNodeSet = useMemo(() => {
     const set = new Set<string>();
@@ -771,6 +810,9 @@ export function GraphCanvas({
           const layoutNode = node as LayoutGraphNode;
           if (layoutNode.x == null || layoutNode.y == null) return null;
           const organization = isOrganizationKind(node.kind);
+          const hubOffset = communityHubIds.has(node.id) && !hasInteractionFocus
+            ? 24 / Math.max(globalScale, 0.25)
+            : 0;
           const fontSize = organization ? 12 / globalScale : 10 / globalScale;
           ctx.font = `${organization ? 650 : 500} ${fontSize}px Inter, ui-sans-serif, system-ui, sans-serif`;
           return {
@@ -781,7 +823,7 @@ export function GraphCanvas({
             y: layoutNode.y,
             width: Math.min(190 / globalScale, ctx.measureText(node.name).width + 14 / globalScale),
             height: (organization ? 20 : 17) / globalScale,
-            radius: avatarNodeRadius(node),
+            radius: avatarNodeRadius(node) + hubOffset,
             priority: labelPriority(node)
           } satisfies LabelPlacementCandidate;
         })
@@ -804,8 +846,63 @@ export function GraphCanvas({
       labelPlacementCacheRef.current = { key, placements };
       return placements;
     },
-    [data.nodes, hasInteractionFocus, hoveredNodeId, labelNodes, labelPriority, selectedNodeId]
+    [communityHubIds, data.nodes, hasInteractionFocus, hoveredNodeId, labelNodes, labelPriority, selectedNodeId]
   );
+
+  const drawCommunityTags2d = useCallback((ctx: CanvasRenderingContext2D, globalScale: number) => {
+    if (globalScale < 0.42 || communityTargets.size === 0) return;
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const fontSize = Math.max(8, Math.min(10, 10 / globalScale));
+    const height = 18 / globalScale;
+    const offset = 58;
+    for (const [community, point] of communityTargets) {
+      const label = community.toUpperCase();
+      ctx.font = `650 ${fontSize}px Inter, ui-sans-serif, system-ui, sans-serif`;
+      const width = ctx.measureText(label).width + 16 / globalScale;
+      const top = point.y - offset - height / 2;
+      canvasRoundRect(ctx, point.x - width / 2, top, width, height, 5 / globalScale);
+      ctx.fillStyle = "rgba(14, 20, 29, 0.58)";
+      ctx.fill();
+      ctx.strokeStyle = colorWithAlpha(colorForCluster(community), 0.3);
+      ctx.lineWidth = 0.8 / globalScale;
+      ctx.stroke();
+      ctx.fillStyle = "rgba(214, 224, 236, 0.66)";
+      ctx.fillText(label, point.x, top + height / 2 + 0.5 / globalScale);
+    }
+    ctx.restore();
+  }, [communityTargets]);
+
+  const projectedCommunityTags = useMemo<ScreenCommunityTag[]>(() => {
+    const instance = graphRef.current;
+    if (!instance) return [];
+    void engineTick;
+    return [...communityTargets.entries()]
+      .map(([community, point]) => {
+        const projected = instance.graph2ScreenCoords(point.x, point.y - 58, 0);
+        const width = Math.min(180, community.length * 7 + 22);
+        const height = 20;
+        return {
+          id: `community-tag-${community}`,
+          name: community,
+          left: projected.x - width / 2,
+          top: projected.y - height / 2,
+          width,
+          height,
+          color: colorForCluster(community)
+        };
+      })
+      .filter(
+        (tag) =>
+          Number.isFinite(tag.left) &&
+          Number.isFinite(tag.top) &&
+          tag.left > -120 &&
+          tag.left < size.width + 120 &&
+          tag.top > -120 &&
+          tag.top < size.height + 120
+      );
+  }, [communityTargets, engineTick, size.height, size.width]);
 
   // People = circular initials pucks, orgs = rounded-square tiles, coloured by
   // the same deterministic hue as the directory cards. 2D paints into the canvas
@@ -1102,6 +1199,7 @@ export function GraphCanvas({
         cooldownTime={forceConfig.cooldownTime}
         onEngineTick={handleEngineTick}
         onEngineStop={handleEngineStop2d}
+        onRenderFramePost={drawCommunityTags2d}
         onNodeClick={handleNodeClick}
         onNodeHover={handleNodeHover}
         onBackgroundClick={handleBackgroundClick}
@@ -1165,6 +1263,22 @@ export function GraphCanvas({
         </div>
       )}
       <div className="pointer-events-none absolute inset-0">
+        {projectedCommunityTags.map((tag) => (
+          <div
+            key={tag.id}
+            className="absolute inline-flex items-center justify-center rounded-full border px-2 font-mono text-[9px] font-semibold uppercase tracking-[0.16em] text-muted-foreground/80"
+            style={{
+              left: tag.left,
+              top: tag.top,
+              width: tag.width,
+              height: tag.height,
+              borderColor: colorWithAlpha(tag.color, 0.3),
+              backgroundColor: "rgba(14, 20, 29, 0.58)"
+            }}
+          >
+            {tag.name}
+          </div>
+        ))}
         {projectedLabels.map((label) => (
           <div
             key={label.id}
