@@ -9,6 +9,7 @@ import { forceConfig } from "@/lib/graph/forceConfig";
 import { colorForNode, edgeChannel, isProposeOnlyRelationship } from "@/lib/graph/colorScheme";
 import { avatarColor } from "@/lib/avatar";
 import { avatarNodeRadius, drawAvatarNode2d, paintAvatarPointerArea2d } from "@/lib/graph/avatarNode";
+import { hasFiniteLinkPositions } from "@/lib/graph/graphGeometry";
 import {
   forceCollide as communityForceCollide,
   forceX as communityForceX,
@@ -901,6 +902,7 @@ export function GraphCanvas({
   );
   const nodeLabelAccessor = useCallback((node: GraphNode) => nodeTooltip(node), []);
   const linkColorAccessor = useCallback((link: GraphLink) => edgeColor(link), [edgeColor]);
+  const linkVisibilityAccessor = useCallback((link: GraphLink) => hasFiniteLinkPositions(link), []);
   const linkWidthAccessor = useCallback((link: GraphLink) => edgeWidth(link), [edgeWidth]);
   const linkCurvatureAccessor = useCallback((link: GraphLink) => (isProposeOnlyRelationship(link.type) ? 0.12 : 0.04), []);
   const linkArrowLengthAccessor = useCallback((link: GraphLink) => (isProposeOnlyRelationship(link.type) ? 4 : 0), []);
@@ -1082,6 +1084,7 @@ export function GraphCanvas({
         nodeCanvasObjectMode={() => "replace" as const}
         nodeCanvasObject={nodeCanvasObject}
         nodePointerAreaPaint={nodePointerAreaPaint}
+        linkVisibility={linkVisibilityAccessor}
         linkColor={linkColorAccessor}
         linkWidth={linkWidthAccessor}
         linkCurvature={linkCurvatureAccessor}
@@ -1129,6 +1132,7 @@ export function GraphCanvas({
         nodeThreeObject={threeModule ? nodeThreeObjectAccessor : undefined}
         nodeRelSize={5}
         nodeResolution={16}
+        linkVisibility={linkVisibilityAccessor}
         linkColor={linkColorAccessor}
         linkOpacity={linkOpacityAccessor}
         linkWidth={linkWidthAccessor}
