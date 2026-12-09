@@ -11,15 +11,19 @@ export type CommunityLayoutNode = {
   degree?: number;
 };
 
+export type ForceNode = CommunityLayoutNode & {
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+};
+
+export type CommunityForce = ((alpha: number) => void) & {
+  initialize?: (nodes: ForceNode[]) => void;
+};
+
 const RING_START_ANGLE = -Math.PI / 2;
 const FULL_TURN = Math.PI * 2;
-
-function uniqueCommunities(nodes: readonly CommunityLayoutNode[] | readonly string[]) {
-  const values = nodes.map((node) => (typeof node === "string" ? node : node.cluster)).filter(
-    (cluster): cluster is string => Boolean(cluster)
-  );
-  return [...new Set(values)];
-}
 
 function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
@@ -123,3 +127,63 @@ export function getCommunityHubIds(
   return hubs;
 }
 
+/** d3-force-compatible x pull, kept local so the 2D and 3D engines share the
+ * exact same community behavior without introducing a second force runtime. */
+export function forceX(target: (node: ForceNode) => number, strength: number): CommunityForce {
+  let nodes: ForceNode[] = [];
+  const force = ((alpha: number) => {
+    for (const node of nodes) {
+      const x = node.x ?? 0;
+      node.vx = (node.vx ?? 0) + (target(node) - x) * strength * alpha;
+    }
+  }) as CommunityForce;
+  force.initialize = (nextNodes) => {
+    nodes = nextNodes;
+  };
+  return force;
+}
+
+/** d3-force-compatible y pull for a community centroid. */
+export function forceY(target: (node: ForceNode) => number, strength: number): CommunityForce {
+  let nodes: ForceNode[] = [];
+  const force = ((alpha: number) => {
+    for (const node of nodes) {
+      const y = node.y ?? 0;
+      node.vy = (node.vy ?? 0) + (target(node) - y) * strength * alpha;
+    }
+  }) as CommunityForce;
+  force.initialize = (nextNodes) => {
+    nodes = nextNodes;
+  };
+  return force;
+}
+
+/** A small deterministic collision force keeps the constellation cores from
+ * turning into a second, smaller pile-up while the graph blooms. */
+export function forceCollide(radius: (node: ForceNode) => number, strength = 0.7): CommunityForce {
+  let nodes: ForceNode[] = [];
+  const force = ((alpha: number) => {
+    for (let leftIndex = 0; leftIndex < nodes.length; leftIndex += 1) {
+      const left = nodes[leftIndex];
+      for (let rightIndex = leftIndex + 1; rightIndex < nodes.length; rightIndex += 1) {
+        const right = nodes[rightIndex];
+        const dx = (right.x ?? 0) - (left.x ?? 0);
+        const dy = (right.y ?? 0) - (left.y ?? 0);
+        const distance = Math.hypot(dx, dy) || 0.001;
+        const overlap = radius(left) + radius(right) - distance;
+        if (overlap <= 0) continue;
+        const push = (overlap / distance) * strength * alpha * 0.5;
+        const pushX = dx * push;
+        const pushY = dy * push;
+        left.vx = (left.vx ?? 0) - pushX;
+        left.vy = (left.vy ?? 0) - pushY;
+        right.vx = (right.vx ?? 0) + pushX;
+        right.vy = (right.vy ?? 0) + pushY;
+      }
+    }
+  }) as CommunityForce;
+  force.initialize = (nextNodes) => {
+    nodes = nextNodes;
+  };
+  return force;
+}

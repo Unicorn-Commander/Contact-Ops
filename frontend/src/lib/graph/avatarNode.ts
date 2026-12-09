@@ -42,7 +42,7 @@ function isTopicKind(kind: string): boolean {
 }
 
 /** Node radius in graph units, derived from the node's `val` (importance). */
-function nodeRadius(node: GraphNodeLike): number {
+export function avatarNodeRadius(node: GraphNodeLike): number {
   return Math.max(3.2, Math.min(12, 2.6 + Math.sqrt(node.val ?? 4) * 1.15));
 }
 
@@ -65,6 +65,16 @@ export type AvatarDrawOptions = {
   highlighted: boolean;
   dimmed?: boolean;
   showLabel?: boolean;
+  labelPlacement?: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    side: "right" | "left" | "top" | "bottom";
+  };
+  /** Seconds-like phase used for the subtle hub breathing glow. */
+  ambientPhase?: number;
+  ambientHub?: boolean;
   /** Resolved ring colour (canvas-ready) for resting nodes. */
   ringColor: string;
   /** Resolved ring colour for the selected/hovered/incident set. */
@@ -85,14 +95,29 @@ export function drawAvatarNode2d(
   const y = node.y ?? 0;
   const org = isOrgKind(node.kind);
   const topic = isTopicKind(node.kind);
-  const r = nodeRadius(node) * (opts.highlighted ? 1.25 : 1);
+  const r = avatarNodeRadius(node) * (opts.highlighted ? 1.25 : 1);
   const fill = node.color?.startsWith("#") || node.color?.startsWith("rgb") ? node.color : avatarColor(node.name || node.id);
+  const hash = [...(node.id || node.name)].reduce((sum, character) => sum + character.charCodeAt(0), 0);
+  const pulse = opts.ambientHub && opts.ambientPhase != null
+    ? 0.5 + Math.sin(opts.ambientPhase * Math.PI * 2 + hash * 0.17) * 0.5
+    : 0;
 
   ctx.save();
   ctx.globalAlpha = opts.dimmed ? 0.13 : 1;
+  if (opts.ambientHub && !opts.dimmed) {
+    ctx.save();
+    ctx.globalAlpha = 0.06 + pulse * 0.08;
+    ctx.shadowColor = fill;
+    ctx.shadowBlur = (18 + pulse * 14) / globalScale;
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.arc(x, y, r * (1.5 + pulse * 0.16), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
   // A restrained shadow gives the otherwise flat canvas nodes a soft bloom.
   ctx.shadowColor = fill;
-  ctx.shadowBlur = (opts.highlighted ? 15 : 8) / globalScale;
+  ctx.shadowBlur = (opts.highlighted ? 15 : 7 + pulse * 5) / globalScale;
   // Puck body.
   ctx.beginPath();
   if (topic) {
@@ -123,20 +148,28 @@ export function drawAvatarNode2d(
     ctx.textBaseline = "middle";
     ctx.fillText(text, x, y + r * 0.04);
   }
-  if (opts.showLabel && globalScale > 0.55) {
-    const fontSize = Math.max(8, Math.min(12, 11 / globalScale));
-    const labelX = x + r + 7 / globalScale;
-    const labelY = y - fontSize * 0.7;
-    ctx.font = `600 ${fontSize}px Inter, ui-sans-serif, system-ui, sans-serif`;
+  if (opts.showLabel && opts.labelPlacement && globalScale > 0.45) {
+    const placement = opts.labelPlacement;
+    const labelFontSize = org ? Math.max(9, Math.min(12, 12 / globalScale)) : Math.max(8, Math.min(10.5, 10 / globalScale));
+    const labelX = placement.left;
+    const labelY = placement.top;
+    const anchorX = placement.side === "right" ? labelX : placement.side === "left" ? labelX + placement.width : x;
+    const anchorY = placement.side === "top" ? labelY + placement.height : placement.side === "bottom" ? labelY : y;
+    ctx.strokeStyle = org ? "rgba(207, 235, 255, 0.24)" : "rgba(238, 243, 250, 0.13)";
+    ctx.lineWidth = 0.8 / globalScale;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(anchorX, anchorY + (placement.side === "right" || placement.side === "left" ? placement.height / 2 - y : 0));
+    ctx.stroke();
+    ctx.font = `${org ? 650 : 500} ${labelFontSize}px Inter, ui-sans-serif, system-ui, sans-serif`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    const labelWidth = Math.min(160 / globalScale, ctx.measureText(node.name).width + 14 / globalScale);
-    ctx.fillStyle = opts.dimmed ? "rgba(14, 20, 29, 0.3)" : "rgba(14, 20, 29, 0.92)";
+    ctx.fillStyle = opts.dimmed ? "rgba(14, 20, 29, 0.32)" : org ? "rgba(14, 20, 29, 0.94)" : "rgba(14, 20, 29, 0.82)";
     ctx.beginPath();
-    roundRectPath(ctx, labelX - 5 / globalScale, labelY - fontSize, labelWidth, fontSize * 2, 4 / globalScale);
+    roundRectPath(ctx, labelX, labelY, placement.width, placement.height, 4 / globalScale);
     ctx.fill();
-    ctx.fillStyle = opts.dimmed ? "rgba(238, 243, 250, 0.35)" : "rgba(238, 243, 250, 0.94)";
-    ctx.fillText(node.name, labelX + 2 / globalScale, labelY);
+    ctx.fillStyle = opts.dimmed ? "rgba(238, 243, 250, 0.35)" : org ? "rgba(238, 243, 250, 0.96)" : "rgba(214, 224, 236, 0.82)";
+    ctx.fillText(node.name, labelX + 6 / globalScale, labelY + placement.height / 2);
   }
   ctx.restore();
 }
@@ -152,7 +185,7 @@ export function paintAvatarPointerArea2d(
 ): void {
   const x = node.x ?? 0;
   const y = node.y ?? 0;
-  const r = nodeRadius(node);
+  const r = avatarNodeRadius(node);
   ctx.beginPath();
   if (isTopicKind(node.kind)) {
     ctx.moveTo(x, y - r);

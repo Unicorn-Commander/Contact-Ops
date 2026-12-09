@@ -9,6 +9,7 @@ import {
   Link2,
   Network,
   Orbit,
+  Play,
   Search,
   Sparkles,
   UserRound,
@@ -110,6 +111,7 @@ export function GraphShowcaseRoute() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [fitNonce, setFitNonce] = useState(0);
+  const [tourNonce, setTourNonce] = useState(0);
 
   const relationshipCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -172,18 +174,18 @@ export function GraphShowcaseRoute() {
     <main className="co-graph-showcase">
       <div className="co-showcase-shell">
         <header className="co-showcase-header">
-          <div>
+          <div className="co-showcase-headline">
             <div className="co-showcase-brand">
               <span className="co-showcase-brand-mark"><Network size={15} /></span>
               CONTACT-OPS <span style={{ color: graphShowcasePalette.muted }}>/ GRAPH STUDIO</span>
             </div>
-            <div className="co-showcase-eyebrow" style={{ marginTop: 21 }}>Synthetic workspace · deterministic film corpus</div>
+            <div className="co-showcase-eyebrow">Synthetic workspace · deterministic film corpus</div>
             <h1 className="co-showcase-title">The network, <em>in motion.</em></h1>
             <p className="co-showcase-subtitle">
               A living map of fictional people, teams, and ideas. Hover to illuminate a community, select to inspect the signal, and switch lenses when the story needs another dimension.
             </p>
           </div>
-          <div className="flex w-full flex-col items-start gap-10 lg:w-auto lg:items-end">
+          <div className="co-showcase-tools">
             <span className="co-showcase-status">Offline showcase · no account required</span>
             <div className="co-showcase-search">
               <Search className="co-showcase-search-icon" size={16} aria-hidden="true" />
@@ -220,12 +222,15 @@ export function GraphShowcaseRoute() {
           <div className="co-showcase-stage">
             <div className="co-showcase-stage-header">
               <div className="co-showcase-stage-tag"><Activity size={12} color={graphShowcasePalette.green} /><strong>{filteredGraph.nodes.length}</strong> nodes / <strong>{filteredGraph.links.length}</strong> links</div>
-              <div className="co-showcase-mode-group" aria-label="Graph render mode">
-                <button type="button" className="co-showcase-mode-button" data-active={renderMode === "2d"} onClick={() => setRenderMode("2d")}><Layers3 size={12} /> 2D map</button>
-                <button type="button" className="co-showcase-mode-button" data-active={renderMode === "3d"} onClick={() => setRenderMode("3d")}><Box size={12} /> 3D orbit</button>
-                {renderMode === "3d" ? (
-                  <button type="button" className="co-showcase-icon-button" data-active={cinematic} onClick={() => setCinematic((value) => !value)} title="Toggle cinematic auto-orbit" aria-label="Toggle cinematic auto-orbit"><Orbit size={13} /></button>
-                ) : null}
+              <div className="co-showcase-stage-actions">
+                <button type="button" className="co-showcase-tour-button" onClick={() => setTourNonce((value) => value + 1)}><Play size={11} /> Tour</button>
+                <div className="co-showcase-mode-group" aria-label="Graph render mode">
+                  <button type="button" className="co-showcase-mode-button" data-active={renderMode === "2d"} onClick={() => setRenderMode("2d")}><Layers3 size={12} /> 2D map</button>
+                  <button type="button" className="co-showcase-mode-button" data-active={renderMode === "3d"} onClick={() => setRenderMode("3d")}><Box size={12} /> 3D orbit</button>
+                  {renderMode === "3d" ? (
+                    <button type="button" className="co-showcase-icon-button" data-active={cinematic} onClick={() => setCinematic((value) => !value)} title="Toggle cinematic auto-orbit" aria-label="Toggle cinematic auto-orbit"><Orbit size={13} /></button>
+                  ) : null}
+                </div>
               </div>
             </div>
 
@@ -236,6 +241,8 @@ export function GraphShowcaseRoute() {
               focusNodeId={focusNodeId}
               renderMode={renderMode}
               cinematic={cinematic}
+              tourNonce={tourNonce}
+              ambientMotion
               fitNonce={fitNonce}
               onNodeClick={focusNode}
               onBackgroundClick={() => {
