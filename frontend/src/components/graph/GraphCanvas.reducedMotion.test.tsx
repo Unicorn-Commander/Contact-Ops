@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { GraphCanvas } from "./GraphCanvas";
+import { GraphCanvas, PREFERS_REDUCED_MOTION_QUERY } from "./GraphCanvas";
 import type { EgoGraph } from "@/hooks/useEgoGraph";
 
 const mockState = vi.hoisted(() => ({
@@ -8,14 +8,21 @@ const mockState = vi.hoisted(() => ({
   props3d: null as any,
   controls3d: { autoRotate: undefined as boolean | undefined, autoRotateSpeed: 0 },
   zoomToFit2d: vi.fn(),
-  zoomToFit3d: vi.fn()
+  zoomToFit3d: vi.fn(),
+  centerAt2d: vi.fn(),
+  zoom2d: vi.fn(),
+  cameraPosition3d: vi.fn()
 }));
 
 vi.mock("react-force-graph-2d", async () => {
   const React = await import("react");
   return {
     default: React.forwardRef((props: any, ref) => {
-      React.useImperativeHandle(ref, () => ({ zoomToFit: mockState.zoomToFit2d }));
+      React.useImperativeHandle(ref, () => ({
+        zoomToFit: mockState.zoomToFit2d,
+        centerAt: mockState.centerAt2d,
+        zoom: mockState.zoom2d
+      }));
       mockState.props2d = props;
       return <div data-testid="renderer-2d" data-auto-pause-redraw={String(props.autoPauseRedraw)} />;
     })
@@ -27,6 +34,7 @@ vi.mock("react-force-graph-3d", async () => {
     default: React.forwardRef((props: any, ref) => {
       React.useImperativeHandle(ref, () => ({
         zoomToFit: mockState.zoomToFit3d,
+        cameraPosition: mockState.cameraPosition3d,
         graph2ScreenCoords: vi.fn(() => ({ x: 0, y: 0 })),
         controls: () => mockState.controls3d
       }));
@@ -74,7 +82,7 @@ function stubMatchMedia(reduceMatches: boolean) {
     registry.set(query, entry);
     return entry;
   };
-  const reducedMotion = makeMediaQuery("(prefers-reduced-motion: reduce)", reduceMatches);
+  const reducedMotion = makeMediaQuery(PREFERS_REDUCED_MOTION_QUERY, reduceMatches);
   vi.spyOn(window, "matchMedia").mockImplementation(
     (query: string) => registry.get(query)?.mql ?? makeMediaQuery(query, false).mql
   );
@@ -101,9 +109,13 @@ beforeEach(() => {
   // would otherwise carry calls from one test into the next.
   mockState.zoomToFit2d.mockClear();
   mockState.zoomToFit3d.mockClear();
+  mockState.centerAt2d.mockClear();
+  mockState.zoom2d.mockClear();
+  mockState.cameraPosition3d.mockClear();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -239,14 +251,109 @@ describe("graph camera tweens vs prefers-reduced-motion", () => {
     render(<GraphCanvas {...props} />);
     expect(mockState.zoomToFit2d).toHaveBeenCalledWith(300, 40);
   });
+
+  // A mid-session OS flip must reach the camera through the live subscription,
+  // not only the mount-time sample: mount without reduce, flip the query to
+  // matches=true, then bump fitNonce ("Recenter"); the re-fit lands at 0 ms.
+  it("re-fits with a 0 ms tween when reduce flips on live before the next fit", () => {
+    const reducedMotion = stubMatchMedia(false);
+    const view = render(<GraphCanvas {...props} />);
+    expect(mockState.zoomToFit2d).toHaveBeenCalledWith(300, 40);
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = true;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    view.rerender(<GraphCanvas {...props} fitNonce={1} />);
+    expect(mockState.zoomToFit2d).toHaveBeenCalledWith(0, 40);
+  });
+});
+
+describe("graph node focus flyover vs prefers-reduced-motion", () => {
+  // The renderer mock captures its props, so a node click is driven through
+  // the same onNodeClick prop the real force graph receives. Positions come
+  // from seedCommunityPositions, so assert finiteness rather than literals.
+  it("flies to a clicked node with a 0 ms camera move under reduce (2D)", () => {
+    stubMatchMedia(true);
+    render(<GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="2d" onNodeClick={vi.fn()} />);
+    act(() => {
+      mockState.props2d.onNodeClick(flowGraph.nodes[0]);
+    });
+    expect(mockState.centerAt2d).toHaveBeenCalledTimes(1);
+    const [x, y, ms] = mockState.centerAt2d.mock.calls[0];
+    expect(Number.isFinite(x)).toBe(true);
+    expect(Number.isFinite(y)).toBe(true);
+    expect(ms).toBe(0);
+    expect(mockState.zoom2d).toHaveBeenCalledWith(2.15, 0);
+  });
+
+  it("keeps the 720 ms flyover without reduce (2D)", () => {
+    stubMatchMedia(false);
+    render(<GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="2d" onNodeClick={vi.fn()} />);
+    act(() => {
+      mockState.props2d.onNodeClick(flowGraph.nodes[0]);
+    });
+    expect(mockState.centerAt2d).toHaveBeenCalledTimes(1);
+    expect(mockState.centerAt2d).toHaveBeenCalledWith(expect.any(Number), expect.any(Number), 720);
+    expect(mockState.zoom2d).toHaveBeenCalledWith(2.15, 720);
+  });
+
+  it("flies to a clicked node with a 0 ms camera move under reduce (3D)", async () => {
+    stubMatchMedia(true);
+    render(<GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="3d" onNodeClick={vi.fn()} />);
+    await waitFor(() => expect(screen.getByTestId("renderer-3d")).toBeInTheDocument());
+    act(() => {
+      mockState.props3d.onNodeClick(flowGraph.nodes[0]);
+    });
+    expect(mockState.cameraPosition3d).toHaveBeenCalledTimes(1);
+    const [position, target, ms] = mockState.cameraPosition3d.mock.calls[0];
+    expect(Number.isFinite(position.x)).toBe(true);
+    expect(target).toEqual({ x: expect.any(Number), y: expect.any(Number), z: 0 });
+    expect(ms).toBe(0);
+  });
+
+  it("keeps the 900 ms flyover without reduce (3D)", async () => {
+    stubMatchMedia(false);
+    render(<GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="3d" onNodeClick={vi.fn()} />);
+    await waitFor(() => expect(screen.getByTestId("renderer-3d")).toBeInTheDocument());
+    act(() => {
+      mockState.props3d.onNodeClick(flowGraph.nodes[0]);
+    });
+    expect(mockState.cameraPosition3d).toHaveBeenCalledTimes(1);
+    expect(mockState.cameraPosition3d.mock.calls[0][2]).toBe(900);
+  });
+});
+
+describe("graph community tour vs prefers-reduced-motion", () => {
+  // Tour stop i is scheduled at i * 2500 ms, so advancing 1 ms lands exactly
+  // on the first stop and nothing after it.
+  it("moves the camera to a tour stop with a 0 ms tween under reduce", () => {
+    vi.useFakeTimers();
+    stubMatchMedia(true);
+    const view = render(
+      <GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="2d" tourNonce={0} onNodeClick={vi.fn()} />
+    );
+    view.rerender(
+      <GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="2d" tourNonce={1} onNodeClick={vi.fn()} />
+    );
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(mockState.centerAt2d).toHaveBeenCalledTimes(1);
+    const [x, y, ms] = mockState.centerAt2d.mock.calls[0];
+    expect(Number.isFinite(x)).toBe(true);
+    expect(Number.isFinite(y)).toBe(true);
+    expect(ms).toBe(0);
+    expect(mockState.zoom2d).toHaveBeenCalledWith(1.42, 0);
+    view.unmount();
+  });
 });
 
 describe("reduced-motion media listener subscription", () => {
-  it("falls back to legacy addListener/removeListener and unsubscribes on unmount", () => {
+  it("falls back to legacy addListener/removeListener, retires live, and unsubscribes on unmount", () => {
     const listeners = new Set<EventListener>();
     const legacyMql = {
       matches: false,
-      media: "(prefers-reduced-motion: reduce)",
+      media: PREFERS_REDUCED_MOTION_QUERY,
       onchange: null,
       addListener: (callback: EventListener) => listeners.add(callback),
       removeListener: (callback: EventListener) => listeners.delete(callback),
@@ -254,10 +361,18 @@ describe("reduced-motion media listener subscription", () => {
     };
     vi.spyOn(window, "matchMedia").mockImplementation(
       (query: string) =>
-        (query === "(prefers-reduced-motion: reduce)" ? legacyMql : undefined) as unknown as MediaQueryList
+        (query === PREFERS_REDUCED_MOTION_QUERY ? legacyMql : undefined) as unknown as MediaQueryList
     );
     const view = render(<GraphCanvas {...props} />);
     expect(listeners.size).toBe(1);
+    // The legacy callback must update the live ref just like the modern
+    // addEventListener path: fire it with matches=true, then recenter.
+    act(() => {
+      legacyMql.matches = true;
+      listeners.forEach((callback) => callback(new Event("change")));
+    });
+    view.rerender(<GraphCanvas {...props} fitNonce={1} />);
+    expect(mockState.zoomToFit2d).toHaveBeenCalledWith(0, 40);
     view.unmount();
     expect(listeners.size).toBe(0);
   });
