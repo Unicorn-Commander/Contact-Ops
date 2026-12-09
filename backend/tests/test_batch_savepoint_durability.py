@@ -1305,6 +1305,50 @@ async def test_dlq_replay_caller_rollback_after_raw_violation(db_engine):
             await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
+async def test_dlq_replay_failed_resolve_does_not_lose_the_batch(
+    db_engine, monkeypatch
+):
+    """R2-1: _mark_resolved for the MIDDLE item hits a SQL error (1/0). The
+    resolve runs in its own savepoint, so the transaction is not aborted
+    (25P02): items 1 and 3 stay durable after the caller's COMMIT, the failed
+    item is reported and gets its retry count bumped, and the counts are
+    true."""
+    original = DeadLetterQueue._mark_resolved
+    boom_id: list[UUID] = []
+
+    async def flaky(self: Any, *, entry_id: UUID, resolution_note: str) -> int:
+        if entry_id == boom_id[0]:
+            await self.db.execute(text("SELECT 1/0"))
+        return await original(
+            self, entry_id=entry_id, resolution_note=resolution_note
+        )
+
+    monkeypatch.setattr(DeadLetterQueue, "_mark_resolved", flaky)
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqres")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "res", 3)
+            boom_id.append(ids[1])
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    return None
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            assert (result.replayed, result.still_failing) == (2, 1)
+            assert len(result.errors) == 1 and str(ids[1]) in result.errors[0]
+            state = await _dlq_state(engine, tid)
+            assert state[ids[0]] == (0, True)
+            assert state[ids[2]] == (0, True)
+            assert state[ids[1]] == (1, False)  # bumped, not resolved
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
 async def test_dlq_replay_processes_items_in_dlq_ids_order(db_engine):
     """The processing order is the caller's dlq_ids order, not heap order:
     the stop-batch policy decides which items run based on position."""

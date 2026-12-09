@@ -401,27 +401,51 @@ class DeadLetterQueue:
                         )
                 else:
                     if savepoint_ok:
-                        # The savepoint survived: mark the entry as resolved.
+                        # The savepoint survived: mark the entry as resolved,
+                        # in its OWN savepoint. A SQL error here (swallowed
+                        # below) would otherwise leave the transaction
+                        # aborted (25P02); the caller's COMMIT would then
+                        # silently become a ROLLBACK and every earlier item
+                        # would be lost while the result claims it replayed.
+                        resolve_exc: Exception | None = None
+                        rowcount = 0
                         try:
-                            rowcount = await self._mark_resolved(
-                                entry_id=entry.id,
-                                resolution_note="replayed via DLQ.replay",
-                            )
-                            if rowcount != 1:
-                                # The UPDATE matched no row: the entry is NOT
-                                # resolved (RLS hides the row or it vanished).
-                                # Never count it replayed.
-                                still_failing += 1
-                                errors.append(
-                                    f"{entry.id}: replay resolution matched "
-                                    "0 rows (tenant GUC lost or row vanished)"
+                            async with self.db.begin_nested():
+                                rowcount = await self._mark_resolved(
+                                    entry_id=entry.id,
+                                    resolution_note="replayed via DLQ.replay",
                                 )
-                            else:
-                                replayed += 1
-                                pending_ids.append(entry.id)
-                        except Exception as resolve_exc:
+                        except Exception as exc_resolve:
+                            resolve_exc = exc_resolve
+                        if resolve_exc is not None:
+                            # Failed like any other item: record it and bump
+                            # the retry count (own savepoint, as above).
                             still_failing += 1
                             errors.append(f"{entry.id}: {resolve_exc}")
+                            try:
+                                async with self.db.begin_nested():
+                                    await self._bump_retry_count(
+                                        entry_id=entry.id,
+                                        error=resolve_exc,
+                                        rebind_tenant=batch_tenant or str(entry.tenant_id),
+                                    )
+                            except Exception:
+                                logger.warning(
+                                    "dlq_retry_bump_failed entry_id=%s",
+                                    str(entry.id),
+                                )
+                        elif rowcount != 1:
+                            # The UPDATE matched no row: the entry is NOT
+                            # resolved (RLS hides the row or it vanished).
+                            # Never count it replayed.
+                            still_failing += 1
+                            errors.append(
+                                f"{entry.id}: replay resolution matched "
+                                "0 rows (tenant GUC lost or row vanished)"
+                            )
+                        else:
+                            replayed += 1
+                            pending_ids.append(entry.id)
         finally:
             event.remove(conn, "commit", _on_commit)
             event.remove(conn, "rollback", _on_rollback)
