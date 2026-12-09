@@ -76,7 +76,7 @@ human, in one of two directions:
    promotion appends the promotion error with `coalesce(last_error, '')`,
    so a row whose graph error text was already empty (or that reached the
    state another way) carries NULL into its terminal 'dlq' state, and the
-   INSERT below would abort with a not-null violation. The COALESCE makes
+   INSERT above would abort with a not-null violation. The COALESCE makes
    the recovery land either way.
 2. **Put the row back to `pending`** (when the graph write itself is fixed
    and the row should be retried by the drain). If the row is a current
@@ -87,14 +87,18 @@ human, in one of two directions:
    other pending projection row exists for the same entity, or the UPDATE
    aborts with a unique violation:
    ```sql
-   SELECT count(*) FROM graph_sync_outbox
-   WHERE tenant_id = (SELECT tenant_id FROM graph_sync_outbox
-                      WHERE id = '<outbox_id>')
-     AND payload->>'projection' = 'current_affiliations_v1'
-     AND status = 'pending'
-     AND id <> '<outbox_id>';
+   SELECT count(*) FROM graph_sync_outbox o2
+   JOIN graph_sync_outbox t ON t.id = '<outbox_id>'
+   WHERE o2.tenant_id = t.tenant_id
+     AND o2.entity_kind = t.entity_kind
+     AND o2.entity_id = t.entity_id
+     AND o2.payload->>'projection' = 'current_affiliations_v1'
+     AND o2.status = 'pending'
+     AND o2.id <> t.id;
    ```
-   (must be 0; otherwise fix or wait out that row first). Then:
+   (must be 0 for this same entity; pending projection rows of OTHER entities
+   of the tenant do not collide with the index and must not block the
+   recovery; otherwise fix or wait out that row first). Then:
    ```sql
    UPDATE graph_sync_outbox
    SET status = 'pending', attempts = 0, last_error = NULL
