@@ -124,6 +124,11 @@ function detectLowPowerHint() {
   return automatedBrowser || reducedMotion || lowMemory || lowCores || !hasWebGL;
 }
 
+function prefersReducedMotion() {
+  if (typeof window === "undefined") return false;
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+}
+
 function resolveNodeId(value: string | GraphNode | undefined | null) {
   if (!value) return null;
   return typeof value === "string" ? value : value.id;
@@ -279,6 +284,11 @@ export function GraphCanvas({
   const ambientPhaseRef = useRef(0);
   const labelPlacementCacheRef = useRef({ key: "", placements: new Map<string, LabelPlacement>() });
   const lowPowerHint = useMemo(() => detectLowPowerHint(), []);
+  // lowPowerHint is sampled once at mount; this stays live so a mid-session flip
+  // of the OS "reduce motion" setting retires the ambient loop and auto-orbit
+  // without a reload.
+  const [reducedMotion, setReducedMotion] = useState(prefersReducedMotion);
+  const ambientActive = ambientMotion && !reducedMotion;
   const effectiveMode: "2d" | "3d" = renderMode === "auto" ? (lowPowerHint ? "2d" : "3d") : renderMode;
   const [colorVersion, setColorVersion] = useState(0);
 
@@ -334,12 +344,23 @@ export function GraphCanvas({
       | { autoRotate?: boolean; autoRotateSpeed?: number; enableDamping?: boolean; enablePan?: boolean; enableZoom?: boolean }
       | undefined;
     if (!controls) return;
-    controls.autoRotate = effectiveMode === "3d" && cinematic && !lowPowerHint;
+    controls.autoRotate = effectiveMode === "3d" && cinematic && !lowPowerHint && !reducedMotion;
     controls.autoRotateSpeed = 0.24;
     controls.enableDamping = true;
     controls.enablePan = true;
     controls.enableZoom = true;
-  }, [cinematic, effectiveMode, lowPowerHint]);
+    // FG3D mounts asynchronously (dynamic import), so the ref does not exist on
+    // the first pass; re-run once it does or the autoRotate gate never applies.
+  }, [cinematic, effectiveMode, lowPowerHint, reducedMotion, FG3D]);
+
+  useEffect(() => {
+    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!media) return;
+    const update = () => setReducedMotion(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -349,7 +370,7 @@ export function GraphCanvas({
   }, []);
 
   useEffect(() => {
-    if (!ambientMotion) return;
+    if (!ambientActive) return;
     let frame = 0;
     const animate = (timestamp: number) => {
       ambientPhaseRef.current = timestamp / 7000;
@@ -357,7 +378,7 @@ export function GraphCanvas({
     };
     frame = window.requestAnimationFrame(animate);
     return () => window.cancelAnimationFrame(frame);
-  }, [ambientMotion]);
+  }, [ambientActive]);
 
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -773,13 +794,17 @@ export function GraphCanvas({
 
   const edgeParticles = useCallback(
     (link: GraphLink) => {
+      // Flow particles are continuous animation: fully retired under
+      // prefers-reduced-motion (selected edges included), restored live when
+      // the setting flips back.
+      if (reducedMotion) return 0;
       const source = resolveNodeId(link.source as string | GraphNode | undefined);
       const target = resolveNodeId(link.target as string | GraphNode | undefined);
       const active = source === selectedNodeId || target === selectedNodeId || source === hoveredNodeId || target === hoveredNodeId;
       if (active) return isProposeOnlyRelationship(link.type) ? 2 : 1;
       return linkIsCrossCommunity(link) && stableLinkHash(link) % 11 === 0 ? 1 : 0;
     },
-    [hoveredNodeId, linkIsCrossCommunity, selectedNodeId]
+    [hoveredNodeId, linkIsCrossCommunity, reducedMotion, selectedNodeId]
   );
 
   const edgeParticleColor = useCallback((link: GraphLink) => edgeColor(link), [edgeColor]);
@@ -916,13 +941,13 @@ export function GraphCanvas({
         dimmed: hasInteractionFocus && !highlightedNodeSet.has(node.id),
         showLabel: Boolean(placement),
         labelPlacement: placement,
-        ambientPhase: ambientMotion ? ambientPhaseRef.current : undefined,
+        ambientPhase: ambientActive ? ambientPhaseRef.current : undefined,
         ambientHub: communityHubIds.has(node.id),
         ringColor: avatarRing.rest,
         ringColorActive: avatarRing.active
       });
     },
-    [ambientMotion, avatarRing, communityHubIds, hasInteractionFocus, highlightedNodeSet, visible2dLabelPlacements]
+    [ambientActive, avatarRing, communityHubIds, hasInteractionFocus, highlightedNodeSet, visible2dLabelPlacements]
   );
   const nodePointerAreaPaint = useCallback(
     (node: GraphNode, color: string, ctx: CanvasRenderingContext2D) => paintAvatarPointerArea2d(node, color, ctx),
@@ -1170,7 +1195,7 @@ export function GraphCanvas({
         ref={graph2dRef}
         width={size.width}
         height={size.height}
-        autoPauseRedraw={!ambientMotion}
+        autoPauseRedraw={!ambientActive}
         graphData={data}
         backgroundColor="transparent"
         nodeId="id"

@@ -1,0 +1,216 @@
+import { act, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { GraphCanvas } from "./GraphCanvas";
+import type { EgoGraph } from "@/hooks/useEgoGraph";
+
+const mockState = vi.hoisted(() => ({
+  props2d: null as any,
+  props3d: null as any,
+  controls3d: { autoRotate: undefined as boolean | undefined, autoRotateSpeed: 0 }
+}));
+
+vi.mock("react-force-graph-2d", async () => {
+  const React = await import("react");
+  return {
+    default: React.forwardRef((props: any, ref) => {
+      React.useImperativeHandle(ref, () => ({ zoomToFit: vi.fn() }));
+      mockState.props2d = props;
+      return <div data-testid="renderer-2d" data-auto-pause-redraw={String(props.autoPauseRedraw)} />;
+    })
+  };
+});
+vi.mock("react-force-graph-3d", async () => {
+  const React = await import("react");
+  return {
+    default: React.forwardRef((props: any, ref) => {
+      React.useImperativeHandle(ref, () => ({
+        zoomToFit: vi.fn(),
+        graph2ScreenCoords: vi.fn(() => ({ x: 0, y: 0 })),
+        controls: () => mockState.controls3d
+      }));
+      mockState.props3d = props;
+      return <div data-testid="renderer-3d" />;
+    })
+  };
+});
+vi.mock("three", () => ({ default: {} }));
+
+const graph: EgoGraph = {
+  nodes: [{ id: "person", name: "Synthetic person", kind: "Person", group: "Person" }],
+  links: [],
+  node_count: 1,
+  edge_count: 0,
+  truncated: false
+};
+const props = { graph, selectedNodeId: null, renderMode: "2d" as const, onNodeClick: vi.fn() };
+
+class FakeResizeObserver {
+  observe() {}
+  disconnect() {}
+}
+
+type FakeMediaQuery = {
+  mql: MediaQueryList;
+  listeners: Set<EventListener>;
+};
+
+function stubMatchMedia(reduceMatches: boolean) {
+  const registry = new Map<string, FakeMediaQuery>();
+  const makeMediaQuery = (query: string, matches: boolean): FakeMediaQuery => {
+    const listeners = new Set<EventListener>();
+    const mql = {
+      matches,
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, callback: EventListener) => listeners.add(callback),
+      removeEventListener: (_type: string, callback: EventListener) => listeners.delete(callback),
+      addListener: (callback: EventListener) => listeners.add(callback),
+      removeListener: (callback: EventListener) => listeners.delete(callback),
+      dispatchEvent: () => true
+    };
+    const entry = { mql: mql as unknown as MediaQueryList, listeners };
+    registry.set(query, entry);
+    return entry;
+  };
+  const reducedMotion = makeMediaQuery("(prefers-reduced-motion: reduce)", reduceMatches);
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) => registry.get(query)?.mql ?? makeMediaQuery(query, false).mql
+  );
+  return reducedMotion;
+}
+
+let raf: import("vitest").MockInstance<typeof window.requestAnimationFrame>;
+let caf: import("vitest").MockInstance<typeof window.cancelAnimationFrame>;
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+  // A truthy WebGL probe keeps detectLowPowerHint() false in jsdom, so the
+  // 3D controls test measures the reduced-motion gate rather than the
+  // low-power fallback. 2D consumers still see null and take their fallbacks.
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+    ((contextId: string) =>
+      contextId === "webgl" || contextId === "experimental-webgl"
+        ? { getExtension: vi.fn() }
+        : null) as unknown as typeof HTMLCanvasElement.prototype.getContext
+  );
+  raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+  caf = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("graph ambient motion vs prefers-reduced-motion", () => {
+  it("does not start the ambient requestAnimationFrame loop when reduce is on", () => {
+    stubMatchMedia(true);
+    render(<GraphCanvas {...props} ambientMotion />);
+    expect(raf).not.toHaveBeenCalled();
+    expect(screen.getByTestId("renderer-2d")).toHaveAttribute("data-auto-pause-redraw", "true");
+  });
+
+  it("starts the ambient loop when reduce is off", () => {
+    stubMatchMedia(false);
+    render(<GraphCanvas {...props} ambientMotion />);
+    expect(raf).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("renderer-2d")).toHaveAttribute("data-auto-pause-redraw", "false");
+  });
+
+  it("stops the loop when the OS setting flips to reduce, and detaches the listener on unmount", () => {
+    const reducedMotion = stubMatchMedia(false);
+    const view = render(<GraphCanvas {...props} ambientMotion />);
+    expect(raf).toHaveBeenCalledTimes(1);
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = true;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(caf).toHaveBeenCalled();
+    expect(screen.getByTestId("renderer-2d")).toHaveAttribute("data-auto-pause-redraw", "true");
+    raf.mockClear();
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = false;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(raf).toHaveBeenCalledTimes(1);
+    view.unmount();
+    expect(reducedMotion.listeners.size).toBe(0);
+  });
+});
+
+// "p2:p4:reports_to" is FNV-1a mod 11 == 0, so the sparse cross-community flow
+// branch of edgeParticles is genuinely exercised (1 particle without reduce).
+const flowGraph = {
+  nodes: [
+    { id: "p1", name: "Wilma Reyes", kind: "Person", group: "Person", cluster: "Alpha" },
+    { id: "p3", name: "Nadia Bloom", kind: "Person", group: "Person", cluster: "Alpha" },
+    { id: "p2", name: "Otto Vance", kind: "Person", group: "Person", cluster: "Beta" },
+    { id: "p4", name: "Ines Okafor", kind: "Person", group: "Person", cluster: "Gamma" }
+  ],
+  links: [
+    { source: "p1", target: "p3", type: "knows", strength: 0.8 },
+    { source: "p2", target: "p4", type: "reports_to", strength: 0.6 }
+  ],
+  node_count: 4,
+  edge_count: 2,
+  truncated: false
+} as unknown as EgoGraph;
+const selectedEdge = { source: "p1", target: "p3", type: "knows", strength: 0.8 };
+const crossCommunityEdge = { source: "p2", target: "p4", type: "reports_to", strength: 0.6 };
+
+function particleCounts() {
+  const accessor = mockState.props2d.linkDirectionalParticles as (link: unknown) => number;
+  return { selected: accessor(selectedEdge), cross: accessor(crossCommunityEdge) };
+}
+
+describe("graph flow particles vs prefers-reduced-motion", () => {
+  it("passes 0 flow particles for selected and cross-community edges under reduce, and flips back live", () => {
+    const reducedMotion = stubMatchMedia(true);
+    render(
+      <GraphCanvas
+        graph={flowGraph}
+        selectedNodeId="p1"
+        renderMode="2d"
+        onNodeClick={vi.fn()}
+      />
+    );
+    expect(particleCounts()).toEqual({ selected: 0, cross: 0 });
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = false;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(particleCounts()).toEqual({ selected: 1, cross: 1 });
+  });
+});
+
+describe("graph 3D auto-rotate vs prefers-reduced-motion", () => {
+  // Mounts with reduce OFF: detectLowPowerHint() is sampled once at mount and
+  // folds reducedMotion into the low-power fallback, so a reduce-first mount
+  // pins autoRotate off through the hint, not through the live gate. Off-first
+  // is what proves the gate itself flips live in both directions.
+  it("flips controls.autoRotate off and on live with the media query", async () => {
+    mockState.controls3d.autoRotate = undefined;
+    const reducedMotion = stubMatchMedia(false);
+    render(
+      <GraphCanvas
+        graph={flowGraph}
+        selectedNodeId={null}
+        renderMode="3d"
+        cinematic
+        onNodeClick={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByTestId("renderer-3d")).toBeInTheDocument());
+    expect(mockState.controls3d.autoRotate).toBe(true);
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = true;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(mockState.controls3d.autoRotate).toBe(false);
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = false;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(mockState.controls3d.autoRotate).toBe(true);
+  });
+});
