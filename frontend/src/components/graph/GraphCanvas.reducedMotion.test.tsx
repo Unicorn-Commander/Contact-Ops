@@ -89,10 +89,9 @@ beforeEach(() => {
   // low-power fallback. 2D consumers still see null and take their fallbacks.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
     ((contextId: string) =>
-      contextId === "webgl" || contextId === "experimental-webgl" ? { getExtension: vi.fn() } : null) as unknown as (
-      contextId: "2d",
-      options?: CanvasRenderingContext2DSettings
-    ) => CanvasRenderingContext2D | null
+      contextId === "webgl" || contextId === "experimental-webgl"
+        ? { getExtension: vi.fn() }
+        : null) as unknown as typeof HTMLCanvasElement.prototype.getContext
   );
   raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
   caf = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
