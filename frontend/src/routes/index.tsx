@@ -29,8 +29,9 @@ const GraphRoute = lazy(() =>
   import("@/routes/pages/Graph").then((m) => ({ default: m.GraphRoute }))
 );
 
-// Public, offline filming surface. It lives outside appRoute/AuthGate so the
-// synthetic graph opens without a tenant, backend, or Keycloak session.
+// Dogfood showcase of the graph renderer. Synthetic data, no backend calls.
+// Auth-gated like every other app route (CO-GRAPH-SHOWCASE-1): signed-out
+// visitors hit the same AuthGate sign-in as /graph.
 const GraphShowcaseRoute = lazy(() =>
   import("@/routes/pages/GraphShowcase").then((m) => ({ default: m.GraphShowcaseRoute }))
 );
@@ -728,6 +729,11 @@ const tenantsRoute = createRoute({ getParentRoute: () => appRoute, path: "/tenan
 const agentsRoute = createRoute({ getParentRoute: () => appRoute, path: "/agents", component: AgentsRoute });
 const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: SettingsRoute });
 const graphRoute = createRoute({ getParentRoute: () => appRoute, path: "/graph", component: LazyGraphRoute });
+const graphShowcaseRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/graph/showcase",
+  component: LazyGraphShowcaseRoute
+});
 const importRoute = createRoute({ getParentRoute: () => appRoute, path: "/import", component: ImportRoute });
 const connectorsRoute = createRoute({ getParentRoute: () => appRoute, path: "/connectors", component: ConnectorsRoute });
 const helpConnectorsRoute = createRoute({
@@ -832,12 +838,6 @@ const callbackRoute = createRoute({
   component: CallbackRoute
 });
 
-const graphShowcaseRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/graph/showcase",
-  component: LazyGraphShowcaseRoute
-});
-
 function CallbackRoute() {
   const auth = useAuth();
   const navigate = useNavigate();
@@ -873,8 +873,7 @@ export const routeTree = rootRoute.addChildren([
   ...(designSystemPATsRoute ? [designSystemPATsRoute] : []),
   ...(designSystemReviewQueueRoute ? [designSystemReviewQueueRoute] : []),
   ...(designSystemRoute ? [designSystemRoute] : []),
-  graphShowcaseRoute,
-  appRoute.addChildren([indexRoute, peopleRoute, personRoute, personGraphRoute, orgsRoute, orgRoute, tagsRoute, dataQualityRoute, reviewRoute, inboxRedirectRoute, tenantsRoute, agentsRoute, settingsRoute, graphRoute, importRoute, connectorsRoute, helpConnectorsRoute]),
+  appRoute.addChildren([indexRoute, peopleRoute, personRoute, personGraphRoute, orgsRoute, orgRoute, tagsRoute, dataQualityRoute, reviewRoute, inboxRedirectRoute, tenantsRoute, agentsRoute, settingsRoute, graphRoute, graphShowcaseRoute, importRoute, connectorsRoute, helpConnectorsRoute]),
   callbackRoute
 ]);
 
