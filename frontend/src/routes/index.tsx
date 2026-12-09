@@ -29,6 +29,13 @@ const GraphRoute = lazy(() =>
   import("@/routes/pages/Graph").then((m) => ({ default: m.GraphRoute }))
 );
 
+// Dogfood showcase of the graph renderer. Synthetic data, no backend calls.
+// Auth-gated like every other app route (CO-GRAPH-SHOWCASE-1): signed-out
+// visitors hit the same AuthGate sign-in as /graph.
+const GraphShowcaseRoute = lazy(() =>
+  import("@/routes/pages/GraphShowcase").then((m) => ({ default: m.GraphShowcaseRoute }))
+);
+
 // Lazy-load /inbox so its heavy deps (cmdk, framer-motion, react-virtual,
 // react-resizable-panels) do not weigh down the auth-gated landing page.
 // Lighthouse Performance on the unauth landing improves from 62 to ~85+
@@ -173,6 +180,16 @@ function LazyGraphRoute() {
   return (
     <Suspense fallback={<Skeleton className="h-96 w-full" />}>
       <GraphRoute />
+    </Suspense>
+  );
+}
+
+function LazyGraphShowcaseRoute() {
+  return (
+    <Suspense
+      fallback={<div className="flex min-h-screen items-center justify-center bg-[#07090d] text-white">Loading graph studio…</div>}
+    >
+      <GraphShowcaseRoute />
     </Suspense>
   );
 }
@@ -712,6 +729,11 @@ const tenantsRoute = createRoute({ getParentRoute: () => appRoute, path: "/tenan
 const agentsRoute = createRoute({ getParentRoute: () => appRoute, path: "/agents", component: AgentsRoute });
 const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: SettingsRoute });
 const graphRoute = createRoute({ getParentRoute: () => appRoute, path: "/graph", component: LazyGraphRoute });
+const graphShowcaseRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/graph/showcase",
+  component: LazyGraphShowcaseRoute
+});
 const importRoute = createRoute({ getParentRoute: () => appRoute, path: "/import", component: ImportRoute });
 const connectorsRoute = createRoute({ getParentRoute: () => appRoute, path: "/connectors", component: ConnectorsRoute });
 const helpConnectorsRoute = createRoute({
@@ -851,7 +873,7 @@ export const routeTree = rootRoute.addChildren([
   ...(designSystemPATsRoute ? [designSystemPATsRoute] : []),
   ...(designSystemReviewQueueRoute ? [designSystemReviewQueueRoute] : []),
   ...(designSystemRoute ? [designSystemRoute] : []),
-  appRoute.addChildren([indexRoute, peopleRoute, personRoute, personGraphRoute, orgsRoute, orgRoute, tagsRoute, dataQualityRoute, reviewRoute, inboxRedirectRoute, tenantsRoute, agentsRoute, settingsRoute, graphRoute, importRoute, connectorsRoute, helpConnectorsRoute]),
+  appRoute.addChildren([indexRoute, peopleRoute, personRoute, personGraphRoute, orgsRoute, orgRoute, tagsRoute, dataQualityRoute, reviewRoute, inboxRedirectRoute, tenantsRoute, agentsRoute, settingsRoute, graphRoute, graphShowcaseRoute, importRoute, connectorsRoute, helpConnectorsRoute]),
   callbackRoute
 ]);
 

@@ -19,11 +19,10 @@ export function GraphRoute() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [hopLimit, setHopLimit] = useState(2);
   const [confidenceFloor, setConfidenceFloor] = useState(0);
-  // Default to 3D — the relationship graph is most legible as an orbitable 3D
-  // network, and it's what the owner expects. The 3D node renderer falls back
-  // to a default sphere if a custom avatar sprite ever fails (never blank), and
-  // users can switch to 2D/Auto in the controls.
-  const [renderMode, setRenderMode] = useState<GraphRenderMode>("3d");
+  // 2D is the stable editorial default; 3D remains one click away for spatial
+  // discovery and supports the same settled data + interaction model.
+  const [renderMode, setRenderMode] = useState<GraphRenderMode>("2d");
+  const [cinematic, setCinematic] = useState(false);
   const [snapshotAt, setSnapshotAt] = useState<Date | null>(null);
   // Controls live in a collapsible right-hand sidebar (default open). Bump
   // fitNonce to imperatively re-fit the camera ("Recenter") from the controls.
@@ -236,11 +235,13 @@ export function GraphRoute() {
             hopLimit={hopLimit}
             confidenceFloor={confidenceFloor}
             renderMode={renderMode}
+            cinematic={cinematic}
             edgeTypes={edgeTypes}
             hiddenEdgeTypes={hiddenEdgeTypes}
             onHopLimitChange={setHopLimit}
             onConfidenceFloorChange={setConfidenceFloor}
             onRenderModeChange={setRenderMode}
+            onCinematicChange={setCinematic}
             onToggleEdgeType={toggleEdgeType}
             onShowAllEdgeTypes={showAllEdgeTypes}
           />
@@ -273,6 +274,7 @@ export function GraphRoute() {
         renderMode={renderMode}
         rootPersonId={personId}
         hiddenEdgeTypes={hiddenEdgeTypes}
+        cinematic={cinematic}
         loading={graph.isLoading}
         fitNonce={fitNonce}
         onNodeClick={handleNodeSelect}

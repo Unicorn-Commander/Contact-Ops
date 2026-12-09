@@ -9,6 +9,49 @@ export const graphColors: Record<string, string> = {
   Entity: "oklch(var(--muted-foreground))"
 };
 
+/** Fixed colors used by the offline graph showcase and its canvas renderer. */
+export const graphShowcasePalette = {
+  background: "#07090d",
+  panel: "#0e141d",
+  purple: "#9c5de8",
+  cyan: "#1f93c7",
+  green: "#77d12f",
+  orange: "#ff6a1f",
+  text: "#eef3fa",
+  muted: "#8190a3",
+  line: "#263244"
+} as const;
+
+export const clusterPalette = [
+  graphShowcasePalette.purple,
+  graphShowcasePalette.cyan,
+  graphShowcasePalette.green,
+  graphShowcasePalette.orange,
+  "#e06ce2",
+  "#55c7b0",
+  "#e6bd5b",
+  "#f26386"
+] as const;
+
+/** Stable, palette-bounded hash for community coloring. */
+export function colorForCluster(cluster: string) {
+  let hash = 0;
+  for (let index = 0; index < cluster.length; index += 1) {
+    hash = (Math.imul(hash, 31) + cluster.charCodeAt(index)) >>> 0;
+  }
+  return clusterPalette[hash % clusterPalette.length];
+}
+
+export const showcaseEdgeColors: Record<string, string> = {
+  WORKS_AT: graphShowcasePalette.cyan,
+  KNOWS: graphShowcasePalette.green,
+  INTRODUCED_BY: graphShowcasePalette.purple,
+  MEETING_WITH: graphShowcasePalette.orange,
+  EMAILED: "#6ca8d7",
+  CUSTOMER_OF: "#e6bd5b",
+  INTERESTED_IN: "#e06ce2"
+};
+
 export const edgeColors: Record<string, string> = {
   WORKS_AT: "oklch(var(--info))",
   KNOWS: "oklch(var(--success))",

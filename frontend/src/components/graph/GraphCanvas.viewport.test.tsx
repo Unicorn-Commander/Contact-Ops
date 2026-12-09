@@ -76,6 +76,6 @@ describe("graph viewport lifecycle", () => {
     expect(screen.getByTestId("renderer-2d")).toHaveAttribute("data-width", "390");
     expect(fits.two).not.toHaveBeenCalled();
     view.rerender(<GraphCanvas {...props} fitNonce={1} />);
-    expect(fits.two).toHaveBeenCalledWith(700, 50);
+    expect(fits.two).toHaveBeenCalledWith(700, 40);
   });
 });
