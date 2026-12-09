@@ -383,8 +383,28 @@ class DeadLetterQueue:
                         pending_ids = [
                             i for i in pending_ids if i not in undone_ids
                         ]
+                        # Raw-SQL COMMIT/ROLLBACK violation: the callback did
+                        # not raise, so the savepoint-gone check never ran and
+                        # would otherwise be the ONLY thing naming this entry
+                        # under the "must not commit" message. Name it now,
+                        # under the same message the check uses, so the drain
+                        # operator sees "must not commit" for BOTH kinds of
+                        # violator.
+                        errors.append(
+                            f"{entry.id}: replay_fn must not commit or roll "
+                            "back the session"
+                        )
                     still_failing += 1
-                    errors.append(f"{entry.id}: {exc}")
+                    if (
+                        isinstance(exc, RuntimeError)
+                        and "must not commit" in str(exc)
+                    ):
+                        # The savepoint-gone check already named this entry
+                        # under its own message: do not append a second
+                        # duplicate line for it.
+                        pass
+                    else:
+                        errors.append(f"{entry.id}: {exc}")
                     try:
                         # Own SAVEPOINT: swallowing a SQL error here without one
                         # would leave the transaction aborted (25P02) and lose
