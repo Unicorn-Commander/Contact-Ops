@@ -35,4 +35,3 @@ describe("placeLabels", () => {
     expect(placed[0].left + placed[0].width <= placed[1].left || placed[1].left + placed[1].width <= placed[0].left || placed[0].top + placed[0].height <= placed[1].top || placed[1].top + placed[1].height <= placed[0].top).toBe(true);
   });
 });
-

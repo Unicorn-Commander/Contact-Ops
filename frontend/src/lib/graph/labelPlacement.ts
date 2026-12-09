@@ -40,7 +40,6 @@ function boxesOverlap(left: LabelBox, right: LabelBox, gap: number) {
     right.top + right.height + gap <= left.top
   );
 }
-
 function boxHitsCircle(box: LabelBox, circle: LabelObstacle, gap: number) {
   const closestX = Math.max(box.left, Math.min(circle.x, box.left + box.width));
   const closestY = Math.max(box.top, Math.min(circle.y, box.top + box.height));
@@ -104,4 +103,3 @@ export function placeLabels(
 
   return placed;
 }
-
