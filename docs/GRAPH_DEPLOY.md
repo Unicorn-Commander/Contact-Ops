@@ -66,13 +66,35 @@ human, in one of two directions:
    INSERT INTO graph_sync_dlq (outbox_id, tenant_id, graph_name, entity_kind,
        entity_id, op, payload, attempts, last_error)
    SELECT id, tenant_id, graph_name, entity_kind, entity_id, op, payload,
-          attempts, last_error
+          attempts, COALESCE(last_error, 'manual recovery')
    FROM graph_sync_outbox o
    WHERE o.id = '<outbox_id>' AND o.status = 'dlq'
      AND NOT EXISTS (SELECT 1 FROM graph_sync_dlq d WHERE d.outbox_id = o.id);
    ```
+   `graph_sync_dlq.last_error` is NOT NULL, and a demoted orphan row can
+   have `last_error IS NULL`: the demotion to pending on a failed
+   promotion appends the promotion error with `coalesce(last_error, '')`,
+   so a row whose graph error text was already empty (or that reached the
+   state another way) carries NULL into its terminal 'dlq' state, and the
+   INSERT below would abort with a not-null violation. The COALESCE makes
+   the recovery land either way.
 2. **Put the row back to `pending`** (when the graph write itself is fixed
-   and the row should be retried by the drain):
+   and the row should be retried by the drain). If the row is a current
+   projection row (`payload->>'projection' = 'current_affiliations_v1'`),
+   it re-enters the pending pool that the unique partial index
+   `gso_current_projection_pending` (one pending projection row per
+   `(tenant_id, entity_kind, entity_id)`) guards: check first that no
+   other pending projection row exists for the same entity, or the UPDATE
+   aborts with a unique violation:
+   ```sql
+   SELECT count(*) FROM graph_sync_outbox
+   WHERE tenant_id = (SELECT tenant_id FROM graph_sync_outbox
+                      WHERE id = '<outbox_id>')
+     AND payload->>'projection' = 'current_affiliations_v1'
+     AND status = 'pending'
+     AND id <> '<outbox_id>';
+   ```
+   (must be 0; otherwise fix or wait out that row first). Then:
    ```sql
    UPDATE graph_sync_outbox
    SET status = 'pending', attempts = 0, last_error = NULL
