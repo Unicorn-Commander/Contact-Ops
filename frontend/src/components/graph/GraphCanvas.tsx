@@ -510,7 +510,7 @@ export function GraphCanvas({
   // AND every onEngineStop re-fit on every react-query refetch + engine
   // re-settle, fighting the user; a later one-shot variant fit too EARLY (while
   // the layout was still clustered near origin) and then never re-framed.
-  const fitGraph = useCallback((ms = 700, pad = 72) => {
+  const fitGraph = useCallback((ms = 700, pad = 40) => {
     // Only one renderer is mounted at a time, so the other ref is undefined and
     // its `?.` call is a no-op — calling both keeps each call typed to its own
     // ForceGraph methods (a union call can fail to typecheck).
@@ -546,7 +546,7 @@ export function GraphCanvas({
       tourTimeoutsRef.current.push(timeout);
     });
     const returnTimeout = window.setTimeout(() => {
-      fitGraph(1200, 72);
+      fitGraph(1200, 40);
     }, stops.length * stopDuration);
     tourTimeoutsRef.current.push(returnTimeout);
   }, [communityTargets, effectiveMode, fitGraph, size.height, size.width]);
@@ -639,7 +639,7 @@ export function GraphCanvas({
   const firstFitNonce = useRef(fitNonce);
   useEffect(() => {
     if (fitNonce === firstFitNonce.current) return;
-    fitGraph(700, 50);
+    fitGraph(700, 40);
   }, [fitNonce, fitGraph]);
   const incidentNodeIds = useMemo(() => {
     const selected = selectedNodeId ? [selectedNodeId] : [];

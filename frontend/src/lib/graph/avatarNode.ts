@@ -106,13 +106,20 @@ export function drawAvatarNode2d(
   ctx.globalAlpha = opts.dimmed ? 0.13 : 1;
   if (opts.ambientHub && !opts.dimmed) {
     ctx.save();
-    ctx.globalAlpha = 0.06 + pulse * 0.08;
+    ctx.globalAlpha = 0.07 + pulse * 0.09;
     ctx.shadowColor = fill;
-    ctx.shadowBlur = (18 + pulse * 14) / globalScale;
+    ctx.shadowBlur = (24 + pulse * 16) / globalScale;
     ctx.fillStyle = fill;
     ctx.beginPath();
-    ctx.arc(x, y, r * (1.5 + pulse * 0.16), 0, Math.PI * 2);
+    ctx.arc(x, y, r * (1.55 + pulse * 0.18), 0, Math.PI * 2);
     ctx.fill();
+    ctx.globalAlpha = 0.12 + pulse * 0.08;
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 1.2 / globalScale;
+    ctx.strokeStyle = fill;
+    ctx.beginPath();
+    ctx.arc(x, y, r * (1.28 + pulse * 0.06), 0, Math.PI * 2);
+    ctx.stroke();
     ctx.restore();
   }
   // A restrained shadow gives the otherwise flat canvas nodes a soft bloom.
@@ -140,7 +147,7 @@ export function drawAvatarNode2d(
   ctx.stroke();
   // Initials — level-of-detail: only when the puck is large enough on screen to
   // be legible, so a zoomed-out overview reads as calm coloured dots.
-  if (!topic && r * globalScale > 7) {
+  if (!topic && r * globalScale > (opts.ambientHub ? 5.2 : 7)) {
     const text = initials(node.name) || "?";
     ctx.fillStyle = "white";
     ctx.font = `600 ${r * 0.84}px Inter, ui-sans-serif, system-ui, sans-serif`;
