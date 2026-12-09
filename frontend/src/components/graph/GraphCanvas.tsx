@@ -67,6 +67,11 @@ type SvgLayoutNode = GraphNode & {
 
 const LABEL_CEILING = 28;
 
+// Single source of truth for the reduced-motion media query. The low-power
+// probe, the live hook, and its change listener all read this one string so the
+// subscription can never drift from the value it observes.
+export const PREFERS_REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
 type ForceApi = {
   d3Force: (name: string, force?: unknown) => unknown;
   d3ReheatSimulation: () => unknown;
@@ -109,7 +114,7 @@ function stableLinkHash(link: GraphLink) {
 
 function detectLowPowerHint() {
   if (typeof window === "undefined") return false;
-  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+  const reducedMotion = window.matchMedia?.(PREFERS_REDUCED_MOTION_QUERY)?.matches ?? false;
   const lowMemory = typeof navigator !== "undefined" && "deviceMemory" in navigator && Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4;
   const lowCores = typeof navigator !== "undefined" && Number(navigator.hardwareConcurrency ?? 8) <= 4;
   const automatedBrowser = typeof navigator !== "undefined" && Boolean(navigator.webdriver);
@@ -126,7 +131,7 @@ function detectLowPowerHint() {
 
 function prefersReducedMotion() {
   if (typeof window === "undefined") return false;
-  return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+  return window.matchMedia?.(PREFERS_REDUCED_MOTION_QUERY)?.matches ?? false;
 }
 
 function resolveNodeId(value: string | GraphNode | undefined | null) {
@@ -288,6 +293,9 @@ export function GraphCanvas({
   // of the OS "reduce motion" setting retires the ambient loop and auto-orbit
   // without a reload.
   const [reducedMotion, setReducedMotion] = useState(prefersReducedMotion);
+  // Live mirror for stable camera callbacks that must read the current setting
+  // at tween time without re-subscribing their effects on every OS flip.
+  const reducedMotionRef = useRef(reducedMotion);
   const ambientActive = ambientMotion && !reducedMotion;
   const effectiveMode: "2d" | "3d" = renderMode === "auto" ? (lowPowerHint ? "2d" : "3d") : renderMode;
   const [colorVersion, setColorVersion] = useState(0);
@@ -354,12 +362,22 @@ export function GraphCanvas({
   }, [cinematic, effectiveMode, lowPowerHint, reducedMotion, FG3D]);
 
   useEffect(() => {
-    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const media = window.matchMedia?.(PREFERS_REDUCED_MOTION_QUERY);
     if (!media) return;
-    const update = () => setReducedMotion(media.matches);
+    const update = () => {
+      reducedMotionRef.current = media.matches;
+      setReducedMotion(media.matches);
+    };
     update();
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
+    // Modern MediaQueryList exposes addEventListener; fall back to the legacy
+    // addListener/removeListener where it is missing (older Safari) so the
+    // live retires still subscribe and unsubscribe cleanly.
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update);
+      return () => media.removeEventListener("change", update);
+    }
+    media.addListener(update);
+    return () => media.removeListener(update);
   }, []);
 
   useEffect(() => {
@@ -532,12 +550,14 @@ export function GraphCanvas({
   // re-settle, fighting the user; a later one-shot variant fit too EARLY (while
   // the layout was still clustered near origin) and then never re-framed.
   const fitGraph = useCallback((ms = 700, pad = 40) => {
+    // Under reduce, the fit still happens but without the animated tween.
+    const duration = reducedMotionRef.current ? 0 : ms;
     // Only one renderer is mounted at a time, so the other ref is undefined and
     // its `?.` call is a no-op — calling both keeps each call typed to its own
     // ForceGraph methods (a union call can fail to typecheck).
     try {
-      graphRef.current?.zoomToFit(ms, pad);
-      graph2dRef.current?.zoomToFit(ms, pad);
+      graphRef.current?.zoomToFit(duration, pad);
+      graph2dRef.current?.zoomToFit(duration, pad);
     } catch {
       /* ref not ready yet — onEngineStop / the settle timer will catch it */
     }
@@ -552,16 +572,17 @@ export function GraphCanvas({
     const stopDuration = 2500;
     stops.forEach(([, point], index) => {
       const timeout = window.setTimeout(() => {
+        const tween = reducedMotionRef.current ? 0 : 2100;
         if (effectiveMode === "2d") {
-          graph2dRef.current?.centerAt(point.x, point.y, 2100);
-          graph2dRef.current?.zoom(1.42, 2100);
+          graph2dRef.current?.centerAt(point.x, point.y, tween);
+          graph2dRef.current?.zoom(1.42, tween);
           return;
         }
         const distance = Math.max(180, Math.min(size.width, size.height) * 0.38);
         graphRef.current?.cameraPosition(
           { x: point.x + distance * 0.56, y: point.y - distance * 0.3, z: distance },
           { x: point.x, y: point.y, z: 0 },
-          2100
+          tween
         );
       }, index * stopDuration);
       tourTimeoutsRef.current.push(timeout);
@@ -583,9 +604,10 @@ export function GraphCanvas({
     (nodeId: string) => {
       const node = data.nodes.find((candidate) => candidate.id === nodeId) as LayoutGraphNode | undefined;
       if (!node || node.x == null || node.y == null) return;
+      const tween = reducedMotionRef.current ? 0 : 720;
       if (effectiveMode === "2d") {
-        graph2dRef.current?.centerAt(node.x, node.y, 720);
-        graph2dRef.current?.zoom(2.15, 720);
+        graph2dRef.current?.centerAt(node.x, node.y, tween);
+        graph2dRef.current?.zoom(2.15, tween);
         return;
       }
       const z = node.z ?? 0;
@@ -593,7 +615,7 @@ export function GraphCanvas({
       graphRef.current?.cameraPosition(
         { x: node.x + distance * 0.52, y: node.y + distance * 0.36, z: z + distance },
         { x: node.x, y: node.y, z },
-        900
+        reducedMotionRef.current ? 0 : 900
       );
     },
     [data.nodes, effectiveMode]
