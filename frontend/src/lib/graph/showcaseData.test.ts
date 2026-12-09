@@ -26,6 +26,15 @@ describe("showcase graph generator", () => {
     expect(types).toEqual(new Set(SHOWCASE_RELATIONSHIP_TYPES));
     expect(graph.links.every((link) => ids.has(link.source) && ids.has(link.target))).toBe(true);
   });
+
+  it("keeps most edges inside their declared community and a small bridge set between them", () => {
+    const graph = createShowcaseGraph();
+    const clusters = new Map(graph.nodes.map((node) => [node.id, node.cluster]));
+    const crossCommunity = graph.links.filter((link) => clusters.get(link.source) !== clusters.get(link.target));
+
+    expect(crossCommunity.length).toBeGreaterThan(0);
+    expect(crossCommunity.length).toBeLessThan(graph.links.length * 0.18);
+  });
 });
 
 describe("cluster colors", () => {

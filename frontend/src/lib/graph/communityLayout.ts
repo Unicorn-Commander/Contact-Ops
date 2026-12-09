@@ -48,8 +48,8 @@ export function getCommunityLayoutTargets(
   const safeHeight = Math.max(320, height);
   const safePadding = Math.max(36, Math.min(padding, Math.min(safeWidth, safeHeight) * 0.28));
   const center = { x: safeWidth / 2, y: safeHeight / 2 };
-  const radiusX = Math.max(110, (safeWidth - safePadding * 2) * 0.36);
-  const radiusY = Math.max(100, (safeHeight - safePadding * 2) * 0.34);
+  const radiusX = Math.max(110, (safeWidth - safePadding * 2) * 0.39);
+  const radiusY = Math.max(100, (safeHeight - safePadding * 2) * 0.42);
   const targets = new Map<string, CommunityPoint>();
 
   unique.forEach((community, index) => {

@@ -183,29 +183,38 @@ export function createShowcaseGraph(seed = 17): ShowcaseGraph {
     addLink(links, personIds[index], organizationIds[orgIndex], "WORKS_AT", 0.95 - (index % 4) * 0.03);
   }
 
-  // Local community ties make the five clusters visually legible without a
-  // force-layout-specific placement hack.
+  // Local community ties make the five clusters visually legible. The person
+  // catalogue is assigned by `(index + seed) % 5`, so local person hops use
+  // multiples of five; a small deterministic subset deliberately crosses that
+  // boundary to create the handful of bridge stories the film needs.
   for (let index = 0; index < personIds.length; index += 1) {
     const person = personIds[index];
-    addLink(links, person, personIds[(index + 5 + seed) % personIds.length], "KNOWS", 0.76 + (index % 4) * 0.04);
-    addLink(links, person, personIds[(index + 17 + seed) % personIds.length], "KNOWS", 0.68 + (index % 5) * 0.04);
+    const knowsPeer = index % 19 === 0 ? index + 1 : index + 5;
+    const knowsSecondPeer = index % 23 === 0 ? index + 2 : index + 10;
+    addLink(links, person, personIds[knowsPeer % personIds.length], "KNOWS", 0.76 + (index % 4) * 0.04);
+    addLink(links, person, personIds[knowsSecondPeer % personIds.length], "KNOWS", 0.68 + (index % 5) * 0.04);
     if (index % 2 === 0) {
-      addLink(links, person, personIds[(index + 1 + seed) % personIds.length], "INTRODUCED_BY", 0.61 + (index % 3) * 0.06);
+      const introducedPeer = index % 29 === 0 ? index + 1 : index + 15;
+      addLink(links, person, personIds[introducedPeer % personIds.length], "INTRODUCED_BY", 0.61 + (index % 3) * 0.06);
     }
     if (index % 2 === 1) {
-      addLink(links, person, personIds[(index + 29 + seed) % personIds.length], "MEETING_WITH", 0.72 + (index % 3) * 0.05);
+      const meetingPeer = index % 31 === 1 ? index + 1 : index + 20;
+      addLink(links, person, personIds[meetingPeer % personIds.length], "MEETING_WITH", 0.72 + (index % 3) * 0.05);
     }
-    addLink(links, person, personIds[(index * 13 + 41 + seed) % personIds.length], "EMAILED", 0.55 + (index % 6) * 0.05);
-    addLink(links, person, topicIds[(index * 3 + seed) % topicIds.length], "INTERESTED_IN", 0.64 + (index % 4) * 0.05);
+    const emailedPeer = index % 13 === 0 ? index + 1 : index + 25;
+    addLink(links, person, personIds[emailedPeer % personIds.length], "EMAILED", 0.55 + (index % 6) * 0.05);
+    addLink(links, person, topicIds[(index + seed) % topicIds.length], "INTERESTED_IN", 0.64 + (index % 4) * 0.05);
     if (index % 3 === 0) {
-      addLink(links, person, topicIds[(index + 4 + seed) % topicIds.length], "INTERESTED_IN", 0.58 + (index % 5) * 0.04);
+      const topicIndex = index % 17 === 0 ? index + 1 + seed : index + 5 + seed;
+      addLink(links, person, topicIds[topicIndex % topicIds.length], "INTERESTED_IN", 0.58 + (index % 5) * 0.04);
     }
   }
 
   // A small directed org-to-org customer chain adds a second order of meaning
   // for the CUSTOMER_OF filter without pretending people own companies.
   for (let index = 0; index < organizationIds.length; index += 1) {
-    addLink(links, organizationIds[index], organizationIds[(index + 7 + seed) % organizationIds.length], "CUSTOMER_OF", 0.58 + (index % 5) * 0.05);
+    const customerIndex = index % 5 === 0 ? index + 7 : index + 5;
+    addLink(links, organizationIds[index], organizationIds[customerIndex % organizationIds.length], "CUSTOMER_OF", 0.58 + (index % 5) * 0.05);
   }
 
   const degree = new Map<string, number>();
