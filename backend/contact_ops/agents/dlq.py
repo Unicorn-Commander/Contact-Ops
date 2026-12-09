@@ -268,9 +268,9 @@ class DeadLetterQueue:
         # GUC is gone (FORCE RLS filters a re-SELECT, so such a lookup would
         # return None and the bump would silently no-op under the production
         # posture). A GUC-less session (no tenant bound, empty or never set)
-        # leaves this None; the bump then falls back to the tenant of the
-        # entry it is bumping, a row this session already read under its own
-        # visibility, so a cross-tenant admin batch needs no single tenant.
+        # leaves this None; the bump then does NOT re-bind at all (row data
+        # never feeds set_config), which is correct for a session that is not
+        # RLS-bound by a tenant GUC, such as a cross-tenant admin batch.
         batch_tenant: str | None = None
         try:
             # Own SAVEPOINT: any caught SQL error without one would abort the
@@ -424,7 +424,7 @@ class DeadLetterQueue:
                             await self._bump_retry_count(
                                 entry_id=entry.id,
                                 error=exc,
-                                rebind_tenant=batch_tenant or str(entry.tenant_id),
+                                rebind_tenant=batch_tenant,
                             )
                     except Exception:
                         logger.warning(
@@ -458,7 +458,7 @@ class DeadLetterQueue:
                                     await self._bump_retry_count(
                                         entry_id=entry.id,
                                         error=resolve_exc,
-                                        rebind_tenant=batch_tenant or str(entry.tenant_id),
+                                        rebind_tenant=batch_tenant,
                                     )
                             except Exception:
                                 logger.warning(
@@ -609,12 +609,12 @@ class DeadLetterQueue:
         *,
         entry_id: UUID,
         error: BaseException,
-        rebind_tenant: str,
+        rebind_tenant: str | None,
     ) -> None:
         rowcount = await self._bump_retry_count_once(
             entry_id=entry_id, error=error
         )
-        if rowcount != 1:
+        if rowcount != 1 and rebind_tenant is not None:
             # The UPDATE matched no row: the session's tenant GUC is gone
             # (a violating callback's COMMIT dropped the transaction-local
             # setting) and RLS now hides the row. Re-bind ONLY the tenant

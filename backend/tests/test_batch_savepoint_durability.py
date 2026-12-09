@@ -1443,6 +1443,52 @@ async def test_dlq_replay_failed_resolve_does_not_lose_the_batch(
             await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
+async def test_dlq_bump_never_rebinds_from_row_data_without_a_captured_tenant(
+    db_engine, monkeypatch
+):
+    """R2-4: when no tenant GUC was captured (batch_tenant None) the bump
+    must NOT re-bind the entry's own tenant (row data must never feed
+    set_config). The session runs as the app role with NO GUC, but is handed
+    entries it could not itself read (patched fetch): the bump matches 0
+    rows, logs no_match, and the retry count stays 0."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqnorb")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "norb", 1)
+            async with AsyncSession(engine) as admin:
+                entries = await DeadLetterQueue(db=admin).list_by_error_class(
+                    tenant_id=tid
+                )
+            assert [e.id for e in entries] == ids
+
+            async def fake_fetch(self: Any, _ids: list[UUID]) -> Any:
+                return entries
+
+            monkeypatch.setattr(DeadLetterQueue, "_fetch_by_ids", fake_fetch)
+            app_engine = _make_app_role_engine(db_engine)
+            try:
+                async with AsyncSession(app_engine) as session:
+
+                    async def replay_fn(entry: Any) -> None:
+                        raise RuntimeError("still bad")
+
+                    with _capture_warning() as warnings:
+                        result = await DeadLetterQueue(db=session).replay(
+                            dlq_ids=ids, replay_fn=replay_fn
+                        )
+                    await session.commit()
+            finally:
+                await app_engine.dispose()
+
+            assert (result.replayed, result.still_failing) == (0, 1)
+            assert any(
+                "dlq_retry_bump_no_match" in r.getMessage() for r in warnings
+            )
+            assert (await _dlq_state(engine, tid))[ids[0]] == (0, False)
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
 async def test_dlq_replay_processes_items_in_dlq_ids_order(db_engine):
     """The processing order is the caller's dlq_ids order, not heap order:
     the stop-batch policy decides which items run based on position."""
