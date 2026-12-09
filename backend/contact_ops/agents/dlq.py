@@ -496,6 +496,8 @@ class DeadLetterQueue:
             # rebound does not outlive this bookkeeping statement.
             prior_guc: str | None
             try:
+                # Own SAVEPOINT (MED-3): a caught SQL error without one
+                # would abort the transaction (25P02).
                 async with self.db.begin_nested():
                     prior_guc = cast(
                         "str | None",
@@ -506,6 +508,7 @@ class DeadLetterQueue:
                         ).scalar_one_or_none(),
                     )
             except Exception:
+                logger.warning("dlq_retry_bump_prior_guc_read_failed entry_id=%s", entry_id)
                 prior_guc = None
             try:
                 await self.db.execute(
@@ -516,6 +519,13 @@ class DeadLetterQueue:
                     entry_id=entry_id, error=error
                 )
             finally:
+                # Restore the prior GUC (transaction-local, so it dies with
+                # the batch's transaction anyway). Deliberately NOT in its
+                # own savepoint: the bump's savepoint already committed, and
+                # a savepoint here would commit the very GUC restore we are
+                # writing. A failure here only leaves the batch tenant bound
+                # for the rest of the batch's transaction, which is the
+                # caller's own tenant; the entry id is logged, never data.
                 try:
                     if prior_guc is None:
                         await self.db.execute(
@@ -527,11 +537,9 @@ class DeadLetterQueue:
                             {"t": prior_guc},
                         )
                 except Exception:
-                    # Restoration is best effort: the value is
-                    # transaction-local, so it dies with the batch's
-                    # transaction anyway. Never hide the original state
-                    # with a second failure.
-                    pass
+                    logger.warning(
+                        "dlq_retry_bump_guc_restore_failed entry_id=%s", entry_id
+                    )
         if rowcount != 1:
             # Still no match: the row is not visible to this role at all
             # (RLS-bound session, wrong tenant, or the row is gone). Log the
