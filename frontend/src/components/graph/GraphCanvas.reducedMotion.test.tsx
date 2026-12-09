@@ -1,6 +1,5 @@
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MockInstance } from "vitest";
 import { GraphCanvas } from "./GraphCanvas";
 import type { EgoGraph } from "@/hooks/useEgoGraph";
 
@@ -62,8 +61,8 @@ function stubMatchMedia(reduceMatches: boolean) {
   return reducedMotion;
 }
 
-let raf: ReturnType<typeof vi.spyOn>;
-let caf: ReturnType<typeof vi.spyOn>;
+let raf: import("vitest").MockInstance<typeof window.requestAnimationFrame>;
+let caf: import("vitest").MockInstance<typeof window.cancelAnimationFrame>;
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
