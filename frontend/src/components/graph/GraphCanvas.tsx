@@ -194,9 +194,20 @@ export function GraphCanvas({
   // below are the same ones the static <ForceGraph3D> type-checked.
   // (`no-explicit-any` is disabled repo-wide, so no inline directive is needed.)
   const [FG3D, setFG3D] = useState<any>(null);
+  const [threeModule, setThreeModule] = useState<typeof import("three") | null>(null);
   useEffect(() => {
     let alive = true;
-    void import("react-force-graph-3d").then((m) => {
+    // 3d-force-graph will use window.THREE when it exists. Loading the same
+    // module instance first keeps custom node geometry compatible with the
+    // renderer and avoids the duplicate-THREE failure that custom sprites can
+    // trigger in some bundlers.
+    void import("three").then((three) => {
+      if (typeof window !== "undefined") {
+        (window as Window & { THREE?: typeof three }).THREE = three;
+      }
+      if (alive) setThreeModule(three);
+      return import("react-force-graph-3d");
+    }).then((m) => {
       if (alive) setFG3D(() => m.default);
     });
     return () => {
@@ -574,10 +585,59 @@ export function GraphCanvas({
     (node: GraphNode, color: string, ctx: CanvasRenderingContext2D) => paintAvatarPointerArea2d(node, color, ctx),
     []
   );
-  // 3D nodes use ForceGraph3D's default coloured spheres (reliable across every
-  // WebGL stack — the pattern proven in Customer-Ops/Meeting-Ops). The custom
-  // CanvasTexture avatar sprite is 2D-only; replacing the 3D node with it was
-  // what rendered the 3D scene blank. Labels come from the HTML overlay below.
+  const nodeOpacityAccessor = useCallback(
+    (node: GraphNode) => (hasInteractionFocus && !highlightedNodeSet.has(node.id) ? 0.12 : 0.92),
+    [hasInteractionFocus, highlightedNodeSet]
+  );
+  // Lightweight geometry keeps the 3D visual grammar legible without remote
+  // textures: people are spheres, organisations are beveled tiles, and topics
+  // are diamonds. The renderer still owns positioning and hit-testing.
+  const nodeThreeObjectCacheRef = useRef(new Map<string, import("three").Object3D>());
+  const nodeThreeObjectAccessor = useCallback(
+    (node: GraphNode) => {
+      if (!threeModule) return undefined;
+      const cached = nodeThreeObjectCacheRef.current.get(node.id);
+      if (cached) {
+        const material = (cached as import("three").Mesh).material as import("three").Material & { opacity?: number };
+        if (typeof material.opacity === "number") material.opacity = nodeOpacityAccessor(node);
+        return cached;
+      }
+      const normalizedKind = node.kind.toLowerCase();
+      const size = Math.max(3.8, Math.min(12, 2.6 + Math.sqrt(node.val ?? 4) * 0.95));
+      const color = node.color && /^(#|rgb\(|hsl\()/i.test(node.color) ? node.color : canvasColors.avatar(node.name || node.id);
+      const material = new threeModule.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: nodeOpacityAccessor(node)
+      });
+      let geometry: import("three").BufferGeometry;
+      if (normalizedKind === "topic" || normalizedKind === "tag") {
+        geometry = new threeModule.OctahedronGeometry(size * 1.15, 0);
+      } else if (normalizedKind === "organization" || normalizedKind === "org" || normalizedKind === "company") {
+        const shape = new threeModule.Shape();
+        const width = size * 1.4;
+        const height = size * 1.4;
+        const radius = size * 0.28;
+        shape.moveTo(-width / 2 + radius, -height / 2);
+        shape.lineTo(width / 2 - radius, -height / 2);
+        shape.quadraticCurveTo(width / 2, -height / 2, width / 2, -height / 2 + radius);
+        shape.lineTo(width / 2, height / 2 - radius);
+        shape.quadraticCurveTo(width / 2, height / 2, width / 2 - radius, height / 2);
+        shape.lineTo(-width / 2 + radius, height / 2);
+        shape.quadraticCurveTo(-width / 2, height / 2, -width / 2, height / 2 - radius);
+        shape.lineTo(-width / 2, -height / 2 + radius);
+        shape.quadraticCurveTo(-width / 2, -height / 2, -width / 2 + radius, -height / 2);
+        geometry = new threeModule.ExtrudeGeometry(shape, { depth: size * 0.5, bevelEnabled: true, bevelSegments: 1, bevelSize: size * 0.05, bevelThickness: size * 0.05 });
+        geometry.center();
+      } else {
+        geometry = new threeModule.SphereGeometry(size, 12, 8);
+      }
+      const mesh = new threeModule.Mesh(geometry, material);
+      nodeThreeObjectCacheRef.current.set(node.id, mesh);
+      return mesh;
+    },
+    [canvasColors, nodeOpacityAccessor, threeModule]
+  );
 
   // Stable accessor identities: react-force-graph re-applies any prop whose
   // reference changes, and onEngineTick re-renders every simulation tick, so
@@ -586,10 +646,6 @@ export function GraphCanvas({
     (node: GraphNode) =>
       node.color && /^(#|rgb\(|hsl\()/i.test(node.color) ? node.color : canvasColors.avatar(node.name || node.id),
     [canvasColors]
-  );
-  const nodeOpacityAccessor = useCallback(
-    (node: GraphNode) => (hasInteractionFocus && !highlightedNodeSet.has(node.id) ? 0.12 : 0.92),
-    [hasInteractionFocus, highlightedNodeSet]
   );
   const nodeValAccessor = useCallback(
     (node: GraphNode) => {
@@ -812,6 +868,7 @@ export function GraphCanvas({
         nodeColor={nodeColorAccessor}
         nodeVal={nodeValAccessor}
         nodeOpacity={nodeOpacityAccessor}
+        nodeThreeObject={threeModule ? nodeThreeObjectAccessor : undefined}
         nodeRelSize={5}
         nodeResolution={16}
         linkColor={linkColorAccessor}

@@ -31,6 +31,7 @@ describe("showcase graph generator", () => {
 describe("cluster colors", () => {
   it("is deterministic and shared by every node in a community", () => {
     const graph = createShowcaseGraph();
+    expect(new Set(SHOWCASE_CLUSTERS.map((cluster) => colorForCluster(cluster))).size).toBe(SHOWCASE_CLUSTERS.length);
     for (const cluster of SHOWCASE_CLUSTERS) {
       const colors = new Set(graph.nodes.filter((node) => node.cluster === cluster).map((node) => node.color));
       expect(colors).toEqual(new Set([colorForCluster(cluster)]));

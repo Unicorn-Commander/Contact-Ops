@@ -14,7 +14,7 @@ export const SHOWCASE_RELATIONSHIP_TYPES = [
 export const SHOWCASE_CLUSTERS = [
   "signal guild",
   "field studio",
-  "civic mesh",
+  "civic commons",
   "quiet systems",
   "lumen commons"
 ] as const;
