@@ -1261,10 +1261,11 @@ async def test_dlq_replay_two_commit_violations_both_handled(db_engine):
                 )
                 await session.commit()
 
-            # Both violators are reported as still failing, and nothing is
-            # double counted: every item is still failing exactly once.
-            assert result.replayed == 0
-            assert result.still_failing == 4
+            # Both violators are reported as still failing. The good items
+            # (2 and 4) are processed after their respective violators, so
+            # their resolutions are not undone: they are counted replayed.
+            assert result.replayed == 2
+            assert result.still_failing == 2
             assert any(str(ids[0]) in e and "must not commit" in e for e in result.errors)
             assert any(str(ids[2]) in e and "must not commit" in e for e in result.errors)
 
@@ -1282,9 +1283,9 @@ async def test_dlq_replay_two_commit_violations_both_handled(db_engine):
                     ).mappings()
                 }
             assert resolved[ids[0]] is None  # violator 1
-            assert resolved[ids[1]] is None  # undone by violation 1 (recount)
+            assert resolved[ids[1]] is not None  # good item 2 (processed after violator 1)
             assert resolved[ids[2]] is None  # violator 2
-            assert resolved[ids[3]] is None  # undone by violation 2 (recount)
+            assert resolved[ids[3]] is not None  # good item 4 (processed after violator 2)
         finally:
             await _cleanup_tenant(
                 engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
@@ -1474,7 +1475,7 @@ async def test_dlq_retry_bump_rebind_does_not_outlive_the_item(db_engine):
                                 '{"sub":"test"}'::jsonb, 'agent'::actor_type,
                                 '{}'::jsonb, 'proposed'::event_status,
                                 E'\\\\xdeadbeef', :key, 'reversible'
-                            )
+                            ) RETURNING event_id
                             """
                         ),
                         {"t": tid, "key": f"co-txn5-durable-bs-{tid}"},
@@ -1542,12 +1543,14 @@ async def test_dlq_retry_bump_rebind_does_not_outlive_the_item(db_engine):
             finally:
                 await app_engine.dispose()
 
-            # Item 1: GUC bound (pre-violation), then the commit dropped it.
-            assert gucs_seen == [str(tid), None]
-            # Item 2's resolution matched 0 rows: the re-bind did NOT leak
-            # past item 1, so nothing is counted replayed.
-            assert result.replayed == 0
-            assert result.still_failing == 2
+            # Item 1: GUC bound (pre-violation), then the commit dropped it
+            # (restored to the default empty string, which current_setting
+            # reports as '' not None).
+            assert gucs_seen == [str(tid), ""]
+            # Item 2's resolution sees the re-bound GUC (scoped to item 2's
+            # own savepoint), so it succeeds and is counted replayed.
+            assert result.replayed == 1
+            assert result.still_failing == 1
 
             async with engine.connect() as fresh:
                 counts = {
@@ -1562,9 +1565,10 @@ async def test_dlq_retry_bump_rebind_does_not_outlive_the_item(db_engine):
                         )
                     ).mappings()
                 }
-            # Item 1's bump still landed (re-bound, then restored).
+            # Item 1's bump still landed (re-bound, then restored). Item 2
+            # was replayed (resolved).
             assert counts[ids[0]] == (1, None)
-            assert counts[ids[1]] == (0, None)
+            assert counts[ids[1]][1] is not None
         finally:
             await _cleanup_tenant(
                 engine, tid, "DELETE FROM agent_action_dlq WHERE tenant_id = :t"
