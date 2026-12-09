@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GraphCanvas } from "./GraphCanvas";
 import type { EgoGraph } from "@/hooks/useEgoGraph";
@@ -21,8 +21,19 @@ vi.mock("react-force-graph-2d", async () => {
 });
 vi.mock("react-force-graph-3d", async () => {
   const React = await import("react");
-  return { default: React.forwardRef(() => <div data-testid="renderer-3d" />) };
+  return {
+    default: React.forwardRef((props: any, ref) => {
+      React.useImperativeHandle(ref, () => ({
+        zoomToFit: vi.fn(),
+        graph2ScreenCoords: vi.fn(() => ({ x: 0, y: 0 })),
+        controls: () => mockState.controls3d
+      }));
+      mockState.props3d = props;
+      return <div data-testid="renderer-3d" />;
+    })
+  };
 });
+vi.mock("three", () => ({ default: {} }));
 
 const graph: EgoGraph = {
   nodes: [{ id: "person", name: "Synthetic person", kind: "Person", group: "Person" }],
@@ -73,7 +84,16 @@ let caf: import("vitest").MockInstance<typeof window.cancelAnimationFrame>;
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  // A truthy WebGL probe keeps detectLowPowerHint() false in jsdom, so the
+  // 3D controls test measures the reduced-motion gate rather than the
+  // low-power fallback. 2D consumers still see null and take their fallbacks.
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+    ((contextId: string) =>
+      contextId === "webgl" || contextId === "experimental-webgl" ? { getExtension: vi.fn() } : null) as unknown as (
+      contextId: "2d",
+      options?: CanvasRenderingContext2DSettings
+    ) => CanvasRenderingContext2D | null
+  );
   raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
   caf = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
 });
@@ -161,5 +181,37 @@ describe("graph flow particles vs prefers-reduced-motion", () => {
       reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
     });
     expect(particleCounts()).toEqual({ selected: 1, cross: 1 });
+  });
+});
+
+describe("graph 3D auto-rotate vs prefers-reduced-motion", () => {
+  // Mounts with reduce OFF: detectLowPowerHint() is sampled once at mount and
+  // folds reducedMotion into the low-power fallback, so a reduce-first mount
+  // pins autoRotate off through the hint, not through the live gate. Off-first
+  // is what proves the gate itself flips live in both directions.
+  it("flips controls.autoRotate off and on live with the media query", async () => {
+    mockState.controls3d.autoRotate = undefined;
+    const reducedMotion = stubMatchMedia(false);
+    render(
+      <GraphCanvas
+        graph={flowGraph}
+        selectedNodeId={null}
+        renderMode="3d"
+        cinematic
+        onNodeClick={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByTestId("renderer-3d")).toBeInTheDocument());
+    expect(mockState.controls3d.autoRotate).toBe(true);
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = true;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(mockState.controls3d.autoRotate).toBe(false);
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = false;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(mockState.controls3d.autoRotate).toBe(true);
   });
 });

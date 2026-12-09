@@ -349,7 +349,9 @@ export function GraphCanvas({
     controls.enableDamping = true;
     controls.enablePan = true;
     controls.enableZoom = true;
-  }, [cinematic, effectiveMode, lowPowerHint, reducedMotion]);
+    // FG3D mounts asynchronously (dynamic import), so the ref does not exist on
+    // the first pass; re-run once it does or the autoRotate gate never applies.
+  }, [cinematic, effectiveMode, lowPowerHint, reducedMotion, FG3D]);
 
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
