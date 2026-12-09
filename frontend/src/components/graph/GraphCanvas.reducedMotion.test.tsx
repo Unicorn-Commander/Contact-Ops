@@ -6,14 +6,16 @@ import type { EgoGraph } from "@/hooks/useEgoGraph";
 const mockState = vi.hoisted(() => ({
   props2d: null as any,
   props3d: null as any,
-  controls3d: { autoRotate: undefined as boolean | undefined, autoRotateSpeed: 0 }
+  controls3d: { autoRotate: undefined as boolean | undefined, autoRotateSpeed: 0 },
+  zoomToFit2d: vi.fn(),
+  zoomToFit3d: vi.fn()
 }));
 
 vi.mock("react-force-graph-2d", async () => {
   const React = await import("react");
   return {
     default: React.forwardRef((props: any, ref) => {
-      React.useImperativeHandle(ref, () => ({ zoomToFit: vi.fn() }));
+      React.useImperativeHandle(ref, () => ({ zoomToFit: mockState.zoomToFit2d }));
       mockState.props2d = props;
       return <div data-testid="renderer-2d" data-auto-pause-redraw={String(props.autoPauseRedraw)} />;
     })
@@ -24,7 +26,7 @@ vi.mock("react-force-graph-3d", async () => {
   return {
     default: React.forwardRef((props: any, ref) => {
       React.useImperativeHandle(ref, () => ({
-        zoomToFit: vi.fn(),
+        zoomToFit: mockState.zoomToFit3d,
         graph2ScreenCoords: vi.fn(() => ({ x: 0, y: 0 })),
         controls: () => mockState.controls3d
       }));
@@ -95,6 +97,10 @@ beforeEach(() => {
   );
   raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
   caf = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+  // vi.restoreAllMocks() only unwinds spyOn spies; these vi.fn() camera mocks
+  // would otherwise carry calls from one test into the next.
+  mockState.zoomToFit2d.mockClear();
+  mockState.zoomToFit3d.mockClear();
 });
 
 afterEach(() => {
@@ -212,5 +218,47 @@ describe("graph 3D auto-rotate vs prefers-reduced-motion", () => {
       reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
     });
     expect(mockState.controls3d.autoRotate).toBe(true);
+  });
+});
+
+describe("graph camera tweens vs prefers-reduced-motion", () => {
+  // autoFit fires on mount from the size effect, so the fit call is observable
+  // without waiting on the (mocked) force engine. Under reduce it must still fit
+  // but with a 0 ms tween; without reduce it keeps the animated duration.
+  it("fits with a 0 ms tween under reduce (repositions without animating)", () => {
+    stubMatchMedia(true);
+    render(<GraphCanvas {...props} />);
+    expect(mockState.zoomToFit2d).toHaveBeenCalled();
+    for (const [ms] of mockState.zoomToFit2d.mock.calls) {
+      expect(ms).toBe(0);
+    }
+  });
+
+  it("keeps the animated tween duration without reduce", () => {
+    stubMatchMedia(false);
+    render(<GraphCanvas {...props} />);
+    expect(mockState.zoomToFit2d).toHaveBeenCalledWith(300, 40);
+  });
+});
+
+describe("reduced-motion media listener subscription", () => {
+  it("falls back to legacy addListener/removeListener and unsubscribes on unmount", () => {
+    const listeners = new Set<EventListener>();
+    const legacyMql = {
+      matches: false,
+      media: "(prefers-reduced-motion: reduce)",
+      onchange: null,
+      addListener: (callback: EventListener) => listeners.add(callback),
+      removeListener: (callback: EventListener) => listeners.delete(callback),
+      dispatchEvent: () => true
+    };
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        (query === "(prefers-reduced-motion: reduce)" ? legacyMql : undefined) as unknown as MediaQueryList
+    );
+    const view = render(<GraphCanvas {...props} />);
+    expect(listeners.size).toBe(1);
+    view.unmount();
+    expect(listeners.size).toBe(0);
   });
 });
