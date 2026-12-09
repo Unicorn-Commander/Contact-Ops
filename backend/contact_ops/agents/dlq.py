@@ -215,6 +215,35 @@ class DeadLetterQueue:
             return ReplayResult(0, 0, 0, [])
 
         entries = await self._fetch_by_ids(dlq_ids)
+        if not entries:
+            return ReplayResult(0, 0, 0, [])
+
+        # Capture the caller's tenant GUC once, before the first replay_fn can
+        # drop it (a committing callback ends the transaction, which releases
+        # a transaction-local GUC). The bump below re-binds ONLY this value;
+        # it never re-reads tenant data, which is invisible once the GUC is
+        # gone (FORCE RLS filters a re-SELECT, so such a lookup would return
+        # None and the bump would silently no-op under the production
+        # posture).
+        try:
+            # Own SAVEPOINT: any caught SQL error without one would abort the
+            # transaction (25P02) and lose the whole batch's COMMIT.
+            async with self.db.begin_nested():
+                batch_tenant: str | None = (
+                    await self.db.execute(
+                        text("SELECT current_setting('app.tenant_id', true)")
+                    )
+                ).scalar_one_or_none()
+        except Exception:
+            batch_tenant = None
+        if batch_tenant is None:
+            # GUC-less session: use the entries' tenant instead. Every entry
+            # was just read under the caller's own visibility scope, so it
+            # carries the caller's tenant; the assert below keeps the batch
+            # homogeneous.
+            batch_tenant = str(entries[0].tenant_id)
+            for entry in entries:
+                assert str(entry.tenant_id) == batch_tenant
         replayed = 0
         still_failing = 0
         skipped = 0
@@ -306,7 +335,11 @@ class DeadLetterQueue:
                         # would leave the transaction aborted (25P02) and lose
                         # every later item and the batch's COMMIT.
                         async with self.db.begin_nested():
-                            await self._bump_retry_count(entry_id=entry.id, error=exc)
+                            await self._bump_retry_count(
+                                entry_id=entry.id,
+                                error=exc,
+                                batch_tenant=batch_tenant,
+                            )
                     except Exception:
                         # The entry stays pending; the next drain retries it.
                         logger.warning(
@@ -441,25 +474,58 @@ class DeadLetterQueue:
         *,
         entry_id: UUID,
         error: BaseException,
+        batch_tenant: str,
     ) -> None:
         rowcount = await self._bump_retry_count_once(
             entry_id=entry_id, error=error
         )
         if rowcount != 1:
             # The UPDATE matched no row: the session's tenant GUC is gone
-            # (e.g. a violating callback's COMMIT dropped the
-            # transaction-local setting) and RLS now hides the row. Re-bind
-            # the GUC for the row's own tenant and retry once; the entry
-            # carries its tenant_id from _fetch_by_ids.
-            tenant_id = await self._fetch_tenant_id(entry_id)
-            if tenant_id is not None:
+            # (a violating callback's COMMIT dropped the transaction-local
+            # setting) and RLS now hides the row. Re-bind ONLY the tenant
+            # the caller captured before the batch started (never a value
+            # read from row data: FORCE RLS filters that read once the GUC
+            # is gone, so it would return None and the bump would no-op
+            # silently). Restore the prior GUC value afterwards so the
+            # rebound does not outlive this bookkeeping statement.
+            prior_guc: str | None
+            try:
+                async with self.db.begin_nested():
+                    prior_guc = cast(
+                        "str | None",
+                        (
+                            await self.db.execute(
+                                text("SELECT current_setting('app.tenant_id', true)")
+                            )
+                        ).scalar_one_or_none(),
+                    )
+            except Exception:
+                prior_guc = None
+            try:
                 await self.db.execute(
                     text("SELECT set_config('app.tenant_id', :t, true)"),
-                    {"t": str(tenant_id)},
+                    {"t": batch_tenant},
                 )
                 rowcount = await self._bump_retry_count_once(
                     entry_id=entry_id, error=error
                 )
+            finally:
+                try:
+                    if prior_guc is None:
+                        await self.db.execute(
+                            text("SELECT set_config('app.tenant_id', '', true)")
+                        )
+                    else:
+                        await self.db.execute(
+                            text("SELECT set_config('app.tenant_id', :t, true)"),
+                            {"t": prior_guc},
+                        )
+                except Exception:
+                    # Restoration is best effort: the value is
+                    # transaction-local, so it dies with the batch's
+                    # transaction anyway. Never hide the original state
+                    # with a second failure.
+                    pass
         if rowcount != 1:
             # Still no match: the row is not visible to this role at all
             # (RLS-bound session, wrong tenant, or the row is gone). Log the
@@ -490,27 +556,3 @@ class DeadLetterQueue:
         # An UPDATE statement yields a CursorResult; rowcount is the number
         # of rows the policy-visible UPDATE actually matched.
         return int(cast("CursorResult[Any]", result).rowcount or 0)
-
-    async def _fetch_tenant_id(self, entry_id: UUID) -> UUID | None:
-        """The row's tenant_id, or None if the row is not visible to this role.
-
-        Read without a tenant GUC bound so the lookup is not itself RLS-gated
-        by a stale or missing GUC; returns None on any read failure.
-        """
-        try:
-            result = await self.db.execute(
-                text(
-                    "SELECT tenant_id FROM agent_action_dlq "
-                    "WHERE id = CAST(:id AS uuid)"
-                ),
-                {"id": str(entry_id)},
-            )
-            value = result.scalar_one_or_none()
-        except Exception:
-            return None
-        if value is None:
-            return None
-        try:
-            return UUID(str(value))
-        except (ValueError, TypeError):
-            return None
