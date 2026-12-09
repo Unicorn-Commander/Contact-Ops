@@ -1324,6 +1324,52 @@ async def test_dlq_replay_raw_commit_under_app_role_reports_outcome_unknown(
             await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
 
 
+async def test_dlq_replay_raw_commit_begin_is_a_violation(db_engine):
+    """R2-3: a raw ``COMMIT`` then ``BEGIN`` leaves the server inside a NEW
+    transaction, so the savepoint RELEASE fails with 3B001 (no such
+    savepoint), not 25P01. It is still a violation: the batch stops, the
+    violator is reported, later items are never called."""
+    async with _own_engine(db_engine) as engine:
+        tid = await _seed_tenant(engine, "dlqcb")
+        try:
+            ids = await _seed_dlq_batch(engine, tid, "cb", 3)
+            called: list[UUID] = []
+            async with AsyncSession(engine) as session:
+
+                async def replay_fn(entry: Any) -> None:
+                    called.append(entry.id)
+                    if entry.id == ids[1]:
+                        await session.execute(text("COMMIT"))
+                        await session.execute(text("BEGIN"))
+
+                result = await DeadLetterQueue(db=session).replay(
+                    dlq_ids=ids, replay_fn=replay_fn
+                )
+                await session.commit()
+
+            assert called == [ids[0], ids[1]]
+            assert any(
+                str(ids[1]) in e and "must not commit or roll back" in e
+                for e in result.errors
+            )
+            assert any(
+                str(ids[2]) in e and "not replayed" in e for e in result.errors
+            )
+            # The failed RELEASE leaves a new aborted transaction, so no
+            # recount is possible: item 1 is "outcome unknown", not "undone".
+            assert (result.replayed, result.still_failing) == (0, 3)
+            assert any(
+                str(ids[0]) in e and "outcome unknown" in e
+                for e in result.errors
+            )
+            assert not any("undone" in e for e in result.errors)
+            state = await _dlq_state(engine, tid)
+            assert state[ids[0]][1] is True  # committed by the raw COMMIT
+            assert state[ids[2]][1] is False
+        finally:
+            await _cleanup_tenant(engine, tid, _DLQ_CLEANUP)
+
+
 async def test_dlq_replay_caller_rollback_after_raw_violation(db_engine):
     """P2 (MED-D): [violator(raw COMMIT), good, good] and then the CALLER
     rolls back. After a raw violation no write may escape the caller's

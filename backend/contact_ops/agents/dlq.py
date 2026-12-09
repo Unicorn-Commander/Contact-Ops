@@ -26,18 +26,32 @@ logger = logging.getLogger(__name__)
 # SQLSTATE 25P01: no_active_sql_transaction. PostgreSQL raises it for a
 # RELEASE/ROLLBACK TO SAVEPOINT issued after the transaction ended.
 _NO_ACTIVE_SQL_TRANSACTION = "25P01"
+# SQLSTATE 3B001: invalid_savepoint_specification. Raised when the savepoint
+# is gone but a NEW transaction is open (raw ``COMMIT; BEGIN``).
+_INVALID_SAVEPOINT = "3B001"
 
 
-def _is_no_active_transaction(exc: BaseException) -> bool:
-    """True when ``exc`` carries SQLSTATE 25P01 (checked by code, not text)."""
+def _sqlstates(exc: BaseException) -> set[str]:
+    """SQLSTATE codes carried by ``exc`` (checked by code, not text)."""
     orig = getattr(exc, "orig", None)
-    for candidate in (orig, getattr(orig, "__cause__", None), exc.__cause__):
+    codes: set[str] = set()
+    for candidate in (exc, orig, getattr(orig, "__cause__", None), exc.__cause__):
         code = getattr(candidate, "sqlstate", None) or getattr(
             candidate, "pgcode", None
         )
-        if code == _NO_ACTIVE_SQL_TRANSACTION:
-            return True
-    return False
+        if code:
+            codes.add(str(code))
+    return codes
+
+
+def _is_no_active_transaction(exc: BaseException) -> bool:
+    """True when ``exc`` carries SQLSTATE 25P01."""
+    return _NO_ACTIVE_SQL_TRANSACTION in _sqlstates(exc)
+
+
+def _is_invalid_savepoint(exc: BaseException) -> bool:
+    """True when ``exc`` carries SQLSTATE 3B001."""
+    return _INVALID_SAVEPOINT in _sqlstates(exc)
 
 ReplayFn = Callable[["DLQEntry"], Awaitable[None]]
 
@@ -353,8 +367,15 @@ class DeadLetterQueue:
                     raw_violation = (
                         not ended
                         and not savepoint_violation
-                        and _is_no_active_transaction(exc)
+                        and (
+                            _is_no_active_transaction(exc)
+                            or _is_invalid_savepoint(exc)
+                        )
                     )
+                    # 3B001: raw ``COMMIT; BEGIN`` left the server in a NEW
+                    # (now aborted by the failed RELEASE) transaction, so no
+                    # read is possible: earlier items' outcome is unknown.
+                    recount_possible = not _is_invalid_savepoint(exc)
                     event_violation = bool(
                         ended and ended[-1] in ("commit", "rollback")
                     )
@@ -368,7 +389,7 @@ class DeadLetterQueue:
                         # transaction end, the recount would see 0 rows and
                         # report durable work as undone, so those items are
                         # reported "outcome unknown" instead.
-                        if batch_tenant is None:
+                        if batch_tenant is None and recount_possible:
                             undone_ids = await self._undone_replays(pending_ids)
                             undone_note = "replay undone by session rollback"
                         else:
