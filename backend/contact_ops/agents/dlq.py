@@ -78,7 +78,8 @@ class ReplayResult:
     UPDATE matched 0 rows, AND earlier entries that never failed but were
     rolled back by a violating callback (their ``replay_fn`` succeeded, but
     the callback's session rollback undid the resolution; they stay
-    unresolved and are not retry-count bumped).
+    unresolved, are named in ``errors`` under the "undone by session
+    rollback" note, and are not retry-count bumped).
     """
 
     replayed: int
@@ -261,6 +262,12 @@ class DeadLetterQueue:
         def _on_rollback(_conn: object) -> None:
             nonlocal replayed, still_failing
             ended.append("rollback")
+            # The violating callback rolled the session back, so every
+            # resolution still pending is undone. The violating entry itself
+            # is reported under its own error line by the loop, so it is left
+            # out here to avoid a double line; the undone earlier items are
+            # reported under the "undone by session rollback" note that ties
+            # them to the callback's ROLLBACK.
             for undone in pending_ids:
                 replayed -= 1
                 still_failing += 1
@@ -276,6 +283,48 @@ class DeadLetterQueue:
                     skipped += 1
                     continue
                 ended.clear()
+                # Keep the GUC that was current when replay() started in force
+                # for this item's bookkeeping: replay_fn may have ended the
+                # session's transaction (a committing callback), which drops a
+                # transaction-local GUC and, under FORCE RLS, hides the entry
+                # from the resolution UPDATE below (0 rows) or from the
+                # retry-count bump in the except handler. Re-bind the captured
+                # value only when it is missing, and restore the prior value in
+                # a finally so the re-bind cannot outlive this item (see
+                # _bump_retry_count's own scoped re-bind for the same contract).
+                prior_item_guc: str | None
+                try:
+                    # Own SAVEPOINT (MED-3): a caught SQL error without one
+                    # would abort the transaction (25P02).
+                    async with self.db.begin_nested():
+                        prior_item_guc = cast(
+                            "str | None",
+                            (
+                                await self.db.execute(
+                                    text(
+                                        "SELECT current_setting('app.tenant_id', true)"
+                                    )
+                                )
+                            ).scalar_one_or_none(),
+                        )
+                except Exception:
+                    prior_item_guc = None
+                if prior_item_guc is None and batch_tenant is not None:
+                    # The session's transaction ended and the transaction-local
+                    # GUC was lost: re-bind the caller's captured tenant so the
+                    # bookkeeping statements below (resolution, recount, bump)
+                    # see this batch's rows again. Restore the prior (empty)
+                    # state in a finally so the re-bind cannot outlive the item
+                    # and change what later items observe.
+                    try:
+                        await self.db.execute(
+                            text("SELECT set_config('app.tenant_id', :t, true)"),
+                            {"t": batch_tenant},
+                        )
+                    except Exception:
+                        logger.warning(
+                            "dlq_replay_guc_rebind_failed entry_id=%s", str(entry.id)
+                        )
                 try:
                     # Per-item SAVEPOINT: an aborted PostgreSQL transaction (25P02)
                     # from a failed replay would poison every later item in this
@@ -351,6 +400,19 @@ class DeadLetterQueue:
                         logger.warning(
                             "dlq_retry_bump_failed entry_id=%s", str(entry.id)
                         )
+                finally:
+                    if prior_item_guc is None and batch_tenant is not None:
+                        try:
+                            await self.db.execute(
+                                text(
+                                    "SELECT set_config('app.tenant_id', '', true)"
+                                )
+                            )
+                        except Exception:
+                            logger.warning(
+                                "dlq_replay_guc_restore_failed entry_id=%s",
+                                str(entry.id),
+                            )
         finally:
             event.remove(conn, "commit", _on_commit)
             event.remove(conn, "rollback", _on_rollback)

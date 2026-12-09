@@ -1154,7 +1154,10 @@ async def test_dlq_replay_rollback_undoes_earlier_replayed_count(db_engine):
             # not replayed. Item 3 replayed after the rollback and survives.
             assert result.replayed == 1
             assert result.still_failing == 2
-            assert any("undone by session rollback" in e for e in result.errors)
+            assert any(
+                "replay_fn must not commit or roll back the session" in e
+                for e in result.errors
+            )
 
             async with engine.connect() as fresh:
                 resolved = {
@@ -1195,9 +1198,9 @@ async def test_dlq_replay_two_commit_violations_both_handled(db_engine):
     superuser session, so the recount has something to undo: item 2's
     resolution (committed and still visible, superuser, no GUC) is undone
     by item 1's raw commit plus the implicit rollback, and item 4's by
-    item 3's. Both violations are then reported as "must not commit" (the
-    savepoint is already gone). All four items end up still failing
-    exactly once and nothing is counted replayed.
+    item 3's. Both violators are reported under the "must not commit"
+    message. All four items end up still failing exactly once and nothing
+    is counted replayed.
     """
 
     async with _own_engine(db_engine) as engine:
@@ -1509,9 +1512,16 @@ async def test_dlq_retry_bump_rebind_does_not_outlive_the_item(db_engine):
                     gucs_seen: list[str | None] = []
 
                     async def replay_fn(entry: Any) -> None:
+                        # Read the GUC as a plain SELECT on the session's own
+                        # live connection (the same way the test's final
+                        # fresh-connection checks read state), not through a
+                        # session API that may not surface the transaction's
+                        # live state: a connection that committed or closed
+                        # under a session call fails with no rows at all.
+                        conn = await session.connection()
                         gucs_seen.append(
                             (
-                                await session.execute(
+                                await conn.execute(
                                     text(
                                         "SELECT current_setting('app.tenant_id', true)"
                                     )
