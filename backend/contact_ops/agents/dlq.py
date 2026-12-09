@@ -307,17 +307,23 @@ class DeadLetterQueue:
                     pending_ids.append(entry.id)
                 except Exception as exc:
                     if not ended and self.db.get_transaction() is None:
-                        # First violation: no Connection-level event fired for
-                        # it (the transaction ended by raw SQL, not via
-                        # session.commit/rollback), so the primary signal is
-                        # unavailable; fall back to the visibility recount
-                        # (best effort under RLS).
-                        # Second and later violations in the same batch:
-                        # ``ended`` was cleared on entry, no new event fired
-                        # for this violation either, and ``get_transaction()``
-                        # is still None because the FIRST violator already
-                        # ended the transaction. The same recount fallback
-                        # applies, and it re-checks every id still pending.
+                        # The transaction ended without a Connection-level
+                        # event (raw SQL, not session.commit/rollback), so
+                        # the primary signal is unavailable and the
+                        # visibility recount is the fallback. It is
+                        # best-effort, and under RLS it is a NO-OP once the
+                        # tenant GUC is gone: the lost GUC hides every row
+                        # whether the callback committed or rolled back, so
+                        # the recount sees nothing and keeps the counts as
+                        # they are (conservative, never a false "undone").
+                        # It only undoes a resolution when the rows are
+                        # still visible to this session. Second and later
+                        # violations in the same batch take this same path:
+                        # ``ended`` was cleared on entry, no new event
+                        # fired for this violation either, and
+                        # ``get_transaction()`` is still None because the
+                        # first violator already ended the transaction; the
+                        # recount re-checks every id still pending.
                         undone_ids = await self._undone_replays(pending_ids)
                         for undone in undone_ids:
                             replayed -= 1
