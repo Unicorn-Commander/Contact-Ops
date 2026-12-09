@@ -792,13 +792,17 @@ export function GraphCanvas({
 
   const edgeParticles = useCallback(
     (link: GraphLink) => {
+      // Flow particles are continuous animation: fully retired under
+      // prefers-reduced-motion (selected edges included), restored live when
+      // the setting flips back.
+      if (reducedMotion) return 0;
       const source = resolveNodeId(link.source as string | GraphNode | undefined);
       const target = resolveNodeId(link.target as string | GraphNode | undefined);
       const active = source === selectedNodeId || target === selectedNodeId || source === hoveredNodeId || target === hoveredNodeId;
       if (active) return isProposeOnlyRelationship(link.type) ? 2 : 1;
       return linkIsCrossCommunity(link) && stableLinkHash(link) % 11 === 0 ? 1 : 0;
     },
-    [hoveredNodeId, linkIsCrossCommunity, selectedNodeId]
+    [hoveredNodeId, linkIsCrossCommunity, reducedMotion, selectedNodeId]
   );
 
   const edgeParticleColor = useCallback((link: GraphLink) => edgeColor(link), [edgeColor]);

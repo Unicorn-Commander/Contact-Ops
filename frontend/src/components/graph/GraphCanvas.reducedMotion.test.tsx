@@ -3,11 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GraphCanvas } from "./GraphCanvas";
 import type { EgoGraph } from "@/hooks/useEgoGraph";
 
+const mockState = vi.hoisted(() => ({
+  props2d: null as any,
+  props3d: null as any,
+  controls3d: { autoRotate: undefined as boolean | undefined, autoRotateSpeed: 0 }
+}));
+
 vi.mock("react-force-graph-2d", async () => {
   const React = await import("react");
   return {
     default: React.forwardRef((props: any, ref) => {
       React.useImperativeHandle(ref, () => ({ zoomToFit: vi.fn() }));
+      mockState.props2d = props;
       return <div data-testid="renderer-2d" data-auto-pause-redraw={String(props.autoPauseRedraw)} />;
     })
   };
@@ -109,5 +116,50 @@ describe("graph ambient motion vs prefers-reduced-motion", () => {
     expect(raf).toHaveBeenCalledTimes(1);
     view.unmount();
     expect(reducedMotion.listeners.size).toBe(0);
+  });
+});
+
+// "p2:p4:reports_to" is FNV-1a mod 11 == 0, so the sparse cross-community flow
+// branch of edgeParticles is genuinely exercised (1 particle without reduce).
+const flowGraph = {
+  nodes: [
+    { id: "p1", name: "Wilma Reyes", kind: "Person", group: "Person", cluster: "Alpha" },
+    { id: "p3", name: "Nadia Bloom", kind: "Person", group: "Person", cluster: "Alpha" },
+    { id: "p2", name: "Otto Vance", kind: "Person", group: "Person", cluster: "Beta" },
+    { id: "p4", name: "Ines Okafor", kind: "Person", group: "Person", cluster: "Gamma" }
+  ],
+  links: [
+    { source: "p1", target: "p3", type: "knows", strength: 0.8 },
+    { source: "p2", target: "p4", type: "reports_to", strength: 0.6 }
+  ],
+  node_count: 4,
+  edge_count: 2,
+  truncated: false
+} as unknown as EgoGraph;
+const selectedEdge = { source: "p1", target: "p3", type: "knows", strength: 0.8 };
+const crossCommunityEdge = { source: "p2", target: "p4", type: "reports_to", strength: 0.6 };
+
+function particleCounts() {
+  const accessor = mockState.props2d.linkDirectionalParticles as (link: unknown) => number;
+  return { selected: accessor(selectedEdge), cross: accessor(crossCommunityEdge) };
+}
+
+describe("graph flow particles vs prefers-reduced-motion", () => {
+  it("passes 0 flow particles for selected and cross-community edges under reduce, and flips back live", () => {
+    const reducedMotion = stubMatchMedia(true);
+    render(
+      <GraphCanvas
+        graph={flowGraph}
+        selectedNodeId="p1"
+        renderMode="2d"
+        onNodeClick={vi.fn()}
+      />
+    );
+    expect(particleCounts()).toEqual({ selected: 0, cross: 0 });
+    act(() => {
+      (reducedMotion.mql as unknown as { matches: boolean }).matches = false;
+      reducedMotion.listeners.forEach((callback) => callback(new Event("change")));
+    });
+    expect(particleCounts()).toEqual({ selected: 1, cross: 1 });
   });
 });
