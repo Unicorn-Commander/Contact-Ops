@@ -346,6 +346,71 @@ describe("graph community tour vs prefers-reduced-motion", () => {
     expect(mockState.zoom2d).toHaveBeenCalledWith(1.42, 0);
     view.unmount();
   });
+
+  // The 3D renderer arrives through a dynamic import, so mount on real timers,
+  // wait for renderer-3d, then swap to fake timers and bump tourNonce. The
+  // mount-time autoFit is cleared so only the tour's own fit is observable.
+  async function mount3dTour() {
+    const view = render(
+      <GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="3d" tourNonce={0} onNodeClick={vi.fn()} />
+    );
+    await waitFor(() => expect(screen.getByTestId("renderer-3d")).toBeInTheDocument());
+    mockState.zoomToFit3d.mockClear();
+    vi.useFakeTimers();
+    view.rerender(
+      <GraphCanvas graph={flowGraph} selectedNodeId={null} renderMode="3d" tourNonce={1} onNodeClick={vi.fn()} />
+    );
+    return view;
+  }
+
+  // flowGraph has three communities, so tour stops land at 0, 2500 and
+  // 5000 ms, and the final return fit lands at 3 * 2500 ms.
+  const RETURN_FIT_AT = 3 * 2500;
+
+  it("moves the 3D camera to a tour stop with a 0 ms tween under reduce", async () => {
+    stubMatchMedia(true);
+    const view = await mount3dTour();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(mockState.cameraPosition3d).toHaveBeenCalledTimes(1);
+    const [position, target, ms] = mockState.cameraPosition3d.mock.calls[0];
+    expect(Number.isFinite(position.x)).toBe(true);
+    expect(target).toEqual({ x: expect.any(Number), y: expect.any(Number), z: 0 });
+    expect(ms).toBe(0);
+    view.unmount();
+  });
+
+  it("keeps the 2100 ms 3D tour move without reduce", async () => {
+    stubMatchMedia(false);
+    const view = await mount3dTour();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(mockState.cameraPosition3d).toHaveBeenCalledTimes(1);
+    expect(mockState.cameraPosition3d.mock.calls[0][2]).toBe(2100);
+    view.unmount();
+  });
+
+  it("returns the 3D tour with a 0 ms fit tween under reduce", async () => {
+    stubMatchMedia(true);
+    const view = await mount3dTour();
+    act(() => {
+      vi.advanceTimersByTime(RETURN_FIT_AT);
+    });
+    expect(mockState.zoomToFit3d).toHaveBeenCalledWith(0, 40);
+    view.unmount();
+  });
+
+  it("keeps the 1200 ms final fit of the 3D tour without reduce", async () => {
+    stubMatchMedia(false);
+    const view = await mount3dTour();
+    act(() => {
+      vi.advanceTimersByTime(RETURN_FIT_AT);
+    });
+    expect(mockState.zoomToFit3d).toHaveBeenCalledWith(1200, 40);
+    view.unmount();
+  });
 });
 
 describe("reduced-motion media listener subscription", () => {
