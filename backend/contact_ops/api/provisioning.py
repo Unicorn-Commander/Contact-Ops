@@ -249,36 +249,30 @@ class WorkspaceCreate(BaseModel):
         return (self.display_name or self.name or "").strip()
 
 
-# THE one mapping from Ops-Center's plan (tier_code) to Contact-Ops' tenants.plan_tier
-# (CO-PAID-TIER-1). Individual = ``byok``, Team = ``founder_workspace``; both get
-# the paid tier ``pro`` (the tier the pro agent/GPU tools in mcp/entitlement.py
-# require). Anything not listed here (free, missing, unknown) is ``free``: the
-# table never maps up by default. ``enterprise`` is never granted from here.
-OPS_CENTER_PLAN_TO_TIER: dict[str, str] = {
-    "byok": "pro",
-    "founder_workspace": "pro",
-    "free": "free",
-}
+# CO-PAID-TIER-1 r2: the workspace is the paid tier (``pro``, what the pro
+# agent/GPU tools in mcp/entitlement.py require) exactly when Ops-Center's
+# ``entitlements`` list on the upsert contains ``contact_ops_access``. The tier
+# NAME (byok, founder_workspace, founder_friend, ...) never decides; it is only
+# logged. A missing, empty or unrelated list, or an inactive workspace, is
+# ``free``. This never maps up by default and never grants ``enterprise``.
+PAID_ENTITLEMENT = "contact_ops_access"
+_PAID_TIER = "pro"
 _FREE_TIER = "free"
 
 
-def contact_ops_tier_for_plan(plan: str | None, *, state: str = "active") -> str:
-    """Contact-Ops tier for an Ops-Center plan on a workspace in ``state``.
+def contact_ops_tier_for_entitlements(
+    entitlements: list[str] | None, *, state: str = "active"
+) -> str:
+    """Contact-Ops tier for an Ops-Center entitlement list on a workspace in ``state``.
 
     A workspace that is not ``active`` (suspended or archived: a lapse) gets
-    ``free`` whatever the plan. A value not in the table logs a warning and
-    falls to ``free``, never up.
+    ``free`` whatever the list.
     """
     if state != "active":
         return _FREE_TIER
-    key = (plan or "").strip().lower()
-    if not key:
-        return _FREE_TIER
-    tier = OPS_CENTER_PLAN_TO_TIER.get(key)
-    if tier is None:
-        logger.warning("provisioning_plan_unknown", plan_tier=plan[:64] if plan else None)
-        return _FREE_TIER
-    return tier
+    if entitlements and PAID_ENTITLEMENT in entitlements:
+        return _PAID_TIER
+    return _FREE_TIER
 
 
 _Model = TypeVar("_Model", bound=BaseModel)
@@ -483,10 +477,10 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
                         tenant_id=tenant_id,
                         ops_center_org_id=org_id,
                     )
-            # CO-PAID-TIER-1: the plan Ops-Center sent sets THIS tenant's
+            # CO-PAID-TIER-1: the entitlements Ops-Center sent set THIS tenant's
             # plan_tier (and only this one), in the same transaction. Reached
-            # only past require_control_plane; a re-send with a lower, missing
-            # or unknown plan takes the paid tier back.
+            # only past require_control_plane; a re-send without
+            # contact_ops_access takes the paid tier back.
             state = (
                 await session.execute(
                     text(
@@ -495,15 +489,21 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
                     {"t": tenant_id},
                 )
             ).scalar()
-            wanted_tier = contact_ops_tier_for_plan(
-                payload.plan_tier, state=str(state or "active")
+            wanted_tier = contact_ops_tier_for_entitlements(
+                payload.entitlements, state=str(state or "active")
             )
+            entitled = PAID_ENTITLEMENT in payload.entitlements
             await set_tenant_plan_tier(
                 tenant_id=uuid.UUID(tenant_id),
                 new_tier=wanted_tier,
                 settings=settings,
                 actor="ops-center",
-                reason=f"ops-center plan {(payload.plan_tier or 'none')[:64]!r}",
+                reason=(
+                    f"ops-center entitlement {PAID_ENTITLEMENT} "
+                    f"{'present' if entitled else 'absent'}; "
+                    f"state {str(state or 'active')}; "
+                    f"tier_code {(payload.plan_tier or 'none')[:64]!r}"
+                ),
                 source=OPS_CENTER_SOURCE,
                 session=session,
             )
