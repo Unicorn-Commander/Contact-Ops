@@ -301,3 +301,102 @@ async def test_the_write_works_under_the_runtime_app_role(prov):
     await _upsert(prov, PAID)
     await prov.db.execute(text("RESET ROLE"))
     assert await _tier(prov.db, ORG) == "pro"
+
+
+# ---- CO-PERSONAL-PRO-1: a one-person plan sets the tier on the personal tenant ----
+
+PERSONAL_X = "d1d1d1d1-0000-4000-8000-0000000000d1"
+PERSONAL_Y = "d2d2d2d2-0000-4000-8000-0000000000d2"
+
+
+async def _personal(db: Any, uc_uid: str) -> str:
+    tid = str(uuid.uuid4())
+    slug = f"p-{tid[:8]}"
+    await db.execute(
+        text(
+            "INSERT INTO tenants (id, slug, kind, display_name, owner_user_id, hipaa_mode, "
+            "qdrant_namespace, garage_bucket_prefix) VALUES (CAST(:id AS uuid), :s, 'personal', "
+            ":s, CAST(:o AS uuid), false, :q, :g)"
+        ),
+        {"id": tid, "s": slug, "o": uc_uid, "q": f"contact_ops__{slug}".replace("-", "_"),
+         "g": f"contact-ops-{slug}"},
+    )
+    await db.execute(
+        text(
+            "INSERT INTO user_tenant_membership (user_uc_uid, tenant_id, role, status, "
+            "is_default, added_by) VALUES (:u, CAST(:t AS uuid), 'admin', 'active', true, 'fixture')"
+        ),
+        {"u": uc_uid, "t": tid},
+    )
+    await db.commit()
+    return tid
+
+
+async def _personal_send(prov: Any, owner: str, ents: Any, org_id: str = ORG, **kw: Any) -> Any:
+    payload = body(org_id=org_id, owner=owner, plan_tier="byok", personal=True)
+    payload["entitlements"] = ents
+    return await prov.request("POST", json=payload, **kw)
+
+
+async def _tier_of(db: Any, tid: str) -> str:
+    return str(
+        (await db.execute(text("SELECT plan_tier FROM tenants WHERE id = CAST(:t AS uuid)"),
+                          {"t": tid})).scalar_one()
+    )
+
+
+async def _tool_ok(db: Any, tid: str) -> bool:
+    err = await check_entitlement(
+        tool_name=PRO_TOOL, tenant_id=uuid.UUID(tid), db=db, settings=ENFORCED  # type: ignore[arg-type]
+    )
+    return err is None
+
+
+async def test_individual_personal_tenant_gets_the_paid_tool_and_no_org_workspace(prov):
+    tid = await _personal(prov.db, PERSONAL_X)
+    assert await _tool_ok(prov.db, tid) is False
+    resp = await _personal_send(prov, PERSONAL_X, PAID)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["workspace_id"] == tid
+    assert await _tool_ok(prov.db, tid) is True
+    n = (await prov.db.execute(text("SELECT count(*) FROM tenants WHERE ops_center_org_id IS NOT NULL"))).scalar_one()
+    assert n == 0
+
+
+async def test_cancel_takes_the_personal_tier_back_on_the_next_call(prov):
+    tid = await _personal(prov.db, PERSONAL_X)
+    now = int(time.time())
+    assert (await _personal_send(prov, PERSONAL_X, PAID, token=service_token(iat=now - 10))).status_code == 200
+    assert await _tool_ok(prov.db, tid) is True
+    assert (await _personal_send(prov, PERSONAL_X, FREE_LIST, token=service_token(iat=now - 5))).status_code == 200
+    assert await _tier_of(prov.db, tid) == "free"
+    assert await _tool_ok(prov.db, tid) is False
+
+
+async def test_free_personal_tenant_stays_refused(prov):
+    tid = await _personal(prov.db, PERSONAL_X)
+    assert (await _personal_send(prov, PERSONAL_X, FREE_LIST)).status_code == 200
+    assert await _tool_ok(prov.db, tid) is False
+
+
+async def test_payload_naming_user_y_never_upgrades_user_x(prov):
+    x = await _personal(prov.db, PERSONAL_X)
+    y = await _personal(prov.db, PERSONAL_Y)
+    assert (await _personal_send(prov, PERSONAL_Y, PAID)).status_code == 200
+    assert await _tier_of(prov.db, y) == "pro"
+    assert await _tier_of(prov.db, x) == "free"
+
+
+async def test_owner_without_a_personal_tenant_is_a_retryable_404_and_makes_nothing(prov):
+    resp = await _personal_send(prov, PERSONAL_X, PAID)
+    assert resp.status_code == 404
+    assert resp.json()["detail"]["retryable"] is True
+    n = (await prov.db.execute(text("SELECT count(*) FROM tenants WHERE owner_user_id = CAST(:o AS uuid)"), {"o": PERSONAL_X})).scalar_one()
+    assert n == 0
+
+
+async def test_team_org_path_is_unchanged_and_never_touches_a_personal_tenant(prov):
+    tid = await _personal(prov.db, OWNER)
+    await _upsert(prov, PAID)  # no "personal" flag: Path A
+    assert await _tier(prov.db, ORG) == "pro"
+    assert await _tier_of(prov.db, tid) == "free"
