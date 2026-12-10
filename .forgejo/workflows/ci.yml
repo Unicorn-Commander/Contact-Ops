@@ -80,6 +80,10 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      # Guard: a retired price or plan name must not survive into the shipped
+      # bundle. Runs only the retired-pricing bundle test now that dist/ exists
+      # (the earlier `npm test` ran before the build, so dist/ was absent).
+      - run: npx vitest run src/lib/retiredPricing.test.ts
       # Guard: the /api/ nginx location must forward the full path (no URI part
       # on proxy_pass) and keep every header it sets today. Runs `nginx -t`
       # inside an nginx image when the runner has Docker, otherwise falls back
