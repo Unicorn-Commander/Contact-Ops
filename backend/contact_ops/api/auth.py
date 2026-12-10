@@ -2,12 +2,12 @@
 
 `POST /api/auth/onboard` (Phase 4.4) is the public self-serve entry point. On a
 human's FIRST authenticated request — before they belong to any workspace — it
-materializes their personal workspace via the `provision_personal_workspace`
-SECURITY DEFINER function (migration 0038), writes the resulting tenant_id /
-tenant_slug back onto the Keycloak user (so the next signinSilent mints a
-tenant-bearing token, exactly like switch-workspace), and returns the tenant.
+lands them in the tenant their Ops-Center org owns (org path), or in their
+existing membership's home tenant. It NEVER creates a personal workspace
+(CO-PERSONAL-RETIRE-1): with no org claim and no membership it creates nothing
+and answers 200 `{provisioned: false, reason: "no_workspace"}`.
 It is IDEMPOTENT: a user who already has an active membership gets their existing
-home tenant back with `provisioned: false` and no second workspace is created.
+home tenant back with `provisioned: false`.
 It REUSES switch-workspace's Keycloak attribute-write helper, its
 INERT-503-without-secret posture, its 502-on-KC-error collapse (no secret ever
 logged), and its audit pattern (a `tenant.onboard` action_event). This is the
@@ -87,6 +87,8 @@ router = APIRouter(prefix="/api/auth", tags=["Auth"])
 # Error codes returned in `detail` so the SPA can branch deterministically.
 NOT_A_MEMBER = "NOT_A_MEMBER"
 TENANT_NOT_FOUND = "TENANT_NOT_FOUND"
+# onboard answer (200, reason field): no org claim and no membership.
+NO_WORKSPACE = "no_workspace"
 
 # Keycloak Admin REST + token call timeout. Matches the connectors' house value.
 _KC_TIMEOUT_SECONDS = 30
@@ -103,11 +105,14 @@ class SwitchWorkspaceResponse(BaseModel):
 
 
 class OnboardResponse(BaseModel):
-    tenant_id: uuid.UUID
-    tenant_slug: str
-    # False when the user already had an active membership (idempotent replay);
-    # True when this call materialized a brand-new personal workspace.
+    tenant_id: uuid.UUID | None = None
+    tenant_slug: str | None = None
+    # True only when an org tenant was created by this call (org path). False
+    # for an existing membership (replay) and for "no workspace".
     provisioned: bool
+    # Set to NO_WORKSPACE (tenant_id/tenant_slug null) when the caller has no
+    # Ops-Center org claim and no membership: nothing was created.
+    reason: str | None = None
 
 
 class SignupConfigResponse(BaseModel):
@@ -299,41 +304,32 @@ async def switch_workspace(
 @router.post(
     "/onboard",
     response_model=OnboardResponse,
-    summary="Provision the caller's personal workspace on first login (self-serve)",
+    summary="Land the caller in their org workspace on first login (never creates a personal one)",
 )
 async def onboard(request: Request, setup_check: bool = False) -> OnboardResponse:
-    """Materialize the caller's first personal workspace (idempotent).
+    """Land the caller in their workspace on first login. Never creates a personal one.
 
+    Every Contact-Ops tenant is an Ops-Center org's tenant (CO-PERSONAL-RETIRE-1).
     Reached by a Keycloak token that has passed FULL signature/issuer/audience
     verification in the middleware but may lack a tenant_id (the middleware lets
-    a tenant-less verified KC token reach ONLY this route — see
-    middleware/jwt_validation.py). Flow:
+    a tenant-less verified KC token reach this route). Flow:
 
-      1. Require a Keycloak-issued token (iss == KEYCLOAK_ISSUER). PAT / Brigade
-         / standalone identities are single-tenant by construction and have no
-         Keycloak user to provision against -> 400. This mirrors switch-workspace
-         and is a second, independent issuer check (defense in depth: even though
-         the middleware allowance is KC-only, the handler does not trust that).
-      2. uc_uid is the middleware-pinned `sub` (the membership key). Fail-closed
-         if absent.
-      3. Idempotency: if the user already has ANY active membership, return their
-         home tenant {tenant_id, tenant_slug, provisioned: false} — do NOT create
-         a second workspace. (The DB function is itself idempotent under an
-         advisory lock; this is the cheap pre-check so the happy replay path does
-         no KC write at all.)
-      4. Otherwise call provision_personal_workspace(uc_uid, preferred_username,
-         email), then set the new tenant_id / tenant_slug on the KC user via the
-         SAME confidential contact-ops-switch admin write switch-workspace uses,
-         so a subsequent signinSilent mints a tenant-bearing token. INERT-503 if
-         the switch client secret is unset; any KC failure -> 502 (secret never
-         leaks). Emit a `tenant.onboard` audit event. Return provisioned: true.
+      1. Require a Keycloak-issued token (iss == KEYCLOAK_ISSUER) -> else 400.
+      2. uc_uid is the middleware-pinned `sub` (the membership key); fail closed.
+      3. Ops-Center org claim present -> create or join that org's tenant
+         (_onboard_into_org).
+      4. No org claim, but an active membership -> return that tenant
+         {tenant_id, tenant_slug, provisioned: false}; backfill the Keycloak
+         tenant attribute only when the token carries no tenant_id.
+      5. No org claim and no membership -> create NOTHING (no tenant, no
+         Keycloak write, no Garage bucket, no billing customer) and answer
+         200 {provisioned: false, reason: "no_workspace", tenant_id: null,
+         tenant_slug: null}.
 
     ``?setup_check=1`` is the page's once-per-session call for a user whose
     token already carries a workspace. For an org user it creates or joins the
-    org tenant and finishes any setup step still missing, exactly as above, but
-    never writes the Keycloak tenant attributes: the user stays in the
-    workspace their token names. The personal path already writes nothing for
-    a token that carries a tenant.
+    org tenant and finishes any setup step still missing, but never writes the
+    Keycloak tenant attributes.
     """
     settings = get_settings()
     claims = getattr(request.state, "jwt_claims", None)
@@ -366,7 +362,7 @@ async def onboard(request: Request, setup_check: bool = False) -> OnboardRespons
 
     # (2b) Org-scoped tenancy (F5): a user signing in from an Ops-Center org
     # creates or joins the tenant THAT ORG owns, keyed on the org id only. The
-    # personal path below never runs for them. Dormant while the claim name is
+    # no-claim path below never runs for them. Dormant while the claim name is
     # unset.
     ops_center_org_id = _ops_center_org_id(claims, settings)
     if ops_center_org_id is not None:
@@ -379,196 +375,78 @@ async def onboard(request: Request, setup_check: bool = False) -> OnboardRespons
             setup_check=setup_check,
         )
 
-    # (3) Idempotent fast path + (4) provisioning, in a single short-lived
-    # session. We bind uc_uid for attribution but DELIBERATELY leave tenant
-    # unbound at first (current_tenant_id() -> NULL): we do not yet know which
-    # workspace is the caller's home. The membership pre-check reads
-    # `user_tenant_membership` ALONE (uc_uid-keyed; readable under utm_tenant_scope
-    # RLS which keys on app.uc_uid) — it does NOT join `tenants`, because the
-    # `tenants` SELECT policy is `id = current_tenant_id()` and with no tenant
-    # bound that is NULL-over-deny (0034's noted recursion/NULL trap). The
-    # provisioning function is DEFINER and bypasses RLS regardless, so its INSERTs
-    # do not depend on a bound GUC. Only AFTER we know the tenant id (existing or
-    # freshly provisioned) do we bind to it and read its slug through RLS.
-    provisioned = False
+    # (3) No Ops-Center org claim: this route NEVER provisions. Every tenant is
+    # an Ops-Center org's tenant (CO-PERSONAL-RETIRE-1). The only thing left
+    # here is the idempotent landing for a user who already has an active
+    # membership (any tenant). We bind uc_uid for attribution but leave tenant
+    # unbound: the membership pre-check reads `user_tenant_membership` ALONE
+    # (uc_uid-keyed, readable under utm_tenant_scope RLS); it does NOT join
+    # `tenants`, whose SELECT policy is NULL-over-deny with no tenant bound.
     async with async_session_maker() as session:
         await bind_session_context(session, "", uc_uid, settings)
-
         resolved_tenant_id = await _user_active_membership_tenant(session, uc_uid)
         if resolved_tenant_id is None:
-            # No membership -> provision. The DEFINER function takes its own
-            # advisory lock and is itself idempotent, so a race that slipped past
-            # the pre-check still yields exactly one workspace and returns that
-            # tenant id (we'd then report provisioned=true for it, which is the
-            # correct semantic: this request observed no prior membership).
-            resolved_tenant_id = await _provision_personal_workspace(
-                session, uc_uid=uc_uid, username=preferred_username, email=email
-            )
-            provisioned = True
-
-        if not resolved_tenant_id:
-            # Provisioning returned no tenant (e.g. a non-uuid sub the
-            # owner_user_id NOT NULL constraint refused). Surface a clean 500
-            # rather than a half state; nothing actionable was written.
+            # Nothing is created: no tenant, no Keycloak write, no storage, no
+            # billing customer. A typed 200 the SPA turns into "No workspace yet".
             await session.rollback()
-            logger.error("onboard_provision_returned_no_tenant", uc_uid=uc_uid)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="workspace provisioning failed",
-            )
+            logger.info("onboard_no_workspace", uc_uid=uc_uid)
+            return OnboardResponse(provisioned=False, reason=NO_WORKSPACE)
 
         tenant_id_str = str(resolved_tenant_id)
-
-        # Now that we know the caller's tenant (and they are its member/owner),
-        # bind to it so the `tenants` SELECT policy admits the slug read.
+        # Bind to the tenant so the `tenants` SELECT policy admits the slug read.
         await bind_session_context(session, tenant_id_str, uc_uid, settings)
         new_slug = await _tenant_slug(session, tenant_id_str)
         await session.commit()
 
     if not new_slug:
-        # The membership/provision pointed at a tenant whose slug we cannot read
-        # back even bound to it (deleted mid-flight, or never created). Fail clean.
         logger.error(
             "onboard_slug_unreadable", uc_uid=uc_uid, tenant_id=tenant_id_str
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="workspace provisioning failed",
+            detail="workspace lookup failed",
         )
 
-    if not provisioned:
-        # Idempotent replay: the user already had an active membership. We do NOT
-        # create a second workspace or emit a provision audit event. BUT we DO
-        # backfill the Keycloak tenant attribute when the caller's token carries
-        # no tenant_id at all (a legacy user whose home workspace predates the
-        # KC-attribute mechanism, or whose attribute was cleared). Without this
-        # they are stuck forever: /mcp fail-closes on a missing tenant_id claim,
-        # and the provision path that writes the attribute never runs for an
-        # already-provisioned user. We only backfill when the claim is ABSENT,
-        # never overwriting a workspace the user actively switched into. Same
-        # configured-guard + KC-failure posture as the provision path below.
-        if not claims.get("tenant_id"):
-            if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
-                logger.warning("onboard_backfill_not_configured", uc_uid=uc_uid)
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="onboarding not configured",
-                )
-            try:
-                await _set_keycloak_tenant_attributes(
-                    settings,
-                    uc_uid=uc_uid,
-                    tenant_id=tenant_id_str,
-                    tenant_slug=new_slug,
-                )
-                logger.info(
-                    "onboard_kc_attribute_backfilled",
-                    uc_uid=uc_uid,
-                    tenant_id=tenant_id_str,
-                )
-            except _KeycloakError as exc:
-                logger.warning(
-                    "onboard_kc_backfill_failed",
-                    uc_uid=uc_uid,
-                    tenant_id=tenant_id_str,
-                    stage=exc.stage,
-                    detail=exc.detail,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="identity provider update failed",
-                ) from exc
-        logger.info(
-            "onboard_idempotent_replay", uc_uid=uc_uid, tenant_id=tenant_id_str
-        )
-        return OnboardResponse(
-            tenant_id=resolved_tenant_id,
-            tenant_slug=new_slug,
-            provisioned=False,
-        )
-
-    new_tenant_id = resolved_tenant_id
-
-    # (4) Inert-until-configured guard — identical posture to switch-workspace.
-    # If the contact-ops-switch client secret is unset we must NOT attempt a KC
-    # admin write. The workspace + membership already exist (committed above), so
-    # a later retry once the secret is configured will take the idempotent path
-    # and only do the attribute write. 503 signals "try again once configured".
-    if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
-        logger.warning("onboard_not_configured", uc_uid=uc_uid)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="onboarding not configured",
-        )
-
-    # Set tenant_id / tenant_slug on the KC user via the SAME confidential
-    # contact-ops-switch service account switch-workspace uses. Any KC failure
-    # collapses to 502 with a safe message (secret / KC internals never leak).
-    try:
-        await _set_keycloak_tenant_attributes(
-            settings,
-            uc_uid=uc_uid,
-            tenant_id=tenant_id_str,
-            tenant_slug=new_slug,
-        )
-    except _KeycloakError as exc:
-        logger.warning(
-            "onboard_keycloak_failed",
-            uc_uid=uc_uid,
-            tenant_id=tenant_id_str,
-            stage=exc.stage,
-            # exc.detail is operator-facing and never contains the secret/token.
-            detail=exc.detail,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="identity provider update failed",
-        ) from exc
-
-    # Best-effort audit AFTER the KC write succeeds (audit must never break the
-    # successful response), bound to the NEW tenant the caller now owns.
-    await _emit_onboard_audit_event(
-        request,
-        claims=claims,
-        uc_uid=uc_uid,
-        tenant_id=tenant_id_str,
-        tenant_slug=new_slug,
-    )
-
-    # Auto-provision the tenant's Garage buckets (photos/voice/etc) so uploads
-    # work for this self-served tenant. DORMANT by default (no-ops unless
-    # GARAGE_AUTO_PROVISION is on with a real admin token + access key), and
-    # strictly BEST-EFFORT: any failure degrades uploads (a later backfill
-    # repairs) but must NEVER fail a successful signup.
-    try:
-        from contact_ops.services.garage_lifecycle import provision_tenant_storage
-
-        await provision_tenant_storage(tenant_slug=new_slug, hipaa_mode=False, settings=settings)
-    except Exception as exc:  # noqa: BLE001 (storage provisioning is best-effort)
-        logger.warning(
-            "onboard_garage_provision_failed",
-            uc_uid=uc_uid,
-            tenant_id=tenant_id_str,
-            error=str(exc),
-        )
-
-    # Register the new tenant with the billing substrate (Lago) so its later
-    # metered usage events do not 422 on an unknown customer. Best-effort +
-    # DORMANT by default (no-ops until billing is configured); never fails a
-    # successful signup. New personal workspaces start on the 'free' tier.
-    from contact_ops.billing.plan_admin import provision_lago_customer
-
-    await provision_lago_customer(
-        tenant_id=tenant_id_str,
-        plan_tier="free",
-        settings=settings,
-    )
-
-    logger.info("onboard_provisioned", uc_uid=uc_uid, tenant_id=tenant_id_str)
+    # Backfill the Keycloak tenant attribute when the token carries no tenant_id
+    # at all (a user whose existing membership predates the KC-attribute
+    # mechanism). Only when the claim is ABSENT; never overwrite a workspace the
+    # user switched into.
+    if not claims.get("tenant_id"):
+        if not settings.KEYCLOAK_SWITCH_CLIENT_SECRET:
+            logger.warning("onboard_backfill_not_configured", uc_uid=uc_uid)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="onboarding not configured",
+            )
+        try:
+            await _set_keycloak_tenant_attributes(
+                settings,
+                uc_uid=uc_uid,
+                tenant_id=tenant_id_str,
+                tenant_slug=new_slug,
+            )
+            logger.info(
+                "onboard_kc_attribute_backfilled",
+                uc_uid=uc_uid,
+                tenant_id=tenant_id_str,
+            )
+        except _KeycloakError as exc:
+            logger.warning(
+                "onboard_kc_backfill_failed",
+                uc_uid=uc_uid,
+                tenant_id=tenant_id_str,
+                stage=exc.stage,
+                detail=exc.detail,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="identity provider update failed",
+            ) from exc
+    logger.info("onboard_idempotent_replay", uc_uid=uc_uid, tenant_id=tenant_id_str)
     return OnboardResponse(
-        tenant_id=new_tenant_id,
+        tenant_id=resolved_tenant_id,
         tenant_slug=new_slug,
-        provisioned=True,
+        provisioned=False,
     )
 
 
@@ -581,8 +459,7 @@ def _ops_center_org_id(claims: dict[str, Any], settings: Settings) -> uuid.UUID 
     """Return the verified token's Ops-Center org id, or None for a non-org user.
 
     Only the configured claim is read, and only a UUID is accepted: a present
-    but malformed value is refused (400) rather than falling back to a personal
-    workspace, which is exactly the bug this path exists to fix.
+    but malformed value is refused (400) rather than treating the user as claim-less.
     """
     claim_name = settings.OPS_CENTER_ORG_ID_CLAIM
     if not claim_name:
@@ -922,9 +799,8 @@ async def _user_active_membership_tenant(
     deny every row (0034's NULL-over-deny trap). The slug is read separately,
     AFTER binding to the resolved tenant.
 
-    "Home" uses the SAME ordering provision_personal_workspace's idempotent fast
-    path uses (``is_default DESC, added_at ASC``) so the onboard pre-check and the
-    DB function agree on which membership is canonical. This is only the cheap
+    "Home" uses the SAME ordering the DB function's idempotent fast
+    path uses (``is_default DESC, added_at ASC``). This is only the cheap
     idempotent pre-check; the DEFINER function remains the authoritative
     race-safe path.
     """
@@ -940,27 +816,6 @@ async def _user_active_membership_tenant(
             """
         ),
         {"uc": uc_uid},
-    )
-    return row.scalar()
-
-
-async def _provision_personal_workspace(
-    session: Any, *, uc_uid: str, username: str, email: str
-) -> uuid.UUID | None:
-    """Call the migration-0038 SECURITY DEFINER provisioning function.
-
-    Returns the (new or race-resolved existing) tenant id. The function is
-    DEFINER + advisory-locked + idempotent: it creates exactly one
-    kind='personal', standard-isolation, non-HIPAA workspace owned by ``uc_uid``
-    plus a single self admin membership, or returns the existing tenant if one
-    already exists. Free-text ``username`` / ``email`` are passed as bound
-    parameters and consumed only as plpgsql values (no dynamic SQL).
-    """
-    row = await session.execute(
-        text(
-            "SELECT provision_personal_workspace(:uc, :uname, :email) AS tenant_id"
-        ),
-        {"uc": uc_uid, "uname": username, "email": email},
     )
     return row.scalar()
 

@@ -103,10 +103,6 @@ class OpsCenterWrite:
     issued_at: datetime
     org_id: str
     jti: str
-    # CO-PERSONAL-PRO-1: the write targets a PERSONAL tenant. It is then bound
-    # to the Ops-Center org that first set the tier and may only LOWER a tier
-    # Ops-Center itself set (see :func:`_personal_guard`).
-    personal: bool = False
 
 
 @dataclass(frozen=True)
@@ -152,54 +148,6 @@ def _admin_async_url(settings: Settings) -> str | None:
     return f"postgresql+asyncpg://{rest}"
 
 
-_TIER_RANK = {"free": 0, "pro": 1, "enterprise": 2}
-
-
-async def _personal_guard(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    before: str,
-    new_tier: str,
-    watermark: datetime | None,
-    org_id: str,
-) -> str | None:
-    """Why an Ops-Center write to a PERSONAL tenant must be left alone, else None.
-
-    ``org_mismatch``: the latest tier change carrying an ``ops_center_org_id``
-    names a DIFFERENT org, so only that org may move this tier (the first set
-    is open). ``not_ops_center_set``: the write would LOWER the tier but the
-    tier was not set by Ops-Center (a Lago or operator-CLI ``pro`` is never
-    lowered by it), judged by ``plan_tier_at`` being set AND the latest tier
-    change coming from Ops-Center.
-    """
-    latest = (
-        await session.execute(
-            text(
-                "SELECT evidence->>'source', evidence->>'ops_center_org_id' "
-                "FROM action_event WHERE tenant_id = CAST(:t AS uuid) AND event_type = :e "
-                "ORDER BY proposed_at DESC, event_id DESC LIMIT 1"
-            ),
-            {"t": str(tenant_id), "e": _EVENT_TYPE},
-        )
-    ).first()
-    bound = await session.scalar(
-        text(
-            "SELECT evidence->>'ops_center_org_id' FROM action_event "
-            "WHERE tenant_id = CAST(:t AS uuid) AND event_type = :e "
-            "AND evidence->>'ops_center_org_id' IS NOT NULL "
-            "ORDER BY proposed_at DESC, event_id DESC LIMIT 1"
-        ),
-        {"t": str(tenant_id), "e": _EVENT_TYPE},
-    )
-    if bound is not None and bound != org_id:
-        return "org_mismatch"
-    lowering = _TIER_RANK.get(new_tier, 0) < _TIER_RANK.get(before, 0)
-    if lowering and (watermark is None or latest is None or latest[0] != OPS_CENTER_SOURCE):
-        return "not_ops_center_set"
-    return None
-
-
 async def _write_change(
     session: AsyncSession,
     *,
@@ -242,30 +190,6 @@ async def _write_change(
                 event_id=None,
                 skipped="enterprise",
             )
-        if ops_center.personal:
-            why = await _personal_guard(
-                session,
-                tenant_id=tenant_id,
-                before=before,
-                new_tier=new_tier,
-                watermark=watermark,
-                org_id=ops_center.org_id,
-            )
-            if why is not None:
-                logger.info(
-                    "plan_tier_personal_write_refused",
-                    tenant_id=str(tenant_id),
-                    why=why,
-                    ops_center_org_id=ops_center.org_id,
-                )
-                return PlanTierChange(
-                    tenant_id=tenant_id,
-                    before=before,
-                    after=before,
-                    changed=False,
-                    event_id=None,
-                    skipped=why,
-                )
         if watermark is not None and ops_center.issued_at < watermark:
             logger.info(
                 "plan_tier_stale_write_ignored",

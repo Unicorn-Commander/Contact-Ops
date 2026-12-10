@@ -552,68 +552,62 @@ async def test_onboard_has_no_request_body_channel():
     assert "requestBody" not in op, "onboard has no request body"
 
 
-async def test_onboard_uc_uid_comes_from_token_not_body(db_session, monkeypatch):
-    """uc_uid is taken from the verified token (the middleware-pinned ``uc_uid``,
-    which IS ``sub``) — a caller cannot provision for a DIFFERENT uc_uid. We feed
-    claims EXACTLY as the middleware delivers them (uc_uid already pinned to sub
-    == UC_A; a stray non-identity field present to prove it is inert) and assert
-    the new workspace is owned by, and its membership keyed to, UC_A — and that a
-    different principal (UC_B) gets nothing."""
+async def test_onboard_without_org_claim_or_membership_creates_nothing(db_session, monkeypatch):
+    """CO-PERSONAL-RETIRE-1 (a): no Ops-Center org claim and no membership ->
+    NOTHING is created (no tenant, no membership, no Keycloak write, no Garage
+    bucket, no billing customer) and the answer is the typed 200
+    ``{provisioned: false, reason: "no_workspace"}``. The identity is the token's
+    uc_uid; a stray body-ish claim is inert and nothing is created for it."""
     from contact_ops.api import auth as auth_mod
+    from contact_ops.billing import plan_admin
+    from contact_ops.services import garage_lifecycle
 
     s = get_settings()
     monkeypatch.setattr(s, "KEYCLOAK_ISSUER", VALID_ISSUER, raising=False)
     monkeypatch.setattr(s, "KEYCLOAK_SWITCH_CLIENT_SECRET", "test-secret", raising=False)
     monkeypatch.setattr(auth_mod, "async_session_maker", _session_factory(db_session))
 
-    # Stub the Keycloak admin write + the audit emit so the provisioned=true path
-    # stays DB-local and deterministic (no network, no audit-role session).
-    kc_calls: list[dict] = []
+    side_effects: list[str] = []
 
-    async def _fake_kc(settings, *, uc_uid, tenant_id, tenant_slug):  # type: ignore[no-untyped-def]
-        kc_calls.append({"uc_uid": uc_uid, "tenant_id": tenant_id, "tenant_slug": tenant_slug})
+    async def _boom(name: str) -> None:
+        side_effects.append(name)
 
-    async def _fake_audit(*args, **kwargs):  # type: ignore[no-untyped-def]
-        return None
+    async def _fake_kc(*a, **k):  # type: ignore[no-untyped-def]
+        await _boom("keycloak")
+
+    async def _fake_audit(*a, **k):  # type: ignore[no-untyped-def]
+        await _boom("audit")
+
+    async def _fake_garage(*a, **k):  # type: ignore[no-untyped-def]
+        await _boom("garage")
+
+    async def _fake_lago(*a, **k):  # type: ignore[no-untyped-def]
+        await _boom("billing")
 
     monkeypatch.setattr(auth_mod, "_set_keycloak_tenant_attributes", _fake_kc)
     monkeypatch.setattr(auth_mod, "_emit_onboard_audit_event", _fake_audit)
+    monkeypatch.setattr(garage_lifecycle, "provision_tenant_storage", _fake_garage)
+    monkeypatch.setattr(plan_admin, "provision_lago_customer", _fake_lago)
 
-    # Claims AS THE MIDDLEWARE PRODUCES THEM: uc_uid is pinned to sub (the
-    # middleware overwrites any divergent uc_uid claim and logs loudly — see
-    # test_jwt_validation.py::test_kc_uc_uid_pinned_to_sub_ignores_divergent_claim).
-    # The handler relies on that invariant. A stray attacker-controlled field is
-    # included to show the handler keys on identity, not on arbitrary claims.
+    tenants_before = (await db_session.execute(text("SELECT count(*) FROM tenants"))).scalar()
+    members_before = (
+        await db_session.execute(text("SELECT count(*) FROM user_tenant_membership"))
+    ).scalar()
+
     claims = _kc_claims(sub=UC_A, tenant_id=None, username="aaron", email="REMOVED")
-    claims["uc_uid"] = UC_A  # middleware-pinned (== sub)
-    claims["impersonate_uc_uid"] = UC_B  # inert: the handler never reads it
+    claims["uc_uid"] = UC_A
+    claims["impersonate_uc_uid"] = UC_B  # inert
 
     resp = await auth_mod.onboard(_fake_request(claims))
-    assert resp.provisioned is True
+    assert resp.provisioned is False
+    assert resp.reason == "no_workspace"
+    assert resp.tenant_id is None and resp.tenant_slug is None
+    assert side_effects == []
 
-    # The provisioned workspace is owned by UC_A (the token sub) — NOT UC_B.
-    owner = await db_session.execute(
-        text("SELECT owner_user_id FROM tenants WHERE id = CAST(:t AS uuid)"),
-        {"t": str(resp.tenant_id)},
-    )
-    assert str(owner.scalar()) == UC_A
-
-    # The membership is keyed to UC_A; UC_B got nothing.
-    rows = await db_session.execute(
-        text("SELECT user_uc_uid FROM user_tenant_membership WHERE tenant_id = CAST(:t AS uuid)"),
-        {"t": str(resp.tenant_id)},
-    )
-    members = rows.scalars().all()
-    assert members == [UC_A]
-
-    uc_b_count = await db_session.execute(
-        text("SELECT count(*) FROM user_tenant_membership WHERE user_uc_uid = :u"),
-        {"u": UC_B},
-    )
-    assert uc_b_count.scalar() == 0, "no membership may be created for the body/claim uc_uid"
-
-    # The KC attribute write (when configured) is for the token sub, not UC_B.
-    assert kc_calls and kc_calls[0]["uc_uid"] == UC_A
+    assert (await db_session.execute(text("SELECT count(*) FROM tenants"))).scalar() == tenants_before
+    assert (
+        await db_session.execute(text("SELECT count(*) FROM user_tenant_membership"))
+    ).scalar() == members_before
 
 
 async def test_onboard_existing_member_returns_provisioned_false(db_session, monkeypatch):

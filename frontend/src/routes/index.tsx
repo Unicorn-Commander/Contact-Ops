@@ -4,6 +4,7 @@ import { useAuth } from "react-oidc-context";
 import { AlertTriangle, Compass, Network, Sparkles } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { useOnboarding } from "@/hooks/useOnboarding";
+import { NoWorkspacePage } from "@/components/NoWorkspacePage";
 import { useSignupConfig, type SignupConfig } from "@/hooks/useSignupConfig";
 import { useConsent } from "@/lib/consent";
 import { identifyPosthog } from "@/lib/analytics/posthog";
@@ -477,6 +478,16 @@ function AuthGate() {
   // Onboarding not configured (503) or it failed — surface a message instead of
   // crashing or looping. Sign-out is the only safe action for "unavailable";
   // "error" also offers a manual retry.
+  // No Ops-Center org and no membership: the server created nothing. Plain page,
+  // no spinner, no hidden personal space (CO-PERSONAL-RETIRE-1).
+  if (onboarding.phase === "no_workspace") {
+    return (
+      <NoWorkspacePage
+        signupUrl={signupConfig.data?.suite_signup_url ?? undefined}
+        onSignOut={() => void auth.signoutRedirect()}
+      />
+    );
+  }
   if (onboarding.phase === "unavailable" || onboarding.phase === "error") {
     return (
       <OnboardingNotice
