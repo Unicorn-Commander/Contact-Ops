@@ -15,6 +15,7 @@ type CompiledPattern = { re: RegExp; source: string; why: string };
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(testDir, "..", "..");
 const patternFilePath = path.join(testDir, "retired-pricing.json");
+const thisFilePath = fileURLToPath(import.meta.url);
 
 const scanExtensions = new Set([
   ".ts",
@@ -84,11 +85,38 @@ function findHits(files: string[], patterns: CompiledPattern[]): string[] {
   return hits;
 }
 
+// Each pattern must match the exact retired copy it guards against. If a
+// pattern is mangled (a missing escape, an accidental anchor) this unit test
+// fails before the scan can give a false green.
+const patternExamples: [string, string][] = [
+  ["\\$49(\\.00)?\\s*(/\\s*mo|/\\s*month|per month)", "Only $49/mo"],
+  ["\\$149\\b", "Upgrade for $149"],
+  ["\\$1,?500\\b", "Plans from $1,500"],
+  ["\\$25\\s*(/|per)\\s*(seat|user)", "Priced at $25/seat"],
+  ["\\bSolo\\s+(plan|tier)\\b", "Pick the Solo plan"],
+  ["Unicorn Commander Solo", "Unicorn Commander Solo"],
+  ["\\(Solo or Squad\\)", "(Solo or Squad)"],
+  ["Professional\\s*\\(\\$", "Professional ($49)"],
+  ["Starter\\s*\\(\\$", "Starter ($19/mo)"]
+];
+
 describe("retired pricing guard", () => {
+  it("every retired-pricing pattern matches its own example", () => {
+    const patterns = loadPatterns();
+    expect(patterns).toHaveLength(patternExamples.length);
+    patternExamples.forEach(([source, example], index) => {
+      expect(source, `pattern ${index + 1} drifted from the example table`).toBe(patterns[index].source);
+      expect(new RegExp(source).test(example), `pattern ${index + 1} must match ${JSON.stringify(example)}`).toBe(true);
+    });
+  });
+
   it("keeps retired prices and plan names out of customer-facing source", () => {
     const patterns = loadPatterns();
-    const files = collectFiles(frontendRoot, skipDirectories).filter((file) => file !== patternFilePath);
+    const files = collectFiles(frontendRoot, skipDirectories).filter(
+      (file) => file !== patternFilePath && file !== thisFilePath
+    );
     console.log(`retired-pricing guard: scanned ${files.length} files under frontend/`);
+    expect(files.length, "scan must cover the real app tree, not an empty glob").toBeGreaterThan(50);
     const hits = findHits(files, patterns);
     expect(hits, `retired pricing text found in source (${hits.length} hit(s)):\n${hits.join("\n")}`).toEqual([]);
   });
@@ -104,7 +132,7 @@ describe("retired pricing guard", () => {
     }
     const files = bundleDirs
       .flatMap((dir) => collectFiles(dir, new Set(["node_modules"])))
-      .filter((file) => file !== patternFilePath);
+      .filter((file) => file !== patternFilePath && file !== thisFilePath);
     console.log(`retired-pricing guard: scanned ${files.length} files in built bundle(s)`);
     const hits = findHits(files, patterns);
     expect(hits, `retired pricing text found in built bundle (${hits.length} hit(s)):\n${hits.join("\n")}`).toEqual([]);

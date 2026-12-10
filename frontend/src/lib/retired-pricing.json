@@ -6,6 +6,6 @@
   {"pattern": "\\bSolo\\s+(plan|tier)\\b", "why": "retired plan name"},
   {"pattern": "Unicorn Commander Solo", "why": "retired plan name"},
   {"pattern": "\\(Solo or Squad\\)", "why": "retired plan pair"},
-  {"pattern": "Professional\\s*\\($", "why": "retired tier with a price"},
-  {"pattern": "Starter\\s*\\($", "why": "retired tier with a price"}
+  {"pattern": "Professional\\s*\\(\\$", "why": "retired tier with a price"},
+  {"pattern": "Starter\\s*\\(\\$", "why": "retired tier with a price"}
 ]
