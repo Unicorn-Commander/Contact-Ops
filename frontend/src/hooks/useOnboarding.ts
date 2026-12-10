@@ -13,7 +13,9 @@ import { accessTokenTenantId } from "@/lib/tokenClaims";
  *
  * Backend contract:
  *   POST {mcpBaseUrl}/api/auth/onboard   (Bearer access token, no body)
- *     200  → personal workspace provisioned + KC `tenant_id` attribute set
+ *     200  → org workspace landed + KC `tenant_id` attribute set
+ *     200 {provisioned:false, reason:"no_workspace"} → the user has no Ops-Center
+ *          org and no membership; the server created NOTHING (CO-PERSONAL-RETIRE-1)
  *     503 SETUP_PENDING → an org workspace exists but a setup step (storage,
  *                         billing) is not finished; retried after Retry-After
  *     503  → onboarding not configured on this deployment
@@ -43,6 +45,7 @@ export type OnboardingPhase =
   | "idle" // no token / not authenticated yet, or tenant already present
   | "onboarding" // POST /api/auth/onboard + silent re-auth in flight
   | "done" // tenant_id present (either never-missing, or freshly provisioned)
+  | "no_workspace" // 200 {reason:"no_workspace"}: no Ops-Center org, nothing created
   | "unavailable" // 503: onboarding not configured on this deployment
   | "error"; // network / non-503 failure — surfaced, not retried in a loop
 
@@ -79,6 +82,16 @@ export async function setupPendingDelayMs(res: Response): Promise<number | null>
   const seconds = Number(res.headers.get("Retry-After"));
   const ms = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 5000;
   return Math.min(ms, SETUP_PENDING_MAX_WAIT_MS);
+}
+
+/** True for the 200 answer `{provisioned:false, reason:"no_workspace"}`. */
+export async function isNoWorkspaceAnswer(res: Response): Promise<boolean> {
+  try {
+    const body = (await res.clone().json()) as { reason?: unknown } | null;
+    return body?.reason === "no_workspace";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -190,6 +203,14 @@ export function useOnboarding(): OnboardingState {
         }
         if (!res.ok) {
           throw new Error(`onboard failed: HTTP ${res.status}`);
+        }
+
+        // No Ops-Center org and no membership: nothing was created. Terminal
+        // state (no re-auth, no retry loop); the page shows "No workspace yet".
+        if (await isNoWorkspaceAnswer(res)) {
+          if (cancelled) return;
+          setPhase("no_workspace");
+          return;
         }
 
         // Provisioned. Re-mint the token so it carries the new tenant_id.

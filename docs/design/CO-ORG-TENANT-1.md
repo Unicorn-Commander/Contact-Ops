@@ -581,3 +581,20 @@ A 200 with `skipped` means nothing changed (`stale`, `enterprise`, `not_ops_cent
 Ops-Center-set tier the first POST binds their org. One Ops-Center step is still needed:
 re-send the Buy POST (`personal: true`) once for every active Individual buyer after this
 ships, because today none holds the paid tier on a personal tenant.
+
+## CO-PERSONAL-RETIRE-1 (2026-12-10): the personal tier path is retired
+
+Supersedes the CO-PERSONAL-PRO-1 section above. Every Contact-Ops tenant is an
+Ops-Center org's tenant; an Individual is a one-person org whose ORG tenant is at pro.
+
+- `POST /api/auth/onboard` with no Ops-Center org claim and no membership creates nothing
+  and answers 200 `{"provisioned": false, "reason": "no_workspace", "tenant_id": null,
+  "tenant_slug": null}`. A user with an existing membership still lands there; the org
+  claim path is unchanged.
+- The provisioning body no longer has `personal`. A payload that still sends it is
+  IGNORED (the body model ignores unknown fields) and runs as an ordinary org upsert for
+  `org_id`; PATCH on a personal tenant id is 404. The org-binding, "lower only what
+  Ops-Center set" and personal-PATCH guards are gone.
+- Kept: the `tenant_kind` value `personal`, every existing personal row, the
+  `provision_personal_workspace` DB function (migration 0038), the RLS self-test probes
+  and the readers of existing tenants. Folding the old rows is a separate step.
