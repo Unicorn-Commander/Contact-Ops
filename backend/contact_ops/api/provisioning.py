@@ -41,6 +41,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import text
 
+from contact_ops.billing.plan_admin import OPS_CENTER_SOURCE, OpsCenterWrite, set_tenant_plan_tier
 from contact_ops.core.config import get_settings
 from contact_ops.core.database import async_session_maker, bind_session_context
 from contact_ops.services.org_membership import (
@@ -240,12 +241,48 @@ class WorkspaceCreate(BaseModel):
     name: str | None = Field(default=None, max_length=255)
     slug: str | None = Field(default=None, max_length=255)
     plan_tier: str | None = Field(default=None, max_length=64)
-    entitlements: list[str] = Field(default_factory=list)
+    # Any: a malformed list must read as "no entitlement" (free), never a 422
+    # that would also block the workspace admission. See normalised_entitlements.
+    entitlements: Any = None
     owner: _Owner
+
+    def normalised_entitlements(self) -> list[str]:
+        """The entitlement list, or ``[]`` (free) for null, a string or a non-string item."""
+        raw = self.entitlements
+        if raw is None:
+            return []
+        if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+            return list(raw)
+        logger.warning(
+            "provisioning_entitlements_malformed",
+            ops_center_org_id=str(self.org_id),
+            shape=type(raw).__name__,
+        )
+        return []
 
     @property
     def tenant_name(self) -> str:
         return (self.display_name or self.name or "").strip()
+
+
+# CO-PAID-TIER-1 r2: the workspace is the paid tier (``pro``, what the pro
+# agent/GPU tools in mcp/entitlement.py require) exactly when Ops-Center's
+# ``entitlements`` list on the upsert contains ``contact_ops_access``. The tier
+# NAME (byok, founder_workspace, founder_friend, ...) never decides; it is only
+# logged. A missing, empty, malformed or unrelated list is ``free``. The tier
+# follows the list whatever the provisioning_state (suspended and archived
+# tenants are already refused at the member level). Never maps up by default
+# and never grants ``enterprise``.
+PAID_ENTITLEMENT = "contact_ops_access"
+_PAID_TIER = "pro"
+_FREE_TIER = "free"
+
+
+def contact_ops_tier_for_entitlements(entitlements: list[str] | None) -> str:
+    """Contact-Ops tier for an Ops-Center entitlement list."""
+    if entitlements and PAID_ENTITLEMENT in entitlements:
+        return _PAID_TIER
+    return _FREE_TIER
 
 
 _Model = TypeVar("_Model", bound=BaseModel)
@@ -450,6 +487,30 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
                         tenant_id=tenant_id,
                         ops_center_org_id=org_id,
                     )
+            # CO-PAID-TIER-1: the entitlements Ops-Center sent set THIS tenant's
+            # plan_tier (and only this one), in the same transaction. Reached
+            # only past require_control_plane; a re-send without
+            # contact_ops_access takes the paid tier back. An `enterprise`
+            # tenant is never lowered and an older token never overwrites a
+            # newer one (plan_admin, tenants.plan_tier_at).
+            entitlements = payload.normalised_entitlements()
+            entitled = PAID_ENTITLEMENT in entitlements
+            await set_tenant_plan_tier(
+                tenant_id=uuid.UUID(tenant_id),
+                new_tier=contact_ops_tier_for_entitlements(entitlements),
+                settings=settings,
+                actor="ops-center",
+                reason=(
+                    f"ops-center entitlement {PAID_ENTITLEMENT} "
+                    f"{'present' if entitled else 'absent'}; "
+                    f"tier_code {(payload.plan_tier or 'none')[:64]!r}"
+                ),
+                source=OPS_CENTER_SOURCE,
+                session=session,
+                ops_center=OpsCenterWrite(
+                    issued_at=caller.issued_at, org_id=str(org_id), jti=caller.jti
+                ),
+            )
             setup = (
                 await session.execute(
                     text(

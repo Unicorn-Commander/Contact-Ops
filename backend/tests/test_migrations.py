@@ -448,3 +448,31 @@ def test_roles_exist(sync_engine):
         roles = {row[0] for row in result.fetchall()}
     assert "contact_ops_app" in roles
     assert "contact_ops_audit" in roles
+
+
+def test_migration_0063_plan_tier_at_upgrades_and_downgrades(postgres_container):
+    """CO-PAID-TIER-1 F3: 0063 adds a nullable tenants.plan_tier_at; its downgrade drops it."""
+    import os as _os
+
+    sync_url = postgres_container.replace("postgresql+asyncpg://", "postgresql://").replace("postgresql+psycopg2://", "postgresql://")
+    _os.environ["MIGRATION_DATABASE_URL"] = postgres_container
+    cfg = _make_config(sync_url)
+    query = text(
+        "SELECT data_type, is_nullable, column_default FROM information_schema.columns "
+        "WHERE table_name = 'tenants' AND column_name = 'plan_tier_at'"
+    )
+    eng = create_engine(sync_url)
+    try:
+        with eng.connect() as conn:
+            row = conn.execute(query).one()
+        assert row == ("timestamp with time zone", "YES", None)
+
+        _run_migration("downgrade", cfg, "0062")
+        with eng.connect() as conn:
+            assert conn.execute(query).first() is None
+
+        _run_migration("upgrade", cfg, "head")
+        with eng.connect() as conn:
+            assert conn.execute(query).one()[0] == "timestamp with time zone"
+    finally:
+        eng.dispose()
