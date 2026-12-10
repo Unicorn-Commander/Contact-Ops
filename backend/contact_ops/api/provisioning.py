@@ -450,6 +450,72 @@ async def _set_personal_tier(
     return body
 
 
+async def _personal_state(
+    workspace_id: str, wanted: str | None, caller: ControlPlaneCaller
+) -> dict[str, Any] | None:
+    """CO-PERSONAL-PRO-1 F2: a PATCH naming a PERSONAL tenant Ops-Center set a tier on.
+
+    Any other id (an org tenant, a personal tenant with no Ops-Center tier,
+    unknown) returns None and takes the org path (404 for the personal ones).
+
+    ``suspended`` and ``archived`` drop the personal tier to ``free`` (only a
+    tier Ops-Center set, in the org that set it) and NEVER change the tenant's
+    ``provisioning_state``: the person's own book is not Ops-Center's to
+    suspend or archive. ``active`` changes nothing; the next plan POST restores
+    the tier. The answer echoes the state Ops-Center asked for.
+    """
+    try:
+        tenant_id = str(uuid.UUID(workspace_id))
+    except ValueError:
+        return None
+    async with async_session_maker() as session:
+        try:
+            await bind_session_context(session, tenant_id, "service:ops-center-provisioning")
+            found = (
+                await session.execute(
+                    text("SELECT 1 FROM tenants WHERE id = CAST(:t AS uuid) AND kind = 'personal'"),
+                    {"t": tenant_id},
+                )
+            ).first()
+            org = None
+            if found is not None:
+                org = await session.scalar(
+                    text(
+                        "SELECT evidence->>'ops_center_org_id' FROM action_event "
+                        "WHERE tenant_id = CAST(:t AS uuid) AND event_type = :e "
+                        "AND evidence->>'ops_center_org_id' IS NOT NULL "
+                        "ORDER BY proposed_at DESC, event_id DESC LIMIT 1"
+                    ),
+                    {"t": tenant_id, "e": "tenant.plan_tier_change"},
+                )
+            if org is None:
+                # Not a personal tenant, or one Ops-Center never set a tier on:
+                # not a workspace of Ops-Center's (the caller answers 404).
+                await session.rollback()
+                return None
+            if wanted in ("suspended", "archived"):
+                await set_tenant_plan_tier(
+                    tenant_id=uuid.UUID(tenant_id),
+                    new_tier="free",
+                    settings=get_settings(),
+                    actor="ops-center",
+                    reason=f"ops-center personal plan {wanted}",
+                    source=OPS_CENTER_SOURCE,
+                    session=session,
+                    ops_center=OpsCenterWrite(
+                        issued_at=caller.issued_at,
+                        org_id=str(org),
+                        jti=caller.jti,
+                        personal=True,
+                    ),
+                )
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+    return _workspace_body(tenant_id, state=wanted or "active")
+
+
 @router.post("/workspaces")
 async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
     """Create or adopt the tenant owned by ``org_id``; the owner is an active admin.
@@ -727,6 +793,9 @@ async def patch_workspace(
     (409). The change and its event commit together.
     """
     payload = await _parse_body(request, WorkspaceState)
+    personal = await _personal_state(workspace_id, payload.state, caller)
+    if personal is not None:
+        return personal
     async with async_session_maker() as session:
         try:
             tenant_id, current = await _load_workspace(session, workspace_id, for_update=True)

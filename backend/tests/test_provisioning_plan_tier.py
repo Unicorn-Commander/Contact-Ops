@@ -460,3 +460,41 @@ async def test_f4_ops_center_never_lowers_a_pro_that_lago_or_the_cli_set(prov):
     assert cancel.status_code == 200, cancel.text
     assert cancel.json()["skipped"] == "not_ops_center_set"
     assert await _tier_of(prov.db, tid) == "pro"
+
+
+async def _state_of(db: Any, tid: str) -> Any:
+    row = await db.execute(
+        text(
+            "SELECT provisioning_state, deprecated_at, "
+            "(SELECT status::text FROM user_tenant_membership WHERE tenant_id = t.id LIMIT 1) "
+            "FROM tenants t WHERE id = CAST(:t AS uuid)"
+        ),
+        {"t": tid},
+    )
+    return row.first()
+
+
+@pytest.mark.parametrize("wanted", ["suspended", "archived"])
+async def test_f2_patch_on_a_personal_workspace_drops_the_tier_not_the_book(prov, wanted):
+    """F2: suspend/archive takes the paid tier back and never archives the person's book."""
+    tid = await _personal(prov.db, PERSONAL_X)
+    now = int(time.time())
+    first = await _personal_send(prov, PERSONAL_X, PAID, token=service_token(iat=now - 10))
+    assert first.status_code == 200, first.text
+    before = await _state_of(prov.db, tid)
+    resp = await prov.request(
+        "PATCH", f"{BASE}/{tid}", json={"state": wanted}, token=service_token(iat=now - 5)
+    )
+    assert resp.status_code == 200, resp.text
+    assert await _tier_of(prov.db, tid) == "free"
+    assert await _tool_ok(prov.db, tid) is False
+    assert await _state_of(prov.db, tid) == before  # book and membership untouched
+    back = await _personal_send(prov, PERSONAL_X, PAID, token=service_token(iat=now - 2))
+    assert back.status_code == 200, back.text
+    assert await _tier_of(prov.db, tid) == "pro"
+
+
+async def test_f2_patch_on_a_personal_tenant_without_an_ops_center_tier_stays_404(prov):
+    tid = await _personal(prov.db, PERSONAL_X)
+    resp = await prov.request("PATCH", f"{BASE}/{tid}", json={"state": "suspended"})
+    assert resp.status_code == 404
