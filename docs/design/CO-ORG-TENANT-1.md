@@ -249,7 +249,7 @@ Ops-Center tier codes (fixture: `team`, MEASURED `tests/test_provisioning_admiss
 
 ### 4.3 Who wins: Ops-Center or Lago
 
-For `kind='organization'`, **Ops-Center is the only plan authority**. The Lago webhook, when it maps to an org tenant, logs `lago_plan_ignored_org_tenant` and makes no change. Personal tenants keep Lago and CLI exactly as today. The operator CLI can still override an org tenant (incident lever), and the next Ops-Center confirmation reasserts the Ops-Center plan, which is logged.
+For `kind='organization'`, **Ops-Center is the only plan authority**. The Lago webhook, when it maps to an org tenant, logs `lago_plan_ignored_org_tenant` and makes no change. Personal tenants keep Lago and CLI as today, and since 2026-12-10 Ops-Center may also set a one-person plan's tier on them (see the CO-PERSONAL-PRO-1 section at the end). The operator CLI can still override an org tenant (incident lever), and the next Ops-Center confirmation reasserts the Ops-Center plan, which is logged.
 
 ### 4.4 Writing the plan safely
 
@@ -260,7 +260,7 @@ set_org_plan_from_ops_center(p_org_id uuid, p_tier text, p_authority_at timestam
   -> TABLE (tenant_id uuid, before text, after text, changed boolean)
 ```
 
-- Matches on `ops_center_org_id` only and `kind <> 'personal'`. A personal tenant can never be moved by it.
+- Matches on `ops_center_org_id` only and `kind <> 'personal'`. A personal tenant is never moved by THIS function; the one-person-plan route is separate (CO-PERSONAL-PRO-1 section at the end).
 - `p_tier IN ('free','pro','enterprise')`, else no change.
 - Dated: a new `tenants.plan_authority_at`. It changes only when `p_authority_at > plan_authority_at`. The authority time is the token `iat` (POST) or the read's send time (admission, the same rule as `authority_at` in `control_plane_admission.py:19-22`), so a late, older answer never reverts a newer plan.
 - Writes `action_event` `tenant.plan_tier_change` with `actor={"sub":"ops-center"}`, `source` `ops-center-entitlements` or `ops-center-provisioning`, before/after, and evidence `{ops_center_org_id, ops_center_tier, authority_at}`, in the same transaction (the same audit shape as `plan_admin.py:26-30`).
@@ -540,3 +540,44 @@ Options: (a) the server re-reads Ops-Center and honours the flag only on UNAVAIL
 Why it matters: it is how long a paying org keeps paid features while every Ops-Center read fails. Too short punishes customers for our outage; too long lets a cancelled org keep pro tools if the cancel PATCH is also lost.
 Options: 24 h, 72 h, 7 days.
 **Recommendation: 72 h.** It covers a weekend outage, the cancel path does not depend on it (PATCH `suspended` acts at once, 4.5), and downgrade to free keeps all data, so the cost of expiry is low. Revisit after the R5 dogfood measures (`org_plan_stale_fail_closed`).
+
+## CO-PERSONAL-PRO-1 (2026-12-10): one-person plans set the tier on the personal tenant
+
+Amends the two rules above (Lago/CLI-only personal tenants; "never moved by Ops-Center").
+An Ops-Center Individual (byok) buyer is a personal org-of-one. His paid tier lives on
+HIS personal tenant; no org workspace is made. Team orgs keep the org path unchanged.
+
+**Rule.** `POST /api/v1/provisioning/workspaces` with `"personal": true` finds the tenant
+only through `owner.subject`: the `kind='personal'` tenant that subject owns and is an
+active admin of. A payload naming Y can never reach X's tenant. The tier is `pro` exactly
+when `entitlements` holds `contact_ops_access`, else `free`. The same `enterprise` guard,
+token-`iat` ordering and `tenant.plan_tier_change` audit event as the org path apply.
+Guards that exist only for personal writes:
+
+- Org binding: the latest tier change with an `ops_center_org_id` names the org that holds
+  the tier. A write from a different org answers 409 `PERSONAL_TIER_BOUND_TO_OTHER_ORG` and
+  changes nothing. The first set is open.
+- Ops-Center lowers only what it set: a write that would lower the tier is skipped
+  (`"skipped": "not_ops_center_set"`) unless the last tier change came from Ops-Center. A
+  Lago- or CLI-set `pro` is never lowered by it.
+- A PATCH `suspended` or `archived` on the personal workspace drops the tier to `free` and
+  never changes the tenant's `provisioning_state`, membership or data.
+
+**What Ops-Center must send** (service token as for every provisioning call; `org_id` is
+the personal org's id, the same value on every call for that buyer):
+
+| Event | Call | Payload | Expected answer |
+|---|---|---|---|
+| Buy | `POST /workspaces` | `personal: true`, `org_id`, `owner.subject` = the buyer's sign-in subject, `entitlements` incl. `contact_ops_access` | 200 `{workspace_id, plan_tier: "pro"}`. 404 `PERSONAL_TENANT_NOT_FOUND` (retryable) when the buyer has not signed in yet: retry with backoff until it is 200. |
+| Renew / replay | same POST | same payload, fresh token | 200, no new event (idempotent). |
+| Cancel / downgrade | same POST | `entitlements` WITHOUT `contact_ops_access` | 200 `{plan_tier: "free"}`; next tool call is refused. |
+| Suspend (lapse) | `PATCH /workspaces/{workspace_id}` | `{"state": "suspended"}` (or `archived`); `workspace_id` from the buy answer | 200; tier is `free`, book untouched. |
+| Reactivate | same POST as Buy | paid `entitlements` | 200, tier `pro` again. |
+
+A 409 means a different org holds the tier: Ops-Center must not retry; support decides.
+A 200 with `skipped` means nothing changed (`stale`, `enterprise`, `not_ops_center_set`).
+
+**Existing Individual buyers (F5).** Nothing is refused for them: with no prior
+Ops-Center-set tier the first POST binds their org. One Ops-Center step is still needed:
+re-send the Buy POST (`personal: true`) once for every active Individual buyer after this
+ships, because today none holds the paid tier on a personal tenant.
