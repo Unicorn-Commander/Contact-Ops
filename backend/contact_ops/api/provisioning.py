@@ -244,6 +244,10 @@ class WorkspaceCreate(BaseModel):
     # Any: a malformed list must read as "no entitlement" (free), never a 422
     # that would also block the workspace admission. See normalised_entitlements.
     entitlements: Any = None
+    # CO-PERSONAL-PRO-1: Ops-Center marks a one-person plan (a personal
+    # org-of-one). True sets the tier on the OWNER's personal tenant and makes
+    # no org workspace. The owner subject alone picks the tenant.
+    personal: bool = False
     owner: _Owner
 
     def normalised_entitlements(self) -> list[str]:
@@ -352,6 +356,166 @@ async def _load_workspace(
     return tenant_id, str(row[1] or "active")
 
 
+async def _set_personal_tier(
+    payload: WorkspaceCreate, caller: ControlPlaneCaller
+) -> dict[str, Any]:
+    """CO-PERSONAL-PRO-1: set the tier on ``owner.subject``'s PERSONAL tenant.
+
+    The tenant is found only through the owner's own active admin membership of
+    a ``kind='personal'`` tenant that the owner's uuid owns (RLS, bound to that
+    subject, shows nothing else), so a payload naming user Y can never touch
+    user X's tenant, and no org workspace is created. A person with no personal
+    tenant yet gets a retryable 404 (they have not signed in); the replay after
+    their first sign-in applies the tier. The same ``contact_ops_access`` rule,
+    ``enterprise`` guard and ``iat`` ordering as the org path apply.
+    """
+    owner = payload.owner.subject
+    try:
+        owner_uuid = str(uuid.UUID(owner))
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="owner.subject must be the owner's sign-in subject",
+        ) from None
+    settings = get_settings()
+    entitlements = payload.normalised_entitlements()
+    async with async_session_maker() as session:
+        try:
+            await bind_session_context(session, "", owner, settings)
+            tenant_id = (
+                await session.execute(
+                    text(
+                        "SELECT t.id::text FROM tenants t "
+                        "JOIN user_tenant_membership m ON m.tenant_id = t.id "
+                        "WHERE t.kind = 'personal' AND t.owner_user_id = CAST(:o AS uuid) "
+                        "AND m.user_uc_uid = :u AND m.role = 'admin' AND m.status = 'active' "
+                        "ORDER BY t.created_at LIMIT 1"
+                    ),
+                    {"o": owner_uuid, "u": owner},
+                )
+            ).scalar()
+            if tenant_id is None:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": "PERSONAL_TENANT_NOT_FOUND",
+                        "message": "the owner has no personal tenant yet; retry after sign-in",
+                        "retryable": True,
+                    },
+                )
+            await bind_session_context(session, str(tenant_id), owner, settings)
+            change = await set_tenant_plan_tier(
+                tenant_id=uuid.UUID(str(tenant_id)),
+                new_tier=contact_ops_tier_for_entitlements(entitlements),
+                settings=settings,
+                actor="ops-center",
+                reason=(
+                    f"ops-center personal plan, entitlement {PAID_ENTITLEMENT} "
+                    f"{'present' if PAID_ENTITLEMENT in entitlements else 'absent'}; "
+                    f"tier_code {(payload.plan_tier or 'none')[:64]!r}"
+                ),
+                source=OPS_CENTER_SOURCE,
+                session=session,
+                ops_center=OpsCenterWrite(
+                    issued_at=caller.issued_at,
+                    org_id=str(payload.org_id),
+                    jti=caller.jti,
+                    personal=True,
+                ),
+            )
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+    if change.skipped == "org_mismatch":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "PERSONAL_TIER_BOUND_TO_OTHER_ORG",
+                "message": "this personal tier is held by a different Ops-Center org",
+                "retryable": False,
+            },
+        )
+    logger.info(
+        "provisioning_personal_tier_set",
+        tenant_id=str(tenant_id),
+        tier=change.after,
+        skipped=change.skipped,
+    )
+    body = _workspace_body(str(tenant_id), created=False)
+    body["plan_tier"] = change.after
+    if change.skipped is not None:
+        body["skipped"] = change.skipped
+    return body
+
+
+async def _personal_state(
+    workspace_id: str, wanted: str | None, caller: ControlPlaneCaller
+) -> dict[str, Any] | None:
+    """CO-PERSONAL-PRO-1 F2: a PATCH naming a PERSONAL tenant Ops-Center set a tier on.
+
+    Any other id (an org tenant, a personal tenant with no Ops-Center tier,
+    unknown) returns None and takes the org path (404 for the personal ones).
+
+    ``suspended`` and ``archived`` drop the personal tier to ``free`` (only a
+    tier Ops-Center set, in the org that set it) and NEVER change the tenant's
+    ``provisioning_state``: the person's own book is not Ops-Center's to
+    suspend or archive. ``active`` changes nothing; the next plan POST restores
+    the tier. The answer echoes the state Ops-Center asked for.
+    """
+    try:
+        tenant_id = str(uuid.UUID(workspace_id))
+    except ValueError:
+        return None
+    async with async_session_maker() as session:
+        try:
+            await bind_session_context(session, tenant_id, "service:ops-center-provisioning")
+            found = (
+                await session.execute(
+                    text("SELECT 1 FROM tenants WHERE id = CAST(:t AS uuid) AND kind = 'personal'"),
+                    {"t": tenant_id},
+                )
+            ).first()
+            org = None
+            if found is not None:
+                org = await session.scalar(
+                    text(
+                        "SELECT evidence->>'ops_center_org_id' FROM action_event "
+                        "WHERE tenant_id = CAST(:t AS uuid) AND event_type = :e "
+                        "AND evidence->>'ops_center_org_id' IS NOT NULL "
+                        "ORDER BY proposed_at DESC, event_id DESC LIMIT 1"
+                    ),
+                    {"t": tenant_id, "e": "tenant.plan_tier_change"},
+                )
+            if org is None:
+                # Not a personal tenant, or one Ops-Center never set a tier on:
+                # not a workspace of Ops-Center's (the caller answers 404).
+                await session.rollback()
+                return None
+            if wanted in ("suspended", "archived"):
+                await set_tenant_plan_tier(
+                    tenant_id=uuid.UUID(tenant_id),
+                    new_tier="free",
+                    settings=get_settings(),
+                    actor="ops-center",
+                    reason=f"ops-center personal plan {wanted}",
+                    source=OPS_CENTER_SOURCE,
+                    session=session,
+                    ops_center=OpsCenterWrite(
+                        issued_at=caller.issued_at,
+                        org_id=str(org),
+                        jti=caller.jti,
+                        personal=True,
+                    ),
+                )
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+    return _workspace_body(tenant_id, state=wanted or "active")
+
+
 @router.post("/workspaces")
 async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
     """Create or adopt the tenant owned by ``org_id``; the owner is an active admin.
@@ -379,6 +543,8 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Idempotency-Key does not match org_id",
         )
+    if payload.personal:
+        return await _set_personal_tier(payload, caller)
     owner = payload.owner.subject
     settings = get_settings()
     evidence = {"ops_center_org_id": org_id, "token_issued_at": caller.issued_at.isoformat()}
@@ -627,6 +793,9 @@ async def patch_workspace(
     (409). The change and its event commit together.
     """
     payload = await _parse_body(request, WorkspaceState)
+    personal = await _personal_state(workspace_id, payload.state, caller)
+    if personal is not None:
+        return personal
     async with async_session_maker() as session:
         try:
             tenant_id, current = await _load_workspace(session, workspace_id, for_update=True)
