@@ -784,26 +784,29 @@ async def test_onboard_rejects_a_malformed_org_claim(org_onboarding):
     assert ctx.kc_calls == []
 
 
-async def test_onboard_without_org_claim_keeps_the_personal_path(org_onboarding):
+async def _count_tenants(db: Any) -> int:
+    return int((await db.execute(text("SELECT count(*) FROM tenants"))).scalar())
+
+
+async def test_onboard_without_org_claim_makes_no_personal_tenant(org_onboarding):
+    """CO-PERSONAL-RETIRE-1: no org claim and no membership -> nothing created."""
     ctx = org_onboarding
+    before = await _count_tenants(ctx.db)
     resp = await ctx.auth.onboard(_fake_request(_claims(UC_P)))
-    kind = (await ctx.db.execute(
-        text("SELECT kind::text FROM tenants WHERE id = CAST(:t AS uuid)"),
-        {"t": str(resp.tenant_id)},
-    )).scalar()
-    assert kind == "personal"
+    assert resp.provisioned is False and resp.reason == "no_workspace"
+    assert resp.tenant_id is None and resp.tenant_slug is None
+    assert await _count_tenants(ctx.db) == before
 
 
 async def test_org_claim_is_ignored_while_the_switch_is_unset(org_onboarding, monkeypatch):
-    """Dormant by default: with no claim name configured, behaviour is unchanged."""
+    """Dormant by default: with no claim name configured the claim is not read, so
+    the caller is a no-claim user and nothing is created for them."""
     ctx = org_onboarding
     monkeypatch.setattr(get_settings(), "OPS_CENTER_ORG_ID_CLAIM", "", raising=False)
+    before = await _count_tenants(ctx.db)
     resp = await ctx.auth.onboard(_fake_request(_claims(UC_P, ops_center_org_id=ORG_A)))
-    kind = (await ctx.db.execute(
-        text("SELECT kind::text FROM tenants WHERE id = CAST(:t AS uuid)"),
-        {"t": str(resp.tenant_id)},
-    )).scalar()
-    assert kind == "personal"
+    assert resp.provisioned is False and resp.reason == "no_workspace"
+    assert await _count_tenants(ctx.db) == before
 
 
 # ---------------------------------------------------------------------------
