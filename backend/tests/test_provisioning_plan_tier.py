@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -105,27 +106,143 @@ async def test_missing_list_on_a_new_workspace_is_free(prov):
     assert await _tier(prov.db, ORG) == "free"
 
 
-async def test_suspended_workspace_does_not_keep_the_paid_tier(prov):
+async def _tid(db: Any, org_id: str = ORG) -> str:
+    return str(
+        (
+            await db.execute(
+                text("SELECT id::text FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
+                {"o": org_id},
+            )
+        ).scalar_one()
+    )
+
+
+async def test_the_tier_follows_the_list_whatever_the_provisioning_state(prov):
+    # F2: suspend, re-send WITH the entitlement, PATCH active with NO re-send.
     await _upsert(prov, PAID)
-    tid = (
-        await prov.db.execute(
-            text("SELECT id::text FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
-            {"o": ORG},
-        )
-    ).scalar_one()
+    tid = await _tid(prov.db)
     now = int(time.time())
     resp = await prov.request(
         "PATCH", f"{BASE}/{tid}", json={"state": "suspended"}, token=service_token(iat=now - 20)
     )
     assert resp.status_code == 200, resp.text
-    await _upsert(prov, PAID)
-    assert await _tier(prov.db, ORG) == "free"
+    await _upsert(prov, PAID, token=service_token(iat=now - 10))
     resp = await prov.request(
         "PATCH", f"{BASE}/{tid}", json={"state": "active"}, token=service_token(iat=now - 5)
     )
     assert resp.status_code == 200, resp.text
-    await _upsert(prov, PAID)
     assert await _tier(prov.db, ORG) == "pro"
+
+
+async def _set_tier(db: Any, org_id: str, tier: str) -> None:
+    await db.execute(
+        text("UPDATE tenants SET plan_tier = :t WHERE ops_center_org_id = CAST(:o AS uuid)"),
+        {"t": tier, "o": org_id},
+    )
+
+
+@pytest.mark.parametrize("ents", [PAID, FREE_LIST, None])
+async def test_enterprise_is_never_lowered_or_changed(prov, ents):
+    # F1: an adopted tenant at enterprise stays enterprise, with and without the entitlement.
+    await _upsert(prov, FREE_LIST)
+    await _set_tier(prov.db, ORG, "enterprise")
+    await _upsert(prov, ents)
+    assert await _tier(prov.db, ORG) == "enterprise"
+    n = (
+        await prov.db.execute(
+            text("SELECT count(*) FROM action_event WHERE event_type = 'tenant.plan_tier_change'")
+        )
+    ).scalar_one()
+    assert n == 0  # free -> free wrote no event and the skipped sends wrote none
+
+
+async def test_operator_set_pro_is_replaced_by_free_without_the_entitlement(prov):
+    # F1, documented behaviour: Ops-Center is the authority for a provisioned org tenant.
+    await _upsert(prov, PAID)
+    await _set_tier(prov.db, ORG, "pro")  # as plan_cli or Lago would
+    await _upsert(prov, FREE_LIST)
+    assert await _tier(prov.db, ORG) == "free"
+
+
+async def test_an_older_token_does_not_overwrite_a_newer_one(prov):
+    # F3
+    now = int(time.time())
+    await _upsert(prov, PAID, token=service_token(iat=now - 5))
+    await _upsert(prov, FREE_LIST, token=service_token(iat=now - 30))
+    assert await _tier(prov.db, ORG) == "pro"
+    await _upsert(prov, FREE_LIST, token=service_token(iat=now - 2))
+    assert await _tier(prov.db, ORG) == "free"
+
+
+async def test_equal_iat_replay_is_a_no_op_and_the_watermark_is_stamped(prov):
+    now = int(time.time()) - 5
+    await _upsert(prov, PAID, token=service_token(iat=now))
+    await _upsert(prov, PAID, token=service_token(iat=now))
+    at = (
+        await prov.db.execute(
+            text("SELECT plan_tier_at FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
+            {"o": ORG},
+        )
+    ).scalar_one()
+    assert int(at.timestamp()) == now
+    n = (
+        await prov.db.execute(
+            text("SELECT count(*) FROM action_event WHERE event_type = 'tenant.plan_tier_change'")
+        )
+    ).scalar_one()
+    assert n == 1
+    # Equal iat is not older: a different list at the same iat still applies.
+    await _upsert(prov, FREE_LIST, token=service_token(iat=now))
+    assert await _tier(prov.db, ORG) == "free"
+
+
+async def test_cli_and_lago_style_writes_leave_the_watermark_alone(prov):
+    from contact_ops.billing.plan_admin import set_tenant_plan_tier
+
+    now = int(time.time()) - 5
+    await _upsert(prov, FREE_LIST, token=service_token(iat=now))
+    await set_tenant_plan_tier(
+        tenant_id=uuid.UUID(await _tid(prov.db)),
+        new_tier="pro",
+        settings=SimpleNamespace(),  # type: ignore[arg-type]
+        actor="op",
+        reason="test",
+        source="operator_cli",
+        session=prov.db,  # type: ignore[arg-type]
+    )
+    at = (
+        await prov.db.execute(
+            text("SELECT plan_tier_at FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
+            {"o": ORG},
+        )
+    ).scalar_one()
+    assert int(at.timestamp()) == now
+
+
+@pytest.mark.parametrize(
+    "ents",
+    [None, "contact_ops_access", ["contact_ops_access", 7], {"contact_ops_access": True}, 5, [["contact_ops_access"]]],
+)
+async def test_malformed_entitlements_are_free_not_a_422(prov, ents):
+    await _upsert(prov, PAID)
+    payload = body(plan_tier="byok")
+    payload["entitlements"] = ents
+    resp = await prov.request("POST", json=payload)
+    assert resp.status_code == 200, resp.text
+    assert await _tier(prov.db, ORG) == "free"
+
+
+async def test_audit_evidence_carries_org_iat_and_jti(prov):
+    now = int(time.time()) - 3
+    await _upsert(prov, PAID, token=service_token(iat=now, jti="jti-evidence-1"))
+    ev = (
+        await prov.db.execute(
+            text("SELECT evidence FROM action_event WHERE event_type = 'tenant.plan_tier_change'")
+        )
+    ).scalar_one()
+    assert ev["ops_center_org_id"] == ORG
+    assert ev["token_jti"] == "jti-evidence-1"
+    assert datetime.fromisoformat(ev["token_iat"]) == datetime.fromtimestamp(now, tz=UTC)
 
 
 async def test_calls_without_the_service_identity_cannot_change_the_tier(prov):
