@@ -318,13 +318,19 @@ async def _personal(db: Any, uc_uid: str) -> str:
             "qdrant_namespace, garage_bucket_prefix) VALUES (CAST(:id AS uuid), :s, 'personal', "
             ":s, CAST(:o AS uuid), false, :q, :g)"
         ),
-        {"id": tid, "s": slug, "o": uc_uid, "q": f"contact_ops__{slug}".replace("-", "_"),
-         "g": f"contact-ops-{slug}"},
+        {
+            "id": tid,
+            "s": slug,
+            "o": uc_uid,
+            "q": f"contact_ops__{slug}".replace("-", "_"),
+            "g": f"contact-ops-{slug}",
+        },
     )
     await db.execute(
         text(
             "INSERT INTO user_tenant_membership (user_uc_uid, tenant_id, role, status, "
-            "is_default, added_by) VALUES (:u, CAST(:t AS uuid), 'admin', 'active', true, 'fixture')"
+            "is_default, added_by) "
+            "VALUES (:u, CAST(:t AS uuid), 'admin', 'active', true, 'fixture')"
         ),
         {"u": uc_uid, "t": tid},
     )
@@ -339,15 +345,18 @@ async def _personal_send(prov: Any, owner: str, ents: Any, org_id: str = ORG, **
 
 
 async def _tier_of(db: Any, tid: str) -> str:
-    return str(
-        (await db.execute(text("SELECT plan_tier FROM tenants WHERE id = CAST(:t AS uuid)"),
-                          {"t": tid})).scalar_one()
+    row = await db.execute(
+        text("SELECT plan_tier FROM tenants WHERE id = CAST(:t AS uuid)"), {"t": tid}
     )
+    return str(row.scalar_one())
 
 
 async def _tool_ok(db: Any, tid: str) -> bool:
     err = await check_entitlement(
-        tool_name=PRO_TOOL, tenant_id=uuid.UUID(tid), db=db, settings=ENFORCED  # type: ignore[arg-type]
+        tool_name=PRO_TOOL,
+        tenant_id=uuid.UUID(tid),
+        db=db,  # type: ignore[arg-type]
+        settings=ENFORCED,
     )
     return err is None
 
@@ -359,16 +368,20 @@ async def test_individual_personal_tenant_gets_the_paid_tool_and_no_org_workspac
     assert resp.status_code == 200, resp.text
     assert resp.json()["workspace_id"] == tid
     assert await _tool_ok(prov.db, tid) is True
-    n = (await prov.db.execute(text("SELECT count(*) FROM tenants WHERE ops_center_org_id IS NOT NULL"))).scalar_one()
-    assert n == 0
+    org_tenants = await prov.db.execute(
+        text("SELECT count(*) FROM tenants WHERE ops_center_org_id IS NOT NULL")
+    )
+    assert org_tenants.scalar_one() == 0
 
 
 async def test_cancel_takes_the_personal_tier_back_on_the_next_call(prov):
     tid = await _personal(prov.db, PERSONAL_X)
     now = int(time.time())
-    assert (await _personal_send(prov, PERSONAL_X, PAID, token=service_token(iat=now - 10))).status_code == 200
+    first = await _personal_send(prov, PERSONAL_X, PAID, token=service_token(iat=now - 10))
+    assert first.status_code == 200
     assert await _tool_ok(prov.db, tid) is True
-    assert (await _personal_send(prov, PERSONAL_X, FREE_LIST, token=service_token(iat=now - 5))).status_code == 200
+    cancel = await _personal_send(prov, PERSONAL_X, FREE_LIST, token=service_token(iat=now - 5))
+    assert cancel.status_code == 200
     assert await _tier_of(prov.db, tid) == "free"
     assert await _tool_ok(prov.db, tid) is False
 
@@ -391,12 +404,36 @@ async def test_owner_without_a_personal_tenant_is_a_retryable_404_and_makes_noth
     resp = await _personal_send(prov, PERSONAL_X, PAID)
     assert resp.status_code == 404
     assert resp.json()["detail"]["retryable"] is True
-    n = (await prov.db.execute(text("SELECT count(*) FROM tenants WHERE owner_user_id = CAST(:o AS uuid)"), {"o": PERSONAL_X})).scalar_one()
-    assert n == 0
+    made = await prov.db.execute(
+        text("SELECT count(*) FROM tenants WHERE owner_user_id = CAST(:o AS uuid)"),
+        {"o": PERSONAL_X},
+    )
+    assert made.scalar_one() == 0
 
 
 async def test_team_org_path_is_unchanged_and_never_touches_a_personal_tenant(prov):
     tid = await _personal(prov.db, OWNER)
     await _upsert(prov, PAID)  # no "personal" flag: Path A
     assert await _tier(prov.db, ORG) == "pro"
+    assert await _tier_of(prov.db, tid) == "free"
+
+
+async def test_f1_a_different_org_cannot_move_a_personal_tier_it_did_not_set(prov):
+    """F1: the org that set the personal tier is the only one that may change it."""
+    tid = await _personal(prov.db, PERSONAL_X)
+    now = int(time.time())
+    resp = await _personal_send(prov, PERSONAL_X, PAID, token=service_token(iat=now - 10))
+    assert resp.status_code == 200, resp.text
+    assert await _tier_of(prov.db, tid) == "pro"
+    for ents in (FREE_LIST, PAID):
+        other = await _personal_send(
+            prov, PERSONAL_X, ents, org_id=ORG_2, token=service_token(iat=now - 5)
+        )
+        assert other.status_code == 409, other.text
+        assert other.json()["detail"]["code"] == "PERSONAL_TIER_BOUND_TO_OTHER_ORG"
+    assert await _tier_of(prov.db, tid) == "pro"
+    own = await _personal_send(
+        prov, PERSONAL_X, FREE_LIST, token=service_token(iat=now - 2)
+    )
+    assert own.status_code == 200, own.text
     assert await _tier_of(prov.db, tid) == "free"

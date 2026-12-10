@@ -418,15 +418,36 @@ async def _set_personal_tier(
                 source=OPS_CENTER_SOURCE,
                 session=session,
                 ops_center=OpsCenterWrite(
-                    issued_at=caller.issued_at, org_id=str(payload.org_id), jti=caller.jti
+                    issued_at=caller.issued_at,
+                    org_id=str(payload.org_id),
+                    jti=caller.jti,
+                    personal=True,
                 ),
             )
             await session.commit()
         except BaseException:
             await session.rollback()
             raise
-    logger.info("provisioning_personal_tier_set", tenant_id=str(tenant_id), tier=change.after)
-    return _workspace_body(str(tenant_id), created=False)
+    if change.skipped == "org_mismatch":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "PERSONAL_TIER_BOUND_TO_OTHER_ORG",
+                "message": "this personal tier is held by a different Ops-Center org",
+                "retryable": False,
+            },
+        )
+    logger.info(
+        "provisioning_personal_tier_set",
+        tenant_id=str(tenant_id),
+        tier=change.after,
+        skipped=change.skipped,
+    )
+    body = _workspace_body(str(tenant_id), created=False)
+    body["plan_tier"] = change.after
+    if change.skipped is not None:
+        body["skipped"] = change.skipped
+    return body
 
 
 @router.post("/workspaces")
@@ -450,14 +471,14 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
     """
     payload = await _parse_body(request, WorkspaceCreate)
     org_id = str(payload.org_id)
-    if payload.personal:
-        return await _set_personal_tier(payload, caller)
     idempotency_key = request.headers.get("idempotency-key")
     if idempotency_key is not None and idempotency_key != f"{org_id}:{APP_KEY}":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Idempotency-Key does not match org_id",
         )
+    if payload.personal:
+        return await _set_personal_tier(payload, caller)
     owner = payload.owner.subject
     settings = get_settings()
     evidence = {"ops_center_org_id": org_id, "token_issued_at": caller.issued_at.isoformat()}
