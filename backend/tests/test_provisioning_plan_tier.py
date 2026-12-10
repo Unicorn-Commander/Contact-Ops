@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
+from contact_ops.billing.plan_admin import set_tenant_plan_tier
 from contact_ops.mcp.entitlement import check_entitlement
 from tests.test_provisioning_guard import service_token
 from tests.test_provisioning_workspaces import BASE, ORG, ORG_2, OWNER, body, prov  # noqa: F401
@@ -437,3 +438,25 @@ async def test_f1_a_different_org_cannot_move_a_personal_tier_it_did_not_set(pro
     )
     assert own.status_code == 200, own.text
     assert await _tier_of(prov.db, tid) == "free"
+
+
+async def test_f4_ops_center_never_lowers_a_pro_that_lago_or_the_cli_set(prov):
+    """F4: a Lago-set pro survives an Ops-Center free, even after an Ops-Center no-op."""
+    tid = await _personal(prov.db, PERSONAL_X)
+    await set_tenant_plan_tier(
+        tenant_id=uuid.UUID(tid),
+        new_tier="pro",
+        settings=ENFORCED,  # type: ignore[arg-type]
+        actor="lago_webhook",
+        reason="fixture",
+        source="lago_webhook",
+        session=prov.db,  # type: ignore[arg-type]
+    )
+    await prov.db.commit()
+    now = int(time.time())
+    same = await _personal_send(prov, PERSONAL_X, PAID, token=service_token(iat=now - 10))
+    assert same.status_code == 200, same.text
+    cancel = await _personal_send(prov, PERSONAL_X, FREE_LIST, token=service_token(iat=now - 5))
+    assert cancel.status_code == 200, cancel.text
+    assert cancel.json()["skipped"] == "not_ops_center_set"
+    assert await _tier_of(prov.db, tid) == "pro"
