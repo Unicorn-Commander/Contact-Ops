@@ -1392,6 +1392,59 @@ def test_lookup_refuses_any_other_token(lookup_client, overrides):
     assert lookup_client.seen == [], "no lookup runs before the caller is authenticated"
 
 
+SECOND_CLIENT = "fixture-customer-ops-client"
+
+
+def _two_clients(monkeypatch, value: str = f"{LOOKUP_CLIENT}, {SECOND_CLIENT} ,,") -> None:
+    monkeypatch.setattr(get_settings(), "ORG_LOOKUP_CLIENT_ID", value, raising=False)
+
+
+def test_lookup_accepts_each_listed_client(lookup_client, monkeypatch):
+    _two_clients(monkeypatch)
+    pem = lookup_client.keys["pem"]
+    assert _get(lookup_client.client, ORG_A, _lookup_token(pem, azp=SECOND_CLIENT)).status_code == 200
+    assert _get(lookup_client.client, ORG_A, _lookup_token(pem, azp=LOOKUP_CLIENT)).status_code == 200
+
+
+def test_lookup_refuses_a_client_not_on_the_list(lookup_client, monkeypatch):
+    _two_clients(monkeypatch)
+    token = _lookup_token(lookup_client.keys["pem"], azp="fixture-other-client")
+    assert _get(lookup_client.client, ORG_A, token).status_code == 401
+    assert lookup_client.seen == []
+
+
+@pytest.mark.parametrize(
+    "azp",
+    [
+        SECOND_CLIENT[:-3],
+        SECOND_CLIENT + "x",
+        "x" + SECOND_CLIENT,
+        SECOND_CLIENT.upper(),
+        "fixture",
+        f"{LOOKUP_CLIENT},{SECOND_CLIENT}",
+        "*",
+    ],
+)
+def test_lookup_client_match_is_exact(lookup_client, monkeypatch, azp):
+    _two_clients(monkeypatch)
+    token = _lookup_token(lookup_client.keys["pem"], azp=azp)
+    assert _get(lookup_client.client, ORG_A, token).status_code == 401
+    assert lookup_client.seen == []
+
+
+def test_lookup_single_client_behaves_as_before(lookup_client, monkeypatch):
+    _two_clients(monkeypatch, LOOKUP_CLIENT)
+    pem = lookup_client.keys["pem"]
+    assert _get(lookup_client.client, ORG_A, _lookup_token(pem)).status_code == 200
+    assert _get(lookup_client.client, ORG_A, _lookup_token(pem, azp=SECOND_CLIENT)).status_code == 401
+
+
+@pytest.mark.parametrize("value", ["", " , ,"])
+def test_lookup_blank_list_is_dormant(lookup_client, monkeypatch, value):
+    _two_clients(monkeypatch, value)
+    assert _get(lookup_client.client, ORG_A, lookup_client.token).status_code == 503
+
+
 def test_lookup_refuses_a_missing_forged_or_shared_secret_token(lookup_client):
     keys = lookup_client.keys
     assert _get(lookup_client.client, ORG_A, None).status_code == 401
