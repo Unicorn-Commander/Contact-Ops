@@ -41,6 +41,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import text
 
+from contact_ops.billing.plan_admin import OPS_CENTER_SOURCE, set_tenant_plan_tier
 from contact_ops.core.config import get_settings
 from contact_ops.core.database import async_session_maker, bind_session_context
 from contact_ops.services.org_membership import (
@@ -248,6 +249,38 @@ class WorkspaceCreate(BaseModel):
         return (self.display_name or self.name or "").strip()
 
 
+# THE one mapping from Ops-Center's plan (tier_code) to Contact-Ops' tenants.plan_tier
+# (CO-PAID-TIER-1). Individual = ``byok``, Team = ``founder_workspace``; both get
+# the paid tier ``pro`` (the tier the pro agent/GPU tools in mcp/entitlement.py
+# require). Anything not listed here (free, missing, unknown) is ``free``: the
+# table never maps up by default. ``enterprise`` is never granted from here.
+OPS_CENTER_PLAN_TO_TIER: dict[str, str] = {
+    "byok": "pro",
+    "founder_workspace": "pro",
+    "free": "free",
+}
+_FREE_TIER = "free"
+
+
+def contact_ops_tier_for_plan(plan: str | None, *, state: str = "active") -> str:
+    """Contact-Ops tier for an Ops-Center plan on a workspace in ``state``.
+
+    A workspace that is not ``active`` (suspended or archived: a lapse) gets
+    ``free`` whatever the plan. A value not in the table logs a warning and
+    falls to ``free``, never up.
+    """
+    if state != "active":
+        return _FREE_TIER
+    key = (plan or "").strip().lower()
+    if not key:
+        return _FREE_TIER
+    tier = OPS_CENTER_PLAN_TO_TIER.get(key)
+    if tier is None:
+        logger.warning("provisioning_plan_unknown", plan_tier=plan[:64] if plan else None)
+        return _FREE_TIER
+    return tier
+
+
 _Model = TypeVar("_Model", bound=BaseModel)
 
 
@@ -450,6 +483,30 @@ async def create_workspace(request: Request, caller: Caller) -> dict[str, Any]:
                         tenant_id=tenant_id,
                         ops_center_org_id=org_id,
                     )
+            # CO-PAID-TIER-1: the plan Ops-Center sent sets THIS tenant's
+            # plan_tier (and only this one), in the same transaction. Reached
+            # only past require_control_plane; a re-send with a lower, missing
+            # or unknown plan takes the paid tier back.
+            state = (
+                await session.execute(
+                    text(
+                        "SELECT provisioning_state FROM tenants WHERE id = CAST(:t AS uuid)"
+                    ),
+                    {"t": tenant_id},
+                )
+            ).scalar()
+            wanted_tier = contact_ops_tier_for_plan(
+                payload.plan_tier, state=str(state or "active")
+            )
+            await set_tenant_plan_tier(
+                tenant_id=uuid.UUID(tenant_id),
+                new_tier=wanted_tier,
+                settings=settings,
+                actor="ops-center",
+                reason=f"ops-center plan {(payload.plan_tier or 'none')[:64]!r}",
+                source=OPS_CENTER_SOURCE,
+                session=session,
+            )
             setup = (
                 await session.execute(
                     text(

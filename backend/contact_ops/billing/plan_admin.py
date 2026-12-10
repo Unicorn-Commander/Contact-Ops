@@ -53,6 +53,10 @@ logger = structlog.get_logger(__name__)
 # violation).
 VALID_TIERS: frozenset[str] = frozenset({"free", "pro", "enterprise"})
 
+# Source stamped by the authenticated Ops-Center provisioning route
+# (api/provisioning.py); an external system, like the Lago webhook.
+OPS_CENTER_SOURCE = "ops_center_provisioning"
+
 # action_event descriptors for a plan-tier change.
 _EVENT_TYPE = "tenant.plan_tier_change"
 _AGGREGATE_TYPE = "tenant"
@@ -210,7 +214,9 @@ async def _write_change(
             # A payment event is an external system; an operator CLI run is a
             # human decision. Both are non-agent so confidence stays NULL.
             "actor_type": (
-                "external_system" if source == "lago_webhook" else "human"
+                "external_system"
+                if source in ("lago_webhook", OPS_CENTER_SOURCE)
+                else "human"
             ),
             "rationale": reason,
             "evidence": json.dumps(evidence),
