@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # Case-insensitive: normalized to upper case here.
     LOG_LEVEL: str = "INFO"
 
+    def org_lookup_client_ids(self) -> list[str]:
+        """The org-lookup client ids: ORG_LOOKUP_CLIENT_ID split on commas."""
+        return [c for c in (p.strip() for p in self.ORG_LOOKUP_CLIENT_ID.split(",")) if c]
+
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: object) -> str:
@@ -163,6 +167,10 @@ class Settings(BaseSettings):
     # and exp are verified in full. The general JWT middleware REFUSES this
     # audience and this client on every other path. DORMANT (503) while the
     # client id is empty, i.e. until that Keycloak client exists.
+    # ORG_LOOKUP_CLIENT_ID is ONE id or a comma-separated LIST of ids (spaces
+    # trimmed, empties dropped), one per calling app (Ops-Center, Customer-Ops).
+    # azp must equal one listed id exactly (case-sensitive, no prefix match).
+    # Read it through org_lookup_client_ids().
     ORG_LOOKUP_AUDIENCE: str = "contact-ops-org-lookup"
     ORG_LOOKUP_CLIENT_ID: str = ""
     # Ops-Center app provisioning (contract D): Ops-Center creates org tenants

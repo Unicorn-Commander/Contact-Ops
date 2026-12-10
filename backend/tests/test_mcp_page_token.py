@@ -470,12 +470,20 @@ LOOKUP_CLIENT = "fixture-org-lookup-client"
 def lookup_configured(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = get_settings()
     monkeypatch.setattr(settings, "ORG_LOOKUP_AUDIENCE", LOOKUP_AUD, raising=False)
-    monkeypatch.setattr(settings, "ORG_LOOKUP_CLIENT_ID", LOOKUP_CLIENT, raising=False)
+    monkeypatch.setattr(
+        settings,
+        "ORG_LOOKUP_CLIENT_ID",
+        f"{LOOKUP_CLIENT}, fixture-customer-ops-client",
+        raising=False,
+    )
 
 
 @pytest.mark.parametrize(
     ("aud", "azp"),
     [
+        # EVERY listed lookup client is refused here, not only the first.
+        ("contact-ops-mcp", "fixture-customer-ops-client"),
+        (LOOKUP_AUD, "fixture-customer-ops-client"),
         # A lookup token a realm mapper also gave the MCP audience.
         ([LOOKUP_AUD, "contact-ops-mcp"], LOOKUP_CLIENT),
         # The lookup audience on a page-client token (the page path needs no aud).
