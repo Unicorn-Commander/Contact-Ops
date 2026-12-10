@@ -2,10 +2,10 @@
 """CO-PAID-TIER-1: the Ops-Center plan on the provisioning upsert sets the paid tier.
 
 ``POST /api/v1/provisioning/workspaces`` carries Ops-Center's ``plan_tier``
-(its tier_code: ``byok`` = Individual, ``founder_workspace`` = Team). The
-route maps it with one table to ``tenants.plan_tier`` for THAT workspace only,
-and the pro tools in ``mcp/entitlement.py`` then pass under
-``ENTITLEMENT_ENFORCED=true``. Free, missing, unknown, a lower plan or a
+and the ``entitlements`` list. The workspace is ``pro`` for THAT workspace only
+exactly when the list holds ``contact_ops_access`` (the tier_code NAME never
+decides), and the pro tools in ``mcp/entitlement.py`` then pass under
+``ENTITLEMENT_ENFORCED=true``. A list without it, a missing list or a
 suspended workspace take it back. Only the authenticated Ops-Center service
 token reaches the write.
 
@@ -54,52 +54,59 @@ async def _allowed(db: Any, org_id: str) -> bool:
     return err is None
 
 
-async def _upsert(prov: Any, plan: Any, org_id: str = ORG, **kw: Any) -> None:
-    payload = body(org_id=org_id)
-    if plan is None:
-        payload.pop("plan_tier")
+PAID = ["contact_ops_access", "meeting_ops_access"]
+FREE_LIST = ["meeting_ops_access", "project_ops_access"]
+
+
+async def _upsert(
+    prov: Any, ents: Any, org_id: str = ORG, tier_code: str = "byok", **kw: Any
+) -> None:
+    payload = body(org_id=org_id, plan_tier=tier_code)
+    if ents is None:
+        payload.pop("entitlements")
     else:
-        payload["plan_tier"] = plan
+        payload["entitlements"] = ents
     resp = await prov.request("POST", json=payload, **kw)
     assert resp.status_code == 200, resp.text
 
 
-@pytest.mark.parametrize("plan", ["byok", "founder_workspace", " BYOK "])
-async def test_paid_ops_center_plan_unlocks_the_pro_tool(prov, plan):
-    await _upsert(prov, plan)
+@pytest.mark.parametrize("tier_code", ["byok", "founder_workspace", "founder_friend", "vip_founder"])
+async def test_contact_ops_access_unlocks_the_pro_tool_whatever_the_name(prov, tier_code):
+    await _upsert(prov, PAID, tier_code=tier_code)
     assert await _tier(prov.db, ORG) == "pro"
     assert await _allowed(prov.db, ORG) is True
 
 
-async def test_free_plan_stays_refused(prov):
-    await _upsert(prov, "free")
+@pytest.mark.parametrize("tier_code", ["free", "byok", "founder_workspace"])
+async def test_entitlements_without_it_are_refused_even_for_a_paid_name(prov, tier_code):
+    await _upsert(prov, FREE_LIST, tier_code=tier_code)
     assert await _tier(prov.db, ORG) == "free"
     assert await _allowed(prov.db, ORG) is False
 
 
-async def test_byok_then_free_takes_the_tier_back(prov):
-    await _upsert(prov, "byok")
+async def test_resend_without_it_takes_the_tier_back(prov):
+    await _upsert(prov, PAID)
     assert await _allowed(prov.db, ORG) is True
-    await _upsert(prov, "free")
+    await _upsert(prov, FREE_LIST)
     assert await _tier(prov.db, ORG) == "free"
     assert await _allowed(prov.db, ORG) is False
 
 
-@pytest.mark.parametrize("plan", [None, "", "team", "enterprise", "pro", "managed", "x" * 64])
-async def test_missing_or_unknown_plan_is_free_never_up(prov, plan):
-    await _upsert(prov, "byok")
-    await _upsert(prov, plan)
+@pytest.mark.parametrize("ents", [None, [], ["contact_ops_accessX", "CONTACT_OPS_ACCESS"]])
+async def test_missing_empty_or_lookalike_list_is_free_never_up(prov, ents):
+    await _upsert(prov, PAID)
+    await _upsert(prov, ents)
     assert await _tier(prov.db, ORG) == "free"
     assert await _allowed(prov.db, ORG) is False
 
 
-async def test_unknown_plan_on_a_new_workspace_is_free(prov):
-    await _upsert(prov, "platinum-plus")
+async def test_missing_list_on_a_new_workspace_is_free(prov):
+    await _upsert(prov, None, tier_code="byok")
     assert await _tier(prov.db, ORG) == "free"
 
 
 async def test_suspended_workspace_does_not_keep_the_paid_tier(prov):
-    await _upsert(prov, "byok")
+    await _upsert(prov, PAID)
     tid = (
         await prov.db.execute(
             text("SELECT id::text FROM tenants WHERE ops_center_org_id = CAST(:o AS uuid)"),
@@ -111,25 +118,25 @@ async def test_suspended_workspace_does_not_keep_the_paid_tier(prov):
         "PATCH", f"{BASE}/{tid}", json={"state": "suspended"}, token=service_token(iat=now - 20)
     )
     assert resp.status_code == 200, resp.text
-    await _upsert(prov, "byok")
+    await _upsert(prov, PAID)
     assert await _tier(prov.db, ORG) == "free"
     resp = await prov.request(
         "PATCH", f"{BASE}/{tid}", json={"state": "active"}, token=service_token(iat=now - 5)
     )
     assert resp.status_code == 200, resp.text
-    await _upsert(prov, "byok")
+    await _upsert(prov, PAID)
     assert await _tier(prov.db, ORG) == "pro"
 
 
 async def test_calls_without_the_service_identity_cannot_change_the_tier(prov):
-    await _upsert(prov, "byok")
+    await _upsert(prov, PAID)
     # No bearer, a person-style token signed with another key, a wrong audience.
     for headers, token in (
         ({"Authorization": ""}, None),
         ({}, service_token("another-secret-that-is-long-enough-0123456789")),
         ({}, service_token(aud="data-intel")),
     ):
-        resp = await prov.request("POST", json=body(plan_tier="free"), token=token, headers=headers)
+        resp = await prov.request("POST", json=body(plan_tier="free", entitlements=[]), token=token, headers=headers)
         assert resp.status_code == 401, resp.text
     assert await _tier(prov.db, ORG) == "pro"
     # The PATCH route accepts plan fields and applies none of them.
@@ -145,20 +152,20 @@ async def test_calls_without_the_service_identity_cannot_change_the_tier(prov):
 
 
 async def test_one_workspace_upsert_never_touches_another(prov):
-    await _upsert(prov, "byok", ORG)
-    await _upsert(prov, "free", ORG_2)
+    await _upsert(prov, PAID, ORG)
+    await _upsert(prov, FREE_LIST, ORG_2)
     assert await _tier(prov.db, ORG) == "pro"
     assert await _tier(prov.db, ORG_2) == "free"
-    await _upsert(prov, "founder_workspace", ORG_2)
-    await _upsert(prov, "free", ORG)
+    await _upsert(prov, PAID, ORG_2, tier_code="founder_workspace")
+    await _upsert(prov, FREE_LIST, ORG)
     assert await _tier(prov.db, ORG) == "free"
     assert await _tier(prov.db, ORG_2) == "pro"
 
 
 async def test_each_change_writes_one_audit_event_and_a_replay_none(prov):
-    await _upsert(prov, "byok")
-    await _upsert(prov, "byok")
-    await _upsert(prov, "free")
+    await _upsert(prov, PAID)
+    await _upsert(prov, PAID)
+    await _upsert(prov, FREE_LIST)
     rows = (
         await prov.db.execute(
             text(
@@ -172,8 +179,8 @@ async def test_each_change_writes_one_audit_event_and_a_replay_none(prov):
 
 
 async def test_the_write_works_under_the_runtime_app_role(prov):
-    await _upsert(prov, "free")
+    await _upsert(prov, FREE_LIST)
     await prov.db.execute(text("SET LOCAL ROLE contact_ops_app"))
-    await _upsert(prov, "byok")
+    await _upsert(prov, PAID)
     await prov.db.execute(text("RESET ROLE"))
     assert await _tier(prov.db, ORG) == "pro"
