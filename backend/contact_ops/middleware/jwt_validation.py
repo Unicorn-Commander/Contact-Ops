@@ -1300,12 +1300,12 @@ class JWTValidationMiddleware(BaseHTTPMiddleware):
 
     def _is_org_lookup_token(self, claims: dict[str, Any]) -> bool:
         lookup_audience = self.settings.ORG_LOOKUP_AUDIENCE
-        lookup_client = self.settings.ORG_LOOKUP_CLIENT_ID
+        lookup_clients = self.settings.org_lookup_client_ids()
         if lookup_audience and lookup_audience in _audiences(claims):
             return True
-        return bool(lookup_client) and lookup_client in (
-            claims.get("azp"),
-            claims.get("client_id"),
+        return any(
+            isinstance(claims.get(key), str) and claims[key] in lookup_clients
+            for key in ("azp", "client_id")
         )
 
     def _is_page_client_token(self, claims: dict[str, Any]) -> bool:

@@ -10,8 +10,9 @@ Callers are services, not users, so the route sits outside the JWT middleware
 (``SKIP_PREFIXES``) and verifies its own bearer (GATE-201): a Keycloak access
 token (``typ`` "Bearer") signed by a realm key, from ``KEYCLOAK_ISSUER``, not
 expired, whose ``aud`` contains ``ORG_LOOKUP_AUDIENCE`` and whose ``azp`` is
-``ORG_LOOKUP_CLIENT_ID``. Nothing else passes; the general middleware refuses
-that audience and client on every other route. Inert (503) until the client id
+one of the ids in ``ORG_LOOKUP_CLIENT_ID`` (one id, or a comma-separated list,
+one per calling app; matched exactly). Nothing else passes; the general
+middleware refuses that audience and EVERY listed client on every other route. Inert (503) until the client id
 is configured. No lookup runs before the caller is authenticated, and the
 response carries only the tenant id and slug.
 """
@@ -82,8 +83,8 @@ async def _authenticate(request: Request) -> None:
     """Verify the lookup client's access token in full, or raise 401 / 503."""
     settings = get_settings()
     audience = settings.ORG_LOOKUP_AUDIENCE
-    client_id = settings.ORG_LOOKUP_CLIENT_ID
-    if not (audience and client_id and settings.KEYCLOAK_ISSUER):
+    client_ids = settings.org_lookup_client_ids()
+    if not (audience and client_ids and settings.KEYCLOAK_ISSUER):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="org tenant lookup not configured",
@@ -133,7 +134,8 @@ async def _authenticate(request: Request) -> None:
         raise _unauthorized("verification failed") from exc
     if claims.get("typ") != "Bearer":
         raise _unauthorized("not an access token")
-    if claims.get("azp") != client_id:
+    azp = claims.get("azp")
+    if not isinstance(azp, str) or azp not in client_ids:
         raise _unauthorized("wrong client")
 
 
