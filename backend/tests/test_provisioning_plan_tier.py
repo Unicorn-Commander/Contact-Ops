@@ -1,3 +1,4 @@
+# ruff: noqa: F811
 """CO-PAID-TIER-1: the Ops-Center plan on the provisioning upsert sets the paid tier.
 
 ``POST /api/v1/provisioning/workspaces`` carries Ops-Center's ``plan_tier``
