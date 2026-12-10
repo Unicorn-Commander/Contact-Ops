@@ -182,3 +182,35 @@ describe("setupPendingDelayMs", () => {
     expect(await setupPendingDelayMs(ok())).toBeNull();
   });
 });
+
+describe("useOnboarding: no workspace (CO-PERSONAL-RETIRE-1)", () => {
+  beforeEach(() => {
+    signinSilent.mockReset();
+    signinRedirect.mockReset();
+    vi.unstubAllGlobals();
+    mockAuth.user = { access_token: jwtWith({ sub: "fixture-user" }), profile: {} };
+  });
+
+  it("settles on no_workspace: one POST, no re-auth, no retry loop", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          tenant_id: null,
+          tenant_slug: null,
+          provisioned: false,
+          reason: "no_workspace"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { useOnboarding } = await import("@/hooks/useOnboarding");
+
+    const { result } = renderHook(() => useOnboarding());
+    await waitFor(() => expect(result.current.phase).toBe("no_workspace"));
+    expect(result.current.isOnboarding).toBe(false);
+    expect(result.current.isReady).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(signinSilent).not.toHaveBeenCalled();
+  });
+});
